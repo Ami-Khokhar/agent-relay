@@ -149,8 +149,16 @@ pub(crate) fn question(found: &Value) -> Value {
         if let Some(agent) = text("recordedBy").filter(|by| *by != "owner") {
             item["reportedBy"] = json!(agent);
         }
-    } else if found["choices"].as_array().is_some_and(|choices| !choices.is_empty()) {
-        item["choices"] = found["choices"].clone();
+        for field in ["source", "interpretation"].into_iter().filter(|field| found[field].is_string()) {
+            item[field] = found[field].clone();
+        }
+    } else {
+        for field in ["choices", "references"].into_iter().filter(|field| found[field].as_array().is_some_and(|texts| !texts.is_empty())) {
+            item[field] = found[field].clone();
+        }
+        if found["revision"].is_u64() {
+            item["revision"] = found["revision"].clone();
+        }
     }
     item
 }
@@ -482,16 +490,25 @@ fn describe(out: &mut String, item: &Value) {
     let at = text("at").and_then(|at| at.parse::<DateTime<Local>>().ok()).map(|at| at.format("%-d %b %H:%M").to_string());
     let name = format!("{} {}", text("kind").unwrap_or("").replace('_', " "), text("id").unwrap_or(""));
     let reported = text("reportedBy").map(|agent| format!("reported by {agent}"));
-    let facts: Vec<&str> = [text("agent"), text("status"), word, at.as_deref(), Some(&name), reported.as_deref()].into_iter().flatten().collect();
+    let reworded = item["revision"].as_u64().map(|_| "other words than before");
+    let facts: Vec<&str> = [text("agent"), text("status"), word, at.as_deref(), Some(&name), reported.as_deref(), reworded].into_iter().flatten().collect();
     if let Some(title) = text("title") {
         out.push_str(&quoted("", title, 4));
     }
     if let Some(answer) = text("answer") {
         out.push_str(&quoted("answer: ", answer, 6));
     }
-    if let Some(choices) = item["choices"].as_array() {
-        let choices: Vec<String> = choices.iter().filter_map(Value::as_str).map(|choice| one_line(choice, TEXT_LIMIT)).collect();
-        wrapped(out, 6, &format!("choices: {}", choices.join(", ")));
+    if let Some(interpretation) = text("interpretation") {
+        out.push_str(&quoted(&format!("{} takes this to mean: ", one_line(text("reportedBy").unwrap_or(""), TEXT_LIMIT)), interpretation, 6));
+    }
+    if let Some(source) = text("source") {
+        out.push_str(&quoted("said in: ", source, 6));
+    }
+    for (label, field) in [("choices", "choices"), ("see", "references")] {
+        if let Some(texts) = item[field].as_array() {
+            let texts: Vec<String> = texts.iter().filter_map(Value::as_str).map(|text| one_line(text, usize::MAX)).collect();
+            wrapped(out, 6, &format!("{label}: {}", texts.join(", ")));
+        }
     }
     wrapped(out, if text("title").is_some() { 6 } else { 4 }, &facts.join(", "));
     if let Some(why) = sentence {

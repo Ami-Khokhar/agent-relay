@@ -16,6 +16,7 @@
     return node;
   };
   const say = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+  const WEB_ADDRESS = /^https?:\/\//i;
   const time = at => new Date(at).toLocaleString([], {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'});
 
   const shown = new Map(), contents = new WeakMap();
@@ -31,7 +32,7 @@
     find('groups').append(section);
   }
 
-  function place(project, items) {
+  function projectName(project, items) {
     const twin = items.some(item => item.project?.name === project?.name && item.project?.id !== project?.id);
     return twin ? `${project.name} (${project.id})` : project?.name;
   }
@@ -41,6 +42,18 @@
     button.type = 'button';
     button.addEventListener('click', () => send(choice));
     return button;
+  }
+
+  function place(text) {
+    if (!WEB_ADDRESS.test(text)) return element('span', '', text);
+    const link = element('a', '', text);
+    return Object.assign(link, {href: text, target: '_blank', rel: 'noopener noreferrer'});
+  }
+
+  function places(label, texts) {
+    const line = element('p', 'places', label);
+    line.append(...texts.flatMap((text, n) => [element('span', '', n ? ', ' : ' '), place(text)]));
+    return line;
   }
 
   function answerForm(item, node) {
@@ -105,9 +118,12 @@
   function describe(item, group) {
     const node = element('li'), asks = group === 'needsYou' && item.kind === 'question';
     const kind = item.kind.replaceAll('_', ' '), name = item.next?.includes(item.id) ? kind : `${kind} ${item.id}`;
-    const facts = [item.place, item.title && item.agent, item.status, item.kind !== 'question' && name, time(item.at), item.reportedBy && `reported by ${item.reportedBy}`];
+    const facts = [item.place, item.title && item.agent, item.status, item.kind !== 'question' && name, time(item.at), item.reportedBy && `reported by ${item.reportedBy}`, item.revision && 'other words than before'];
     node.append(element('p', 'title', item.title ?? item.agent ?? kind));
+    if (item.references) node.append(places('See:', item.references));
     if (item.answer) node.append(element('p', 'words', item.answer));
+    if (item.interpretation) node.append(element('p', 'places', `${item.reportedBy} takes this to mean: ${item.interpretation}`));
+    if (item.source) node.append(places('Said in:', [item.source]));
     if (item.why) node.append(element('p', 'why', item.why));
     node.append(element('p', 'facts', facts.filter(Boolean).join(' · ')));
     if (asks) node.append(answerForm(item, node));
@@ -143,7 +159,7 @@
       section.hidden = false;
       section.classList.toggle('empty', !total);
       say(count, total ? String(total) : 'nothing');
-      fill(list, items.map(item => ({...item, place: place(item.project, all)})), name, !status.unreadable);
+      fill(list, items.map(item => ({...item, place: projectName(item.project, all)})), name, !status.unreadable);
       say(more, total > items.length ? `${total - items.length} more: ${rest}.` : '');
     }
   }

@@ -14,12 +14,18 @@ use std::{
 pub(crate) const TEXT_LIMIT: usize = 2000;
 const CHOICE_LIMIT: usize = 200;
 const CHOICES: usize = 10;
+const PLACE_LIMIT: usize = 500;
+const REFERENCES: usize = 10;
+const REWORDINGS: usize = 10;
 const OPEN_LIMIT: usize = 5;
 pub(crate) const SETTLED_LISTED: usize = 100;
 const OWNER: &str = "owner";
 const LEAD: &str = "lead";
 const UNNAMED: &str = "an agent";
+const ASKED: [&str; 5] = ["question", "choices", "references", "requestId", "revises"];
+const ANSWERED_WITH: [&str; 3] = ["answer", "source", "interpretation"];
 const SAME_ASKER: &str = "e.run_id=?1 AND q.task_id IS ?2 AND q.project_id IS ?3 AND e.actor=?4";
+const NAMED: &str = "(q.event_id=?1 OR EXISTS(SELECT 1 FROM json_each(q.earlier) WHERE json_extract(value,'$.id')=?1))";
 static ANSWERED: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 type Refusal = (u16, Value);
@@ -40,6 +46,8 @@ pub(crate) struct Decision {
     asked_by: String,
     pub(crate) question: String,
     choices: Value,
+    references: Value,
+    earlier: Vec<Value>,
     asked: f64,
     answer: Option<Answer>,
 }
@@ -48,12 +56,23 @@ struct Answer {
     words: String,
     recorded_by: String,
     at: f64,
+    source: Option<String>,
+    interpretation: Option<String>,
+}
+
+struct Report<'a> {
+    words: &'a str,
+    by: &'a str,
+    source: Option<&'a str>,
+    interpretation: Option<&'a str>,
 }
 
 struct Ask {
     question: String,
     choices: Value,
+    references: Value,
     request: Option<String>,
+    revises: Option<String>,
 }
 
 struct Asker {
@@ -82,18 +101,19 @@ fn not_found() -> Refusal {
 }
 
 pub(crate) fn read(db: &Connection, filter: &str, params: impl Params) -> rusqlite::Result<Vec<Decision>> {
-    let scope = if team_db::has_column(db, "user_questions", "task_id")? { "q.task_id,q.project_id,q.choices" } else { "NULL,NULL,NULL" };
+    let known = team_db::table_columns(db, "user_questions")?;
+    let columns = team_db::QUESTION_COLUMNS.map(|name| if known.iter().any(|known| known == name) { name.to_owned() } else { format!("NULL AS {name}") }).join(",");
     let runs = project_folders::run_projects(db)?;
     let mut stmt = db.prepare(&format!(
-        "SELECT q.event_id,NULLIF(e.run_id,''),{scope},e.actor,e.body,e.created,a.body,a.actor,a.created
-         FROM user_questions q JOIN events e ON e.id=q.event_id LEFT JOIN events a ON a.id=q.answer_event_id
+        "SELECT q.event_id,NULLIF(e.run_id,''),q.task_id,q.project_id,q.choices,e.actor,e.body,e.created,a.body,a.actor,a.created,q.refs,q.earlier,q.source,q.interpretation
+         FROM (SELECT event_id,answer_event_id,{columns} FROM user_questions) q JOIN events e ON e.id=q.event_id LEFT JOIN events a ON a.id=q.answer_event_id
          WHERE {filter} ORDER BY COALESCE(a.created,e.created) DESC"
     ))?;
     let rows = stmt.query_map(params, |r| {
         let run: Option<String> = r.get(1)?;
-        let choices: Option<String> = r.get(4)?;
+        let listed = |column| Ok::<_, rusqlite::Error>(r.get::<_, Option<String>>(column)?.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default());
         let answer = match r.get(8)? {
-            Some(words) => Some(Answer { words, recorded_by: r.get(9)?, at: r.get(10)? }),
+            Some(words) => Some(Answer { words, recorded_by: r.get(9)?, at: r.get(10)?, source: r.get(13)?, interpretation: r.get(14)? }),
             None => None,
         };
         Ok(Decision {
@@ -101,7 +121,9 @@ pub(crate) fn read(db: &Connection, filter: &str, params: impl Params) -> rusqli
             task: r.get(2)?,
             project: r.get::<_, Option<String>>(3)?.or_else(|| runs.get(run.as_ref()?).cloned()),
             run,
-            choices: choices.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or(json!([])),
+            choices: Value::Array(listed(4)?),
+            references: Value::Array(listed(11)?),
+            earlier: listed(12)?,
             asked_by: r.get(5)?,
             question: r.get(6)?,
             asked: r.get(7)?,
@@ -112,25 +134,59 @@ pub(crate) fn read(db: &Connection, filter: &str, params: impl Params) -> rusqli
 }
 
 fn find(db: &Connection, id: &str) -> Result<Decision, Refusal> {
-    read(db, "q.event_id=?1", [id]).map_err(unavailable)?.pop().ok_or_else(not_found)
+    read(db, NAMED, [id]).map_err(unavailable)?.pop().ok_or_else(not_found)
 }
 
 impl Decision {
     pub(crate) fn view(&self, names: &HashMap<String, String>) -> Value {
         let answer = self.answer.as_ref();
-        json!({
+        let asked_at = self.earlier.first().map_or_else(|| json!(crate::status::epoch(self.asked)), |first| first["askedAt"].clone());
+        let mut shown = json!({
             "id": self.id,
             "project": self.project.as_ref().map(|id| json!({"id": id, "name": names.get(id).unwrap_or(id)})),
             "teamId": self.run,
             "taskId": self.task,
             "askedBy": self.asked_by,
-            "askedAt": crate::status::epoch(self.asked),
+            "askedAt": asked_at,
             "question": self.question,
             "choices": self.choices,
             "answer": answer.map(|answer| &answer.words),
             "recordedBy": answer.map(|answer| &answer.recorded_by),
             "answeredAt": answer.map(|answer| crate::status::epoch(answer.at)),
-        })
+        });
+        for (field, known) in [
+            ("references", (self.references != json!([])).then(|| self.references.clone())),
+            ("revision", (!self.earlier.is_empty()).then(|| json!(self.earlier.len() + 1))),
+            ("source", answer.and_then(|answer| answer.source.as_deref()).map(Value::from)),
+            ("interpretation", answer.and_then(|answer| answer.interpretation.as_deref()).map(Value::from)),
+        ] {
+            if let Some(known) = known {
+                shown[field] = known;
+            }
+        }
+        shown
+    }
+
+    fn wording(&self) -> Value {
+        json!({"id": self.id, "askedAt": crate::status::epoch(self.asked), "question": self.question, "choices": self.choices, "references": self.references})
+    }
+
+    fn resolved(&self, db: &Connection, first: &Answer) -> Refusal {
+        let recorded = if first.recorded_by == OWNER { String::new() } else { format!(", as reported by {}", first.recorded_by) };
+        self.in_the_way(db, "question_resolved", format!("This question has an answer{recorded}: \"{}\". The first answer counts. To decide again, ask a new question.", first.words))
+    }
+
+    fn reworded(&self, db: &Connection) -> Refusal {
+        self.in_the_way(db, "question_reworded", format!("This question has other words now: \"{}\". Nothing was recorded. When you have read them, use the ID {}.", self.question, self.id))
+    }
+
+    fn in_the_way(&self, db: &Connection, code: &str, message: String) -> Refusal {
+        let (status, mut refusal) = refuse(409, code, message);
+        match self.named(db) {
+            Ok(named) => refusal["decision"] = named,
+            Err(unreadable) => return unreadable,
+        }
+        (status, refusal)
     }
 
     fn within(&self, reach: &Option<Reach>) -> bool {
@@ -141,7 +197,11 @@ impl Decision {
     }
 
     fn named(&self, db: &Connection) -> Result<Value, Refusal> {
-        Ok(self.view(&projects::names(db).map_err(unavailable)?))
+        let mut shown = self.view(&projects::names(db).map_err(unavailable)?);
+        if !self.earlier.is_empty() {
+            shown["earlier"] = json!(self.earlier);
+        }
+        Ok(shown)
     }
 }
 
@@ -159,11 +219,27 @@ fn known_fields(body: &Value, known: &[&str]) -> Result<(), Refusal> {
     }
 }
 
-fn exact_words<'a>(body: &'a Value, field: &str) -> Result<&'a str, Refusal> {
+fn fits(text: &Value, limit: usize) -> bool {
+    text.as_str().is_some_and(|text| !text.trim().is_empty() && text.chars().count() <= limit)
+}
+
+fn exact_words<'a>(body: &'a Value, field: &str, limit: usize) -> Result<&'a str, Refusal> {
     body[field]
         .as_str()
-        .filter(|text| !text.trim().is_empty() && text.chars().count() <= TEXT_LIMIT)
-        .ok_or_else(|| refuse(400, &format!("invalid_{field}"), format!("{field} must be a text of 1 to {TEXT_LIMIT} characters")))
+        .filter(|_| fits(&body[field], limit))
+        .ok_or_else(|| refuse(400, &format!("invalid_{field}"), format!("{field} must be a text of 1 to {limit} characters")))
+}
+
+fn given<'a>(body: &'a Value, field: &str, limit: usize) -> Result<Option<&'a str>, Refusal> {
+    body.get(field).map(|_| exact_words(body, field, limit)).transpose()
+}
+
+fn texts(body: &Value, field: &str, most: usize, limit: usize) -> Result<Value, Refusal> {
+    let texts = body.get(field).cloned().unwrap_or(json!([]));
+    if !texts.as_array().is_some_and(|all| all.len() <= most && all.iter().all(|text| fits(text, limit))) {
+        return Err(refuse(400, &format!("invalid_{field}"), format!("{field} must be at most {most} texts of 1 to {limit} characters")));
+    }
+    Ok(texts)
 }
 
 fn names_someone(name: &str) -> bool {
@@ -207,12 +283,66 @@ fn open_to_new_work(db: &Connection, run: &str) -> Result<(), Refusal> {
 
 impl Ask {
     fn parse(body: &Value) -> Result<Self, Refusal> {
-        let choices = body.get("choices").cloned().unwrap_or(json!([]));
-        let fits = |choice: &Value| choice.as_str().is_some_and(|text| !text.trim().is_empty() && text.chars().count() <= CHOICE_LIMIT);
-        if !choices.as_array().is_some_and(|all| all.len() <= CHOICES && all.iter().all(fits)) {
-            return Err(refuse(400, "invalid_choices", format!("choices must be at most {CHOICES} texts of 1 to {CHOICE_LIMIT} characters")));
+        let (request, revises) = (request_id(body)?, given(body, "revises", PLACE_LIMIT)?);
+        if request.is_some() && revises.is_some() {
+            return Err(refuse(400, "invalid_request", "revises needs no requestId. The same words again change nothing"));
         }
-        Ok(Self { question: exact_words(body, "question")?.to_owned(), choices, request: request_id(body)? })
+        Ok(Self {
+            question: exact_words(body, "question", TEXT_LIMIT)?.to_owned(),
+            choices: texts(body, "choices", CHOICES, CHOICE_LIMIT)?,
+            references: texts(body, "references", REFERENCES, PLACE_LIMIT)?,
+            request,
+            revises: revises.map(str::to_owned),
+        })
+    }
+
+    fn is(&self, wording: &Value) -> bool {
+        wording["question"] == self.question && wording["choices"] == self.choices && wording["references"] == self.references
+    }
+
+    fn was(&self, found: &Decision) -> bool {
+        found.earlier.iter().chain([&found.wording()]).any(|wording| self.is(wording))
+    }
+
+    fn reword(&self, db: &Connection, asker: &Asker, id: &str) -> Result<(u16, Value), Refusal> {
+        let mine = |found: &Decision| {
+            (found.run.as_deref().unwrap_or(""), &found.task, &found.asked_by) == (&asker.run, &asker.task, &asker.name)
+                && (found.run.is_some() || found.project == asker.project)
+        };
+        let Some(found) = read(db, NAMED, [id]).map_err(unavailable)?.pop().filter(mine) else {
+            return Err(refuse(404, "question_not_found", "You have no question with this ID. Only the one who asked it can give it other words, from the same project, and a lead with its teamId."));
+        };
+        if self.is(&found.wording()) {
+            return Ok((200, found.named(db)?));
+        }
+        if let Some(first) = &found.answer {
+            return Err(found.resolved(db, first));
+        }
+        if found.id != id {
+            return Err(found.reworded(db));
+        }
+        if found.earlier.len() >= REWORDINGS {
+            return Err(refuse(429, "too_many_rewordings", format!("This question already got other words {REWORDINGS} times. Leave it as it is, and go on with work that does not depend on it.")));
+        }
+        let earlier: Vec<Value> = found.earlier.iter().cloned().chain([found.wording()]).collect();
+        let new = self.write(db, asker, Some(&found.id))?;
+        db.execute(
+            "UPDATE user_questions SET event_id=?1,choices=?2,refs=?3,earlier=?4 WHERE event_id=?5",
+            params![new, stored(&self.choices), stored(&self.references), json!(earlier).to_string(), found.id],
+        )
+        .map_err(unavailable)?;
+        Ok((201, find(db, &new)?.named(db)?))
+    }
+
+    fn write(&self, db: &Connection, asker: &Asker, instead_of: Option<&str>) -> Result<String, Refusal> {
+        let (id, at) = (projects::new_id(), projects::now()?);
+        db.execute(
+            "INSERT INTO events(id,run_id,kind,actor,thread_id,body,created) VALUES(?1,?2,'user_question',?3,?4,?5,?6)",
+            params![id, asker.run, asker.name, instead_of, self.question, at],
+        )
+        .map_err(unavailable)?;
+        db.execute("UPDATE runs SET updated=?1 WHERE id=?2", params![at, asker.run]).map_err(unavailable)?;
+        Ok(id)
     }
 
     fn record(&self, state: &Path, asker: &Asker) -> Result<(u16, Value), Refusal> {
@@ -221,19 +351,23 @@ impl Ask {
         if !asker.run.is_empty() {
             open_to_new_work(&tx, &asker.run)?;
         }
+        if let Some(id) = &self.revises {
+            let reworded = self.reword(&tx, asker, id)?;
+            tx.commit().map_err(unavailable)?;
+            return Ok(reworded);
+        }
         let Asker { run, task, project, name, open_limit } = asker;
         let repeated = match &self.request {
             Some(id) => read(&tx, &format!("{SAME_ASKER} AND q.request_id=?5"), params![run, task, project, name, id]).map_err(unavailable)?.pop(),
             None => None,
         };
-        let same = |found: &Decision| found.question == self.question && found.choices == self.choices;
-        if repeated.as_ref().is_some_and(|found| !same(found)) {
+        if repeated.as_ref().is_some_and(|found| !self.was(found)) {
             return Err(refuse(409, "request_id_conflict", "This requestId belongs to another question"));
         }
         let mine = read(&tx, &format!("{SAME_ASKER} AND (q.answer_event_id IS NULL OR q.task_id IS NOT NULL)"), params![run, task, project, name])
             .map_err(unavailable)?;
         let count = mine.iter().filter(|found| found.answer.is_none()).count();
-        if let Some(found) = repeated.or_else(|| mine.into_iter().find(|found| self.request.is_none() && same(found))) {
+        if let Some(found) = repeated.or_else(|| mine.into_iter().find(|found| self.request.is_none() && self.was(found))) {
             return Ok((200, found.named(&tx)?));
         }
         if count >= *open_limit {
@@ -243,47 +377,44 @@ impl Ask {
                 format!("{count} of your questions already wait for the owner. Go on with work that does not depend on them."),
             ));
         }
-        let (id, at) = (projects::new_id(), projects::now()?);
-        let choices = self.choices.as_array().filter(|all| !all.is_empty()).map(|_| self.choices.to_string());
+        let id = self.write(&tx, asker, None)?;
         tx.execute(
-            "INSERT INTO events(id,run_id,kind,actor,body,created) VALUES(?1,?2,'user_question',?3,?4,?5)",
-            params![id, run, name, self.question, at],
+            "INSERT INTO user_questions(event_id,project_id,task_id,choices,request_id,refs) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![id, project, task, stored(&self.choices), self.request, stored(&self.references)],
         )
         .map_err(unavailable)?;
-        tx.execute(
-            "INSERT INTO user_questions(event_id,project_id,task_id,choices,request_id) VALUES(?1,?2,?3,?4,?5)",
-            params![id, project, task, choices, self.request],
-        )
-        .map_err(unavailable)?;
-        tx.execute("UPDATE runs SET updated=?1 WHERE id=?2", params![at, run]).map_err(unavailable)?;
         let asked = find(&tx, &id)?.named(&tx)?;
         tx.commit().map_err(unavailable)?;
         Ok((201, asked))
     }
 }
 
+fn stored(texts: &Value) -> Option<String> {
+    texts.as_array().filter(|all| !all.is_empty()).map(|_| texts.to_string())
+}
+
 fn ask(engine: &Engine, caller: &Caller, body: &Value) -> Result<(u16, Value), Refusal> {
     let asker = match caller {
         Caller::Owner if body.get("teamId").is_some() => {
-            known_fields(body, &["question", "choices", "requestId", "teamId"])?;
+            known_fields(body, &[&ASKED[..], &["teamId"]].concat())?;
             let run = body["teamId"].as_str().filter(|run| !run.is_empty());
             let run = run.ok_or_else(|| refuse(400, "invalid_team_id", "teamId must be the ID of a team"))?;
             Asker { run: run.to_owned(), task: None, project: None, name: LEAD.into(), open_limit: usize::MAX }
         }
         Caller::Owner => {
-            known_fields(body, &["question", "choices", "requestId", "cwd", "by"])?;
+            known_fields(body, &[&ASKED[..], &["cwd", "by"]].concat())?;
             Asker { run: String::new(), task: None, project: project_of(engine, body)?, name: sender(body)?, open_limit: usize::MAX }
         }
         Caller::Worker { task, agent, project } => {
-            known_fields(body, &["question", "choices", "requestId"])?;
+            known_fields(body, &ASKED)?;
             Asker { run: String::new(), task: Some(task.clone()), project: project.clone(), name: agent.clone(), open_limit: OPEN_LIMIT }
         }
         Caller::TeamMember { run, participant } => {
-            known_fields(body, &["question", "choices", "requestId"])?;
+            known_fields(body, &ASKED)?;
             Asker { run: run.clone(), task: None, project: None, name: participant.clone(), open_limit: OPEN_LIMIT }
         }
         Caller::ProjectMember { project, participant, .. } => {
-            known_fields(body, &["question", "choices", "requestId"])?;
+            known_fields(body, &ASKED)?;
             Asker { run: String::new(), task: None, project: Some(project.clone()), name: participant.clone(), open_limit: OPEN_LIMIT }
         }
     };
@@ -304,11 +435,25 @@ fn project_of(engine: &Engine, body: &Value) -> Result<Option<String>, Refusal> 
     }))
 }
 
-fn settle(state: &Path, id: &str, caller: &Caller, by: &str, within: &Option<Reach>, body: &Value) -> Result<Value, Refusal> {
-    let words = exact_words(body, "answer")?;
-    if words.trim() == "..." {
-        return Err(refuse(400, "invalid_answer", "Put your answer in place of the dots: agent-relay answer ID \"your answer\""));
+impl<'a> Report<'a> {
+    fn parse(body: &'a Value, by: &'a str) -> Result<Self, Refusal> {
+        let words = exact_words(body, "answer", TEXT_LIMIT)?;
+        if words.trim() == "..." {
+            return Err(refuse(400, "invalid_answer", "Put your answer in place of the dots: agent-relay answer ID \"your answer\""));
+        }
+        let (source, interpretation) = (given(body, "source", PLACE_LIMIT)?, given(body, "interpretation", TEXT_LIMIT)?);
+        if by == OWNER && (source.is_some() || interpretation.is_some()) {
+            return Err(refuse(400, "invalid_request", "source and interpretation belong to an agent that passes on what the owner said, not to an answer that the owner gives here"));
+        }
+        Ok(Self { words, by, source, interpretation })
     }
+
+    fn is(&self, first: &Answer) -> bool {
+        (self.words, self.by, self.source, self.interpretation) == (first.words.as_str(), first.recorded_by.as_str(), first.source.as_deref(), first.interpretation.as_deref())
+    }
+}
+
+fn settle(state: &Path, id: &str, caller: &Caller, within: &Option<Reach>, report: &Report) -> Result<Value, Refusal> {
     let store = state.join(crate::stores::TEAMS);
     if !store.exists() {
         return Err(not_found());
@@ -323,17 +468,10 @@ fn settle(state: &Path, id: &str, caller: &Caller, by: &str, within: &Option<Rea
         return Err(not_found());
     }
     if let Some(first) = &asked.answer {
-        if first.recorded_by == by && first.words == words {
-            return asked.named(&tx);
-        }
-        let recorded = if first.recorded_by == OWNER { String::new() } else { format!(", as reported by {}", first.recorded_by) };
-        let (status, mut refusal) = refuse(
-            409,
-            "question_resolved",
-            format!("This question has an answer{recorded}: \"{}\". The first answer counts. To decide again, ask a new question.", first.words),
-        );
-        refusal["decision"] = asked.named(&tx)?;
-        return Err((status, refusal));
+        return if asked.id == id && report.is(first) { asked.named(&tx) } else { Err(asked.resolved(&tx, first)) };
+    }
+    if asked.id != id {
+        return Err(asked.reworded(&tx));
     }
     let (answer, at) = (projects::new_id(), projects::now()?);
     let lead: Option<String> = match &asked.run {
@@ -343,7 +481,7 @@ fn settle(state: &Path, id: &str, caller: &Caller, by: &str, within: &Option<Rea
     let record = || -> rusqlite::Result<()> {
         tx.execute(
             "INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,body,created) VALUES(?1,?2,'user_answer',?3,?4,?5,?6,?7)",
-            params![answer, asked.run.as_deref().unwrap_or(""), by, asked.run.as_ref().map(|_| &asked.asked_by), id, words, at],
+            params![answer, asked.run.as_deref().unwrap_or(""), report.by, asked.run.as_ref().map(|_| &asked.asked_by), id, report.words, at],
         )?;
         if let Some(lead) = &lead {
             for reader in BTreeSet::from([lead, &asked.asked_by]) {
@@ -351,7 +489,10 @@ fn settle(state: &Path, id: &str, caller: &Caller, by: &str, within: &Option<Rea
             }
             tx.execute("UPDATE runs SET updated=?1 WHERE id=?2", params![at, asked.run])?;
         }
-        tx.execute("UPDATE user_questions SET answer_event_id=?1 WHERE event_id=?2", params![answer, id])?;
+        tx.execute(
+            "UPDATE user_questions SET answer_event_id=?1,source=?2,interpretation=?3 WHERE event_id=?4",
+            params![answer, report.source, report.interpretation, id],
+        )?;
         Ok(())
     };
     record().map_err(unavailable)?;
@@ -379,18 +520,18 @@ fn who_hears(engine: &Engine, settled: &Value) -> String {
 fn answer(engine: &Engine, caller: &Caller, id: &str, body: &Value) -> Result<(u16, Value), Refusal> {
     let (by, within) = match caller {
         Caller::Owner => {
-            known_fields(body, &["answer", "by"])?;
+            known_fields(body, &[&ANSWERED_WITH[..], &["by"]].concat())?;
             (sender(body)?, None)
         }
         Caller::ProjectMember { project, participant, .. } => {
-            known_fields(body, &["answer"])?;
+            known_fields(body, &ANSWERED_WITH)?;
             (participant.clone(), Some(Reach { asker: None, project: Some(project.clone()) }))
         }
         Caller::Worker { .. } | Caller::TeamMember { .. } => {
             return Err(refuse(403, "owner_required", "Only the owner answers a question, or an agent that the owner added to the project passes the owner's words on. Go on with work that does not depend on the answer."));
         }
     };
-    let settled = settle(&engine.state_dir, id, caller, &by, &within, body)?;
+    let settled = settle(&engine.state_dir, id, caller, &within, &Report::parse(body, &by)?)?;
     let heard = who_hears(engine, &settled);
     Ok((200, json!({"decision": settled, "message": heard})))
 }

@@ -281,7 +281,7 @@ pub(crate) fn snapshot(db: &Connection, id: &str, full: bool) -> Result<Option<V
     );
     if full {
         let mut summary: Option<Value> = None;
-        let mut answered_threads: HashSet<&str> = HashSet::new();
+        let mut closed_questions: HashSet<&str> = HashSet::new();
         let mut question_indices: Vec<usize> = Vec::new();
         let mut event_index: HashMap<&str, usize> = HashMap::with_capacity(events.len());
         for (idx, e) in events.iter().enumerate() {
@@ -292,13 +292,11 @@ pub(crate) fn snapshot(db: &Connection, id: &str, full: bool) -> Result<Option<V
                 Some("summary") => {
                     summary = Some(json!({"text": e["body"], "updated": e["created"]}));
                 }
-                Some("user_answer") => {
-                    if let Some(tid) = e.get("thread_id").and_then(Value::as_str) {
-                        answered_threads.insert(tid);
-                    }
-                }
                 Some("user_question") => question_indices.push(idx),
                 _ => {}
+            }
+            if let (Some("user_answer" | "user_question"), Some(tid)) = (e["kind"].as_str(), e["thread_id"].as_str()) {
+                closed_questions.insert(tid);
             }
         }
         let questions: Vec<Value> = question_indices
@@ -306,7 +304,7 @@ pub(crate) fn snapshot(db: &Connection, id: &str, full: bool) -> Result<Option<V
             .filter_map(|idx| {
                 let e = &events[idx];
                 let eid = e.get("id").and_then(Value::as_str);
-                if eid.is_some_and(|id| answered_threads.contains(id)) {
+                if eid.is_some_and(|id| closed_questions.contains(id)) {
                     return None;
                 }
                 let mut cloned = e.clone();

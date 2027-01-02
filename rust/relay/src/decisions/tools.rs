@@ -12,6 +12,9 @@ pub fn tools(role: Role) -> Vec<Value> {
         "inputSchema": {"type":"object","additionalProperties":false,"properties":{
             "question": {"type":"string","description":"All the owner needs to decide"},
             "choices": {"type":"array","items":{"type":"string"}},
+            "references": {"type":"array","items":{"type":"string"},"description":"Links, files or task IDs that show the background"},
+            "revises": {"type":"string","description":"ID of your open question that this one replaces"},
+            "requestId": {"type":"string","description":"Your own key. A repeat with it asks only once"},
             "id": {"type":"string","description":"Instead of question"},
             "waitMs": {"type":"integer","minimum":1,"description":"With id: wait for the answer, if nothing else can go on"},
         }},
@@ -29,6 +32,8 @@ pub fn tools(role: Role) -> Vec<Value> {
         "inputSchema": {"type":"object","required":["id","answer"],"additionalProperties":false,"properties":{
             "id": {"type":"string"},
             "answer": {"type":"string","description":"The owner's exact words, not shortened"},
+            "source": {"type":"string","description":"Where the owner said it, such as a link to the chat"},
+            "interpretation": {"type":"string","description":"What you take the words to mean, if they leave it open"},
         }},
         "annotations": annotations,
     });
@@ -79,8 +84,9 @@ fn read(id: &str, wait: Option<u64>) -> Result<Value, String> {
     read.map_err(decision_cli::explained)
 }
 
-fn settle(id: &str, answer: &Value, by: Option<&str>) -> Result<Value, String> {
-    let mut body = json!({"answer": answer});
+fn settle(id: &str, args: &Map<String, Value>, by: Option<&str>) -> Result<Value, String> {
+    let mut body = json!(args);
+    body.as_object_mut().and_then(|fields| fields.remove("id"));
     if let Some(by) = by {
         body["by"] = json!(by);
     }
@@ -92,14 +98,14 @@ pub fn call(name: &str, params: &Value, args: &Map<String, Value>, schema: &Valu
     let by = client_name(params).or(CONNECTED_CLIENT.get().map(String::as_str));
     let id = args.get("id").and_then(Value::as_str);
     let takes: &[&str] = match id {
-        Some(_) => &["id", "answer", "waitMs"],
-        None => &["question", "choices", "teamId"],
+        Some(_) => &["id", "answer", "source", "interpretation", "waitMs"],
+        None => &["question", "choices", "references", "revises", "requestId", "teamId"],
     };
     if !args.contains_key(takes[0]) || args.keys().any(|key| !takes.contains(&key.as_str())) {
-        return Err((-32602, "Give either question, to ask it, or id, to read one, with waitMs to wait for its answer".into()));
+        return Err((-32602, "Give either question, to ask it, with revises to replace an open one, or id, to read one, with waitMs to wait for its answer".into()));
     }
     let reply = match id {
-        Some(id) if name == "settle_decision" => settle(id, &args["answer"], by.filter(|_| role == Role::Owner)),
+        Some(id) if name == "settle_decision" => settle(id, args, by.filter(|_| role == Role::Owner)),
         Some(id) => read(id, args.get("waitMs").and_then(Value::as_u64)),
         None => ask(args, role, by),
     };

@@ -264,21 +264,29 @@ The MCP tools `request_decision` and `settle_decision` and the commands `agent-r
 
 | Route | Who | What |
 |---|---|---|
-| `POST /v1/decisions` | everyone | Ask: `question`, and optionally `choices` (at most 10) and `requestId`. The owner also sends `cwd`, the folder whose project it belongs to, and `by`, or only `teamId` to ask as the lead of that team, whose inbox then gets the answer. Returns `201`, or `200` with the same question for the same `requestId`. Without a `requestId`, the same words and choices of the same asker are the same question while it is open. For a worker that also holds after the answer, which is then in the reply. |
+| `POST /v1/decisions` | everyone | Ask: `question`, and optionally `choices` (at most 10), `references` (at most 10 links, files or task IDs that show the background), and `requestId` or `revises`. The owner also sends `cwd`, the folder whose project it belongs to, and `by`, or only `teamId` to ask as the lead of that team, whose inbox then gets the answer. Returns `201`, or `200` with the same question for the same `requestId`. Without a `requestId`, the same words, choices and references of the same asker are the same question while it is open. For a worker that also holds after the answer, which is then in the reply. |
 | `GET /v1/decisions` | everyone | `count` and `decisions`, open ones first and then the 100 settled last. `state=open` or `settled` narrows it, and so does `project=ID` for the owner. |
-| `GET /v1/decisions/:id` | everyone | One question. `waitMs` waits for its answer, with the limits of `GET /v1/tasks/:id`. |
-| `POST /v1/decisions/:id/answer` | owner, agent of the project | `answer`. An agent of the project is recorded by its own name. The owner also sends `by`: your name when you pass an answer on, also when the owner typed it in a chat. Only the page and `agent-relay answer` in a terminal send `owner`, and Relay believes it. Returns the `decision` and a `message` that says who hears it. |
+| `GET /v1/decisions/:id` | everyone | One question, also by the ID of its earlier words. `waitMs` waits for its answer, with the limits of `GET /v1/tasks/:id`. |
+| `POST /v1/decisions/:id/answer` | owner, agent of the project | `answer`. An agent that passes it on can add `source`, where the owner said it, and `interpretation`, what it takes the words to mean. An agent of the project is recorded by its own name. The owner also sends `by`: your name when you pass an answer on, also when the owner typed it in a chat. Only the page and `agent-relay answer` in a terminal send `owner`, and Relay believes it. Returns the `decision` and a `message` that says who hears it. |
 
 A worker sees the questions of its task's project, a team participant those of its team and its
 project, and an agent of a project those of this project. An answer to a team participant goes to
 its inbox and to the lead's. A worker and a team participant get `403 owner_required` when they
-answer. A question and an answer have at most 2000 characters. `409 question_resolved` carries the first answer, and the same words from the same recorder are a repeat with `200`,
+answer. A question, an answer and an `interpretation` have at most 2000 characters, a reference and a
+`source` at most 500. Relay does not look whether a link works. `409 question_resolved` carries the first answer, and the same words from the same recorder are a repeat with `200`,
 `409 request_id_conflict` means that the `requestId` belongs to another question, and
 `429 too_many_open_questions` that five questions of this agent are open. The former
 `/v1/teams/{teamId}/questions` answers `410` and names the tool that took its place.
 
+An ID names exact words. `revises` with the ID of your own open question puts new words, choices and
+references in its place, under a new ID. Give all of them again. An answer to the earlier ID then gets
+`409 question_reworded` with the new words, and records nothing. Reading or waiting with the earlier ID
+goes on. The same new words again are a repeat, and after ten times it is `429 too_many_rewordings`.
+
 A decision has `id`, `project`, `teamId`, `taskId`, `askedBy`, `askedAt`, `question`,
-`choices`, `answer`, `recordedBy` and `answeredAt`.
+`choices`, `answer`, `recordedBy` and `answeredAt`. Only when there is one, it also has `references`,
+`revision` (2 after the first new words), `source` and `interpretation`. One question read by its ID
+has `earlier`, the words before with their IDs.
 
 ### The page
 
@@ -621,8 +629,8 @@ the underlying Relay task.
 | `get_delegation_policy` | `{ workspace?, sessionId?, taskId? }` | Effective preference policy for a scope. |
 | `get_usage` | `{ workspace?, sessionId?, taskId? }` | Current concurrency and optional task-tree usage. |
 | `propose_policy_change` | `{ changes, reason, workspace?, sessionId?, taskId? }` | Creates a pending suggestion for an owner; it does not apply the change. |
-| `request_decision` | `{ question, choices?, teamId? }` or `{ id, waitMs? }` | Asks the owner, or reads one question. Returns the [decision](#decisions). `answer` is null until the owner answered, also when `waitMs` ended first. A `waitMs` above the relay limit is clamped to it. A lead gives `teamId`; otherwise the question belongs to the project of the folder that the MCP server runs in, and for a worker to that of its task. |
-| `settle_decision` | `{ id, answer }` | Records the exact words that the owner gave in the chat. Only with the owner's credential, or as an agent of the project. The name of the MCP client, or of that agent, is recorded with them, and every reader sees the answer as reported by it. |
+| `request_decision` | `{ question, choices?, references?, revises?, requestId?, teamId? }` or `{ id, waitMs? }` | Asks the owner, or reads one question. Returns the [decision](#decisions). `answer` is null until the owner answered, also when `waitMs` ended first. A `waitMs` above the relay limit is clamped to it. A lead gives `teamId`; otherwise the question belongs to the project of the folder that the MCP server runs in, and for a worker to that of its task. |
+| `settle_decision` | `{ id, answer, source?, interpretation? }` | Records the exact words that the owner gave in the chat, and apart from them where that was and what you take them to mean. Only with the owner's credential, or as an agent of the project. The name of the MCP client, or of that agent, is recorded with them, and every reader sees the answer as reported by it. |
 | `list_policy_changes` | `{}` | Global delegation preference change history. |
 
 Each result is returned as `content: [{ type: "text", text: "<json>" }]` plus

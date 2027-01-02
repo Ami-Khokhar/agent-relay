@@ -164,11 +164,14 @@ exit code 1. Workers and team participants do not receive this answer.
 
 An agent that needs you to decide something asks with the MCP tool `request_decision`, or with
 `agent-relay ask "Question?" -o yes -o no` in a shell, where `--wait` waits for the answer and
-prints it. In a team, each member can do this too, and its lead gets a copy of the answer. You
+prints it. `-r` adds a link, a file or a task ID that shows the background. In a team, each member can do this too, and its lead gets a copy of the answer. You
 answer with `agent-relay answer ID "your answer"`, also when the agent, its team or Relay has
 stopped in the meantime. The choices are only an offer: your words count, and the first answer
-stays. When you answer in a chat instead, the agent there records your exact words with
-`settle_decision`, and Relay shows them as reported by that agent. An agent that you added to
+stays. When the agent words an open question anew, with `--revises ID`, it gets a new ID. An answer
+to the earlier ID is refused and shows the new words, so your yes never counts for a text that you
+did not see. When you answer in a chat instead, the agent there records your exact words with
+`settle_decision`, and Relay shows them as reported by that agent. It can add where you said them and
+what it takes them to mean, and both stay apart from your words. An agent that you added to
 the [project](#add-an-agent-to-a-project) can do this for the questions of its project, with or
 without a lead. An agent that Relay started, for a task or in a team, cannot. In
 Codex, Relay knows a worker only by the `env_vars` line of the registration below. In a worker,

@@ -561,6 +561,158 @@ class DecisionTest(unittest.TestCase):
         surfaces = {item['body'] for item in self.request('GET', '/v1/history/conversations')['messages']}
         self.assertNotIn('Alone?', surfaces)
 
+    def test_an_answer_counts_only_for_the_words_that_its_id_names(self):
+        first = self.ask('Drop the table?', by='codex', choices=['yes', 'no'], references=['task-1'])
+        path = '/v1/decisions/%s' % first['id']
+        heard = []
+        waiter = threading.Thread(target=lambda: heard.append(self.request('GET', path + '?waitMs=15000')['decision']))
+        waiter.start()
+        new = {'question': 'Drop the table and its backup?', 'choices': ['both', 'none'], 'revises': first['id'], 'by': 'codex'}
+        second = self.ask(**new)
+        self.assertNotEqual(second['id'], first['id'])
+        self.assertEqual((second['question'], second['choices'], second['revision'], second['askedAt'], 'references' in second),
+                         ('Drop the table and its backup?', ['both', 'none'], 2, first['askedAt'], False))
+        self.assertEqual(second['earlier'], [{field: first[field] for field in ('id', 'askedAt', 'question', 'choices', 'references')}])
+        self.assertEqual(self.ask(**new), second)
+        self.assertEqual(self.ask('Drop the table?', by='codex', choices=['yes', 'no'], references=['task-1']), second)
+
+        late = self.from_a_terminal('answer', first['id'], 'yes')
+        self.assertEqual((late.returncode, late.stdout), (2, ''))
+        for text in ('other words now: "Drop the table and its backup?"', 'Nothing was recorded', second['id']):
+            self.assertIn(text, late.stderr)
+        refused = self.request('POST', path + '/answer', {'answer': 'yes', 'by': 'owner'}, 409)
+        self.assertEqual((refused['error'], refused['decision']), ('question_reworded', second))
+        self.assertEqual(self.request('POST', '/v1/decisions', {**new, 'question': 'Else?', 'cwd': str(self.root / 'shop')}, 409)['error'], 'question_reworded')
+        waiting, = self.status()['needsYou']['items']
+        self.assertEqual((waiting['id'], waiting['title'], waiting['revision']), (second['id'], second['question'], 2))
+        self.assertIn('other words than before', ' '.join(self.from_a_terminal('status').stdout.split()))
+        self.assertNotIn('earlier', self.decisions()[0])
+
+        self.assertEqual(heard, [])
+        self.assertEqual(self.from_a_terminal('answer', second['id'], 'both').returncode, 0)
+        waiter.join(20)
+        self.assertEqual([(found['id'], found['answer']) for found in heard], [(second['id'], 'both')])
+        self.relay.stop()
+        self.relay.start()
+        self.assertEqual(self.request('GET', path)['decision'], heard[0])
+        for earlier in ('both', 'yes'):
+            self.assertEqual(self.request('POST', path + '/answer', {'answer': earlier, 'by': 'owner'}, 409)['error'], 'question_resolved')
+        again = self.request('POST', '/v1/decisions', {'question': 'Else?', 'revises': second['id'], 'by': 'codex', 'cwd': str(self.root / 'shop')}, 409)
+        self.assertEqual((again['error'], again['decision']['answer']), ('question_resolved', 'both'))
+        self.assertEqual(self.ask(**new)['answer'], 'both')
+        self.assertEqual(len(self.decisions()), 1)
+
+    def test_an_answer_and_new_words_at_the_same_moment_never_mix(self):
+        for n in range(12):
+            first, replies, ready = self.ask('Question %d?' % n, by='codex'), {}, threading.Barrier(2)
+            def send(name, path, body):
+                ready.wait()
+                replies[name] = self.relay.request('POST', path, body)
+            threads = [threading.Thread(target=send, args=sent) for sent in (
+                ('answer', '/v1/decisions/%s/answer' % first['id'], {'answer': 'yes', 'by': 'owner'}),
+                ('words', '/v1/decisions', {'question': 'Other %d?' % n, 'revises': first['id'], 'by': 'codex', 'cwd': str(self.root / 'shop')}))]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            kept = self.request('GET', '/v1/decisions/' + first['id'])['decision']
+            outcome = (replies['answer'][0], replies['words'][0], kept['question'], kept['answer'])
+            self.assertIn(outcome, [(200, 409, 'Question %d?' % n, 'yes'), (409, 201, 'Other %d?' % n, None)])
+
+    def test_only_the_one_who_asked_gives_a_question_other_words(self):
+        ann, bob, blogger = self.member('ann'), self.member('bob'), self.member('ann', 'blog')
+        def sends(token, **body):
+            return self.relay.request('POST', '/v1/decisions', body, token=token)
+        asked = sends(ann, question='Keep it?')[1]['decision']
+        for token in (bob, blogger):
+            code, refused = sends(token, question='Drop it?', revises=asked['id'])
+            self.assertEqual((code, refused['error']), (404, 'question_not_found'))
+            self.assertNotIn('Keep it?', json.dumps(refused))
+        refused = self.request('POST', '/v1/decisions', {'question': 'Drop it?', 'revises': asked['id'], 'by': 'codex', 'cwd': str(self.root / 'shop')}, 404)
+        self.assertIn('Only the one who asked', refused['message'])
+        worker, own, reworded = self.work('shopper', ['http', 'POST', '/v1/decisions', {'question': 'Drop it?', 'revises': asked['id']}],
+                                          ['agent-relay', 'ask', 'Which port?'], ['agent-relay', 'ask', 'Which port?', '--revises', asked['id']])
+        self.assertEqual((worker[0], own[0], reworded[0]), (404, 0, 2))
+        self.assertEqual(self.request('GET', '/v1/decisions/' + asked['id'])['decision']['question'], 'Keep it?')
+        code, changed = sends(ann, question='Keep it for a year?', revises=asked['id'])
+        self.assertEqual((code, changed['decision']['askedBy'], changed['decision']['revision']), (201, 'ann', 2))
+        self.assertEqual(self.relay.request('GET', '/v1/decisions/' + asked['id'], token=blogger)[0], 404)
+        self.assertEqual(self.relay.request('GET', '/v1/decisions/' + asked['id'], token=bob)[1]['decision']['question'], 'Keep it for a year?')
+
+    def test_a_team_sees_only_the_newest_words_and_gets_their_answer(self):
+        team = self.team()
+        first = self.use_tool('request_decision', question='Port?', teamId=team)
+        self.assertIn('with its teamId', self.refusal('request_decision', question='Which port?', revises=first['id']))
+        second = self.use_tool('request_decision', question='Which port?', teamId=team, revises=first['id'])
+        third = self.use_tool('request_decision', question='Which port for the page?', teamId=team, revises=second['id'])
+        pending, = self.request('GET', '/v1/teams/' + team)['team']['questions']
+        self.assertEqual((pending['id'], pending['body']), (third['id'], 'Which port for the page?'))
+        states = {item['body']: item['status'] for item in self.request('GET', '/v1/history/conversations')['messages']}
+        self.assertEqual(states, {'Port?': None, 'Which port?': None, 'Which port for the page?': 'pending'})
+        self.use_tool('settle_decision', id=third['id'], answer=EXACT)
+        event, = self.request('GET', '/v1/teams/%s/inbox?unreadOnly=true' % team)['events']
+        self.assertEqual((event['body'], event['thread_id']), (EXACT, third['id']))
+        self.assertEqual(self.request('GET', '/v1/teams/' + team)['team']['questions'], [])
+        late = self.use_tool('request_decision', question='Host?', teamId=team)
+        self.request('POST', '/v1/teams/%s/close' % team, {})
+        self.assertIn('Closed team runs', self.refusal('request_decision', question='Which host?', teamId=team, revises=late['id']))
+
+    def test_a_question_shows_where_its_background_is(self):
+        places = ['https://example.com/pull/7', 'docs/\x1b[31mplan.md', 'https://example.com/' + 'deep/' * 60]
+        asked = self.use_tool('request_decision', question='Merge it?', references=places)
+        self.assertEqual(asked['references'], places)
+        self.assertEqual(self.status()['needsYou']['items'][0]['references'], places)
+        shown = self.from_a_terminal('status').stdout
+        self.assertNotIn('\x1b', shown)
+        self.assertRegex(shown, r'\n      see: https://example.com/pull/7, docs/ ?\[31mplan\.md,\n')
+        self.assertIn(places[2], shown)
+        self.assertNotEqual(self.use_tool('request_decision', question='Merge it?')['id'], asked['id'])
+        said, = self.work('shopper', ['agent-relay', 'ask', 'Ship it?', '-r', 'task-1', '--reference', 'notes.md'])
+        self.assertEqual((said[0], self.open_question('Ship it?')['references']), (0, ['task-1', 'notes.md']))
+        plain = self.open_question('Merge it?')
+        self.assertEqual({'references', 'revision', 'source', 'interpretation', 'earlier'} & set(plain), set())
+
+    def test_what_an_agent_takes_the_words_to_mean_stays_apart_from_them(self):
+        asked = self.use_tool('request_decision', question='Which one?')
+        report = {'id': asked['id'], 'answer': EXACT, 'source': 'https://gone.invalid/chat#4', 'interpretation': 'Drop it\nafter March'}
+        settled = self.use_tool('settle_decision', **report)
+        self.assertEqual({field: settled[field] for field in report}, report)
+        self.assertEqual(self.use_tool('settle_decision', **report), settled)
+        for other in ({**report, 'interpretation': 'Keep it'}, {'id': asked['id'], 'answer': EXACT}, {**report, 'source': 'elsewhere'}):
+            self.assertIn('has an answer', self.refusal('settle_decision', **other))
+        decided, = self.status()['decided']['items']
+        self.assertEqual((decided['answer'], decided['reportedBy'], decided['source'], decided['interpretation']),
+                         (EXACT, 'codex', report['source'], report['interpretation']))
+        shown = self.from_a_terminal('status').stdout
+        self.assertIn('      codex takes this to mean: Drop it\n        after March\n      said in: https://gone.invalid/chat#4\n', shown)
+        self.assertEqual(self.decisions()[0], settled)
+
+        own = self.ask('And this one?')
+        for field in ('source', 'interpretation'):
+            refused = self.request('POST', '/v1/decisions/%s/answer' % own['id'], {'answer': 'yes', 'by': 'owner', field: 'x'}, 400)
+            self.assertIn('passes on what the owner said', refused['message'])
+        self.assertEqual(self.from_a_terminal('answer', own['id'], 'yes', '--source', 'x').returncode, 2)
+        self.assertIsNone(self.decisions('?state=open')[0]['answer'])
+        waiter = self.start('shopper', ['agent-relay', 'ask', 'Go on?', '--wait'])
+        self.from_an_agent('answer', self.open_question('Go on?')['id'], EXACT, '--source', 'chat', '--interpretation', 'Go')
+        (code, heard, notes), = self.results(waiter)
+        self.assertEqual((code, heard), (0, EXACT + '\n'))
+        self.assertIn('reported by an agent.\nIt takes this to mean: Go\n', notes)
+
+    def test_a_key_of_its_own_keeps_equal_questions_apart_and_makes_a_repeat_safe(self):
+        keys = {key: self.use_tool('request_decision', question='Same words?', requestId=key)['id'] for key in ('one', 'two')}
+        self.assertNotEqual(keys['one'], keys['two'])
+        self.assertEqual(self.use_tool('request_decision', question='Same words?', requestId='one')['id'], keys['one'])
+        self.assertIn('another question', self.refusal('request_decision', question='Same words?', references=['x'], requestId='one'))
+        changed = self.use_tool('request_decision', question='New words?', revises=keys['one'])
+        self.assertEqual(self.use_tool('request_decision', question='Same words?', requestId='one')['id'], changed['id'])
+        self.assertIn('needs no requestId', self.refusal('request_decision', question='x', revises=changed['id'], requestId='three'))
+        self.assertEqual({item['id'] for item in self.decisions()}, {changed['id'], keys['two']})
+        self.from_an_agent('ask', 'Short?')
+        changed = self.from_an_agent('ask', 'Long enough?', '--revises', self.open_question('Short?')['id'])
+        self.assertEqual(self.from_an_agent('ask', 'Short?').stdout, changed.stdout)
+        self.assertIn('Long enough?', changed.stdout)
+
     def test_an_agent_asks_waits_and_passes_on_the_words_of_the_owner(self):
         asked = self.use_tool('request_decision', question='Keep it?', choices=['yes', 'no'])
         self.assertEqual((asked['askedBy'], asked['project']['name'], asked['choices'], asked['answer']), ('codex', 'shop', ['yes', 'no'], None))
@@ -695,14 +847,22 @@ class DecisionTest(unittest.TestCase):
         self.assertEqual(results[5][1]['error'], 'too_many_open_questions')
         self.assertEqual(len(self.decisions('?state=open')), 5)
         for field, value in (('question', ' \n'), ('question', 'x' * 2001), ('question', 3), ('choices', 'yes'), ('choices', ['yes', ' ']),
-                             ('choices', ['x' * 201]), ('choices', [str(n) for n in range(11)]), ('requestId', 'a b'), ('extra', 1)):
+                             ('choices', ['x' * 201]), ('choices', [str(n) for n in range(11)]), ('requestId', 'a b'), ('extra', 1),
+                             ('references', 'x'), ('references', [' ']), ('references', ['x' * 501]), ('references', ['x'] * 11), ('revises', ''), ('revises', 7)):
             self.request('POST', '/v1/decisions', {'question': 'Ok?', field: value}, 400)
         whole = self.ask('x' * 1990 + ' the end?')
         self.assertIn('the end?', self.status()['needsYou']['items'][-1]['title'])
         for words in ('', ' \n', '...', 'x' * 2001, None):
             self.request('POST', '/v1/decisions/%s/answer' % whole['id'], {'answer': words}, 400)
         self.assertIn('Put your answer in place of', self.from_a_terminal('answer', whole['id'], '...').stderr)
+        for field, value in (('source', ' '), ('source', 'x' * 501), ('interpretation', 'x' * 2001), ('interpretation', 1)):
+            self.request('POST', '/v1/decisions/%s/answer' % whole['id'], {'answer': 'yes', field: value}, 400)
         self.request('POST', '/v1/decisions/%s/answer' % whole['id'], {'answer': '-1'})
+        asked = self.ask('Words 0?', by='codex')['id']
+        for n in range(1, 11):
+            asked = self.ask('Words %d?' % n, by='codex', revises=asked)['id']
+        refused = self.request('POST', '/v1/decisions', {'question': 'Words 11?', 'by': 'codex', 'revises': asked, 'cwd': str(self.root / 'shop')}, 429)
+        self.assertEqual(refused['error'], 'too_many_rewordings')
 
     def test_cancelling_a_task_or_moving_its_folder_keeps_the_question(self):
         task = self.start('shopper', ['agent-relay', 'ask', 'Keep it?', '--wait'])
@@ -721,7 +881,7 @@ class DecisionTest(unittest.TestCase):
         self.request('POST', '/v1/decisions/%s/answer' % told, {'answer': 'Relay', 'by': 'lead'})
         self.relay.stop()
         with sqlite3.connect(self.relay.state / 'teams.sqlite3') as db:
-            for column in ('project_id', 'task_id', 'choices', 'request_id'):
+            for column in ('project_id', 'task_id', 'choices', 'request_id', 'refs', 'earlier', 'source', 'interpretation'):
                 db.execute('ALTER TABLE user_questions DROP COLUMN ' + column)
         self.relay.start()
         status = self.status()

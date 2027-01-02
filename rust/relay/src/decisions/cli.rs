@@ -13,6 +13,10 @@ pub struct Ask {
     question: String,
     #[arg(short = 'o', long = "option", value_name = "CHOICE", help = "A choice to offer, once for each: -o yes -o no. The owner can also answer something else")]
     choices: Vec<String>,
+    #[arg(short = 'r', long = "reference", value_name = "PLACE", help = "A link, a file or a task ID that shows the background, once for each")]
+    references: Vec<String>,
+    #[arg(long, value_name = "ID", help = "Put this question in the place of your open question ID. An answer to the earlier words is then refused")]
+    revises: Option<String>,
     #[arg(long, help = "Wait for the answer and print only its exact words. A worker that repeats the command does not ask twice")]
     wait: bool,
 }
@@ -23,6 +27,10 @@ pub struct Answer {
     id: String,
     #[arg(allow_hyphen_values = true, help = "Your answer, in quotes. Relay keeps your exact words")]
     answer: String,
+    #[arg(long, value_name = "PLACE", help = "For an agent that passes the answer on: where the owner said it, such as a link to the chat")]
+    source: Option<String>,
+    #[arg(long, value_name = "TEXT", help = "For an agent that passes the answer on: what it takes the words to mean. Shown apart from them")]
+    interpretation: Option<String>,
 }
 
 fn typed_by_a_person() -> bool {
@@ -62,7 +70,10 @@ fn send(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String>
 
 impl Ask {
     pub fn run(self) -> Result<(), String> {
-        let mut body = json!({"question": self.question, "choices": self.choices});
+        let mut body = json!({"question": self.question, "choices": self.choices, "references": self.references});
+        if let Some(id) = &self.revises {
+            body["revises"] = json!(id);
+        }
         if client::is_owner() {
             body["cwd"] = json!(std::env::current_dir().map_err(|e| e.to_string())?);
             if typed_by_a_person() {
@@ -81,7 +92,7 @@ impl Ask {
             print_answer(&wait_for_answer(id)?);
             return Ok(());
         }
-        println!("The question waits for the owner{}:{}", place(&asked), quoted("", &self.question, 2));
+        println!("The question waits for the owner{}:{}", place(&asked), quoted("", asked["question"].as_str().unwrap_or(""), 2));
         if !client::is_owner() {
             let wait = if client::role() == Ok(client::Role::Worker) { " The same command with --wait waits for it." } else { "" };
             println!("Go on with work that does not depend on the answer (question {id}).\nagent-relay status shows the answer.{wait}");
@@ -94,7 +105,8 @@ impl Ask {
 
 fn print_answer(settled: &Value) {
     if settled["recordedBy"] != "owner" {
-        eprintln!("This answer was reported by {}.", settled["recordedBy"].as_str().unwrap_or("an agent"));
+        let interpretation = settled["interpretation"].as_str().map(|text| quoted("It takes this to mean: ", text, 0));
+        eprintln!("This answer was reported by {}.{}", settled["recordedBy"].as_str().unwrap_or("an agent"), interpretation.unwrap_or_default());
     }
     println!("{}", settled["answer"].as_str().unwrap_or(""));
 }
@@ -129,6 +141,11 @@ impl Answer {
         let typed = typed_by_a_person() && client::is_owner();
         if typed {
             body["by"] = json!("owner");
+        }
+        for (field, text) in [("source", &self.source), ("interpretation", &self.interpretation)] {
+            if let Some(text) = text {
+                body[field] = json!(text);
+            }
         }
         let settled = send("POST", &format!("{path}/answer"), Some(&body))?;
         let decision = &settled["decision"];

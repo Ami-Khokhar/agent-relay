@@ -120,6 +120,31 @@ test('each group shows what Relay says as text, and an empty one says nothing in
   assert.match(page.known.gaps.textContent, /cannot read preferences: no/);
 });
 
+test('a question shows its background and only a web address is a link', async () => {
+  const places = ['https://example.com/pull/7', 'javascript:alert(1)', 'docs/plan.md'];
+  const page = await open({now: status({
+    needsYou: [question('q1', {references: places, revision: 2})],
+    decided: [question('q0', {answer: 'yes', reportedBy: 'pi', interpretation: 'Drop it', source: 'http://chat.example/4'})],
+  })});
+  const [asked] = page.cards('needsYou'), [decided] = page.cards('decided'), links = card => card.all(node => node.tag === 'a');
+  assert.match(asked.textContent, /See: https:\/\/example\.com\/pull\/7, javascript:alert\(1\), docs\/plan\.md/);
+  assert.match(asked.textContent, /other words than before/);
+  assert.deepEqual(links(asked).map(({href, target, rel}) => [href, target, rel]), [[places[0], '_blank', 'noopener noreferrer']]);
+  assert.match(decided.textContent, /yes.*pi takes this to mean: Drop it.*Said in: http:\/\/chat\.example\/4/);
+  assert.deepEqual(links(decided).map(link => link.href), ['http://chat.example/4']);
+});
+
+test('new words come as a new card, and the card with the earlier words takes no answer', async () => {
+  const page = await open({now: status({needsYou: [question('q1', {choices: ['yes']})]})}), [before] = page.cards('needsYou');
+  page.now = status({needsYou: [question('q2', {title: 'Drop all?', choices: ['yes'], revision: 2})]});
+  await page.poll();
+  const now = page.cards('needsYou').find(card => card !== before);
+  assert.match(before.textContent, /Keep q1\?.*This no longer waits for you/);
+  assert.ok(before.elements.every(control => control.disabled));
+  await page.press(now, 'yes');
+  assert.equal(page.requests.at(-2)[1], '/v1/decisions/q2/answer');
+});
+
 test('a choice is sent in its exact words and the card says who hears it', async () => {
   const page = await open({now: status({needsYou: [question('q1', {choices: [' yes, all ', 'no']}), question('q2')]})});
   page.replies['/v1/decisions/q1/answer'] = [200, {decision: {}, message: 'The worker still runs.'}];
