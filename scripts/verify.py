@@ -158,13 +158,12 @@ def run(check):
 def checks_for(path):
     def under(*places):
         return any(path == place or path.startswith(place + "/") for place in places)
+    workflow = path == ".github/workflows/agent-checks.yml"
     checks = []
-    if path in (".github/workflows/agent-checks.yml", "rust/build_revision.rs", "rust/development_build.rs"):
-        return ["artifactd", "relay"]
-    if under("rust/relay", "skills/agent-relay", "config", "scripts", "src", "examples"):
-        checks.append("relay")
-    elif under("rust"):
+    if workflow or under("rust") and not under("rust/relay"):
         checks.append("artifactd")
+    if workflow or under("rust", "skills", ".agents/skills", "config", "scripts", "src", "examples", "README.md"):
+        checks.append("relay")
     return checks
 
 

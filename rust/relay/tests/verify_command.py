@@ -91,14 +91,20 @@ class Checks(unittest.TestCase):
 
     def test_changed_paths_name_the_checks_that_they_need(self):
         both = 'fast artifactd relay'
-        for paths, needed in ((['README.md'], 'fast'), (['docs/decisions.md', '../elsewhere'], 'fast'),
+        for paths, needed in ((['GLOSSARY.md'], 'fast'), (['docs/decisions.md', '../elsewhere'], 'fast'),
                               (['rust/relay/src/mcp.rs'], 'fast relay'), (['rust/relay/tests/helper.py'], 'fast relay'),
-                              (['scripts/package-native.sh'], 'fast relay'), (['rust/src/web/view.html'], 'fast artifactd'),
-                              (['rust/Cargo.lock'], 'fast artifactd'), (['rust/build_revision.rs'], both), (['rust/development_build.rs'], both),
-                              (['.github/workflows/agent-checks.yml'], both), (['rust/relay/build.rs', 'rust/src/main.rs'], both)):
+                              (['rust/relay/build.rs'], 'fast relay'), (['rust/src/web/view.html'], both), (['rust/Cargo.lock'], both),
+                              (['rust/build_revision.rs'], both), (['rust/development_build.rs'], both),
+                              (['.github/workflows/agent-checks.yml'], both)):
             with self.subTest(paths=paths):
                 done, ran = self.verify('--changed', *paths)
                 self.assertEqual((done.stdout.strip(), ran), (needed, []), done.stderr)
+
+    def test_every_file_that_a_relay_test_reads_needs_the_relay_check(self):
+        read = {path for test in (ROOT / 'rust/relay/tests').glob('*.py')
+                for path in re.findall(r"""ROOT / ['"]([\w./-]+)""", test.read_text())} - {'docs'}
+        self.assertLessEqual({'README.md', 'rust/Cargo.toml', 'skills', 'src/server.py'}, read)
+        self.assertEqual([path for path in sorted(read) if 'relay' not in load_verify().checks_for(path)], [])
 
     def test_every_file_compiled_into_the_relay_needs_the_relay_check(self):
         build = (ROOT / 'rust/relay/build.rs').read_text()
