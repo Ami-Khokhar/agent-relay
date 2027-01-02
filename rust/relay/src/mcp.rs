@@ -93,7 +93,7 @@ fn tool(name: &str) -> Value {
                 "receipt" => json!({"type":"string","minLength":1,"description":"Receipt from the current claim; use the new receipt after redelivery."}),
                 "unreadOnly" => json!({"type":"boolean"}),
                 "project" => json!({"type":"string","minLength":1,"description":"Project ID or exact name"}),
-                "since" => json!({"type":"string","pattern":"^[0-9]+[mhd]$","description":"How far back stuck and done reach, such as 12h; default 72h"}),
+                "since" => json!({"type":"string","pattern":"^[0-9]+[mhd]$","description":"How far back stuck, done and decided reach, such as 12h; default 72h"}),
                 "agentId" if name == "get_relay_status" => json!({"type":"string","minLength":1,"maxLength":128}),
                 "require" if name == "get_relay_status" => json!({"type":"string","enum":["readOnly","resume","steer","teamMessaging"]}),
                 "check" if name == "get_relay_status" => json!({"type":"boolean"}),
@@ -123,11 +123,11 @@ fn tool(name: &str) -> Value {
 }
 fn instructions(owner: bool, participant: bool) -> &'static str {
     if participant {
-        "You work in a team that Agent Relay runs. Read your assignment with get_team, and look in get_team_inbox between steps. Acknowledge each message with ack_team_delivery, and answer with post_team_message."
+        "You work in a team that Agent Relay runs. Read your assignment with get_team, and look in get_team_inbox between steps. Acknowledge each message with ack_team_delivery, and answer with post_team_message. When only the owner can decide something, ask your lead with post_team_message, recipientId lead and requestKind question."
     } else if owner {
-        "Agent Relay is a shared environment where people and agents work together on projects. Call get_relay_status first: it shows what needs the owner, what is stuck, what runs, what is done and what the owner decided. To hand over work, call list_agents and then delegate, and read the result with get_task; do not start agent CLIs in a shell."
+        "Agent Relay is a shared environment where people and agents work together on projects. Call get_relay_status first: it shows what needs the owner, what is stuck, what runs, what is done and what the owner decided. To hand over work, call list_agents and then delegate, and read the result with get_task; do not start agent CLIs in a shell. When only the owner can decide something, ask with request_decision, with teamId when you lead a team, and when the owner answers a question in your chat, pass its id from get_relay_status and the exact words to settle_decision."
     } else {
-        "Agent Relay started you to do one task. Hand over a part of it with list_agents and delegate, and read the result with get_task; your limits are in get_delegation_policy. When only the owner can decide something, run agent-relay ask \"Question?\" in a shell, and agent-relay status to see what was decided."
+        "Agent Relay started you to do one task. Hand over a part of it with list_agents and delegate, and read the result with get_task; your limits are in get_delegation_policy. When only the owner can decide something, ask with request_decision; run agent-relay status in a shell to see what was decided before."
     }
 }
 #[cfg(test)]
@@ -137,9 +137,12 @@ fn handle(r: &Value, owner: bool) -> Result<Value, (i32, String)> {
 fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i32, String)> {
     let invalid = |s: &str| (-32602, s.to_string());
     match r["method"].as_str().unwrap_or("") {
-        "initialize" => Ok(
-            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":true,"listChanged":false}},"serverInfo":crate::skills::server_info(),"instructions":instructions(owner, participant)}),
-        ),
+        "initialize" => {
+            crate::decision_tools::remember_client(&r["params"]);
+            Ok(
+                json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":true,"listChanged":false}},"serverInfo":crate::skills::server_info(),"instructions":instructions(owner, participant)}),
+            )
+        }
         "ping" => Ok(json!({})),
         "tools/list" => {
             let mut tools: Vec<_> = if owner {
@@ -179,6 +182,7 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
                 );
             } else {
                 tools.extend(crate::tasks::tools());
+                tools.extend(crate::decision_tools::tools(owner));
             }
             Ok(json!({"tools": tools}))
         }
@@ -212,8 +216,21 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
                     .ok_or_else(|| invalid("arguments must be an object"))?;
                 return crate::tasks::call(name, args, schema);
             }
+            let decision_tools = crate::decision_tools::tools(owner);
+            if let Some(schema) = decision_tools.iter().find(|t| t["name"] == name) {
+                let empty = json!({});
+                let args = r["params"]
+                    .get("arguments")
+                    .unwrap_or(&empty)
+                    .as_object()
+                    .ok_or_else(|| invalid("arguments must be an object"))?;
+                return crate::decision_tools::call(name, &r["params"], args, schema, owner);
+            }
             if !owner {
                 return Err(invalid("Unknown tool"));
+            }
+            if let Some(advice) = crate::decision_tools::successor(name) {
+                return Err(invalid(&advice));
             }
             if let Some(schema) = crate::team_tools::tools()
                 .iter()
@@ -838,12 +855,13 @@ mod tests {
 
     /// Expected MCP catalog and dispatch access by caller role:
     /// - Owner (owner=true, participant=false): core owner tools, all team tools,
-    ///   owner_tools, artifact_tools, and task tools.
+    ///   owner_tools, artifact_tools, task tools and decision tools.
     /// - Participant (owner=false, participant=true): only the 5 participant team tools
     ///   (get_team, get_team_inbox, get_team_requests, post_team_message, ack_team_delivery);
     ///   every other owner tool is hidden from tools/list and rejected on direct tools/call
     ///   with -32602 ("Unknown tool").
-    /// - Task-scoped worker (owner=false, participant=false): only crate::tasks::tools();
+    /// - Task-scoped worker (owner=false, participant=false): only crate::tasks::tools()
+    ///   and request_decision;
     ///   every other owner tool is hidden from tools/list and rejected on direct tools/call
     ///   with -32602 ("Unknown tool").
     #[test]
@@ -875,6 +893,7 @@ mod tests {
         let expected_worker: std::collections::BTreeSet<String> = crate::tasks::tools()
             .into_iter()
             .map(|t| t["name"].as_str().unwrap().to_owned())
+            .chain(["request_decision".to_owned()])
             .collect();
 
         assert_eq!(participant_names, expected_participant);
@@ -894,6 +913,7 @@ mod tests {
             "list_sessions",
             "create_session",
             "publish_artifact",
+            "settle_decision",
         ] {
             assert!(owner_names.contains(name), "owner missing {name}");
         }

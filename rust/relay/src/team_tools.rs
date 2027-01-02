@@ -14,33 +14,16 @@ pub fn call(
     participant: bool,
 ) -> Result<Value, (i32, String)> {
     let invalid = |s: String| (-32602, s);
-    let input = &schema["inputSchema"];
-    let props = input["properties"].as_object().unwrap();
-    for key in input["required"].as_array().into_iter().flatten() {
-        let key = key.as_str().unwrap();
-        if !args.contains_key(key) {
-            return Err(invalid(format!("{key} is required")));
-        }
-    }
-    for (key, value) in args {
-        let Some(rule) = props.get(key) else {
-            return Err(invalid("Unknown argument".into()));
-        };
-        if !valid(value, rule) {
-            return Err(invalid(format!("Invalid {key}")));
-        }
-    }
-    for key in ["teamId", "questionId"] {
-        if let Some(id) = args.get(key).and_then(Value::as_str) {
-            if id.len() > 128
-                || id == "."
-                || id == ".."
-                || id.contains('/')
-                || id.contains('\\')
-                || id.contains('%')
-            {
-                return Err(invalid(format!("Invalid {key}")));
-            }
+    check_arguments(args, schema)?;
+    if let Some(id) = args.get("teamId").and_then(Value::as_str) {
+        if id.len() > 128
+            || id == "."
+            || id == ".."
+            || id.contains('/')
+            || id.contains('\\')
+            || id.contains('%')
+        {
+            return Err(invalid("Invalid teamId".into()));
         }
     }
     let (suffix, method) = match name {
@@ -59,8 +42,6 @@ pub fn call(
         "get_team_attempts" => ("/attempts", "GET"),
         "set_team_summary" => ("/summary", "POST"),
         "get_team_summary" => ("/summary", "GET"),
-        "get_team_questions" => ("/questions", "GET"),
-        "ask_team_user_question" | "answer_team_user_question" => ("/questions", "POST"),
         "get_team_artifacts" => ("/artifacts", "GET"),
         "add_team_artifact" => ("/artifacts", "POST"),
         "export_team_history" => ("/history", "POST"),
@@ -73,10 +54,6 @@ pub fn call(
         path.push_str(&encode(id));
     }
     path.push_str(suffix);
-    if name == "answer_team_user_question" {
-        path.push('/');
-        path.push_str(&encode(args["questionId"].as_str().unwrap()));
-    }
     if name == "get_team_inbox" {
         if let Some(v) = args.get("unreadOnly") {
             path.push_str(&format!("?unreadOnly={v}"));
@@ -84,7 +61,6 @@ pub fn call(
     }
     let mut body = args.clone();
     body.remove("teamId");
-    body.remove("questionId");
     let body = Value::Object(body);
     let result = if participant {
         crate::client::team_request(
@@ -106,6 +82,25 @@ pub fn call(
         Err(e) => Ok(e.tool_result()),
     }
 }
+pub fn check_arguments(args: &Map<String, Value>, schema: &Value) -> Result<(), (i32, String)> {
+    let invalid = |s: String| (-32602, s);
+    let input = &schema["inputSchema"];
+    for key in input["required"].as_array().into_iter().flatten() {
+        let key = key.as_str().unwrap();
+        if !args.contains_key(key) {
+            return Err(invalid(format!("{key} is required")));
+        }
+    }
+    for (key, value) in args {
+        let Some(rule) = input["properties"].get(key) else {
+            return Err(invalid("Unknown argument".into()));
+        };
+        if !valid(value, rule) {
+            return Err(invalid(format!("Invalid {key}")));
+        }
+    }
+    Ok(())
+}
 fn valid(v: &Value, rule: &Value) -> bool {
     if let Some(options) = rule["enum"].as_array() {
         if !options.contains(v) {
@@ -118,6 +113,7 @@ fn valid(v: &Value, rule: &Value) -> bool {
                 .as_u64()
                 .is_none_or(|n| s.chars().count() >= n as usize)
         }),
+        Some("integer") => v.as_u64().is_some_and(|n| rule["minimum"].as_u64().is_none_or(|min| n >= min)),
         Some("boolean") => v.is_boolean(),
         Some("array") => v.as_array().is_some_and(|a| {
             rule["minItems"]

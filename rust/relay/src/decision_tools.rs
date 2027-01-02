@@ -1,0 +1,105 @@
+use crate::{client::decision_request, decision_cli, decisions, tasks, team_tools};
+use serde_json::{json, Map, Value};
+use std::sync::OnceLock;
+
+static CONNECTED_CLIENT: OnceLock<String> = OnceLock::new();
+
+pub fn tools(owner: bool) -> Vec<Value> {
+    let annotations = json!({"destructiveHint":false,"openWorldHint":false});
+    let mut ask = json!({
+        "name": "request_decision",
+        "description": "Ask the owner what only the owner can decide. The question gets an id and waits in Relay, also after you stop. To read the answer, call again with only that id.",
+        "inputSchema": {"type":"object","additionalProperties":false,"properties":{
+            "question": {"type":"string","description":"All the owner needs to decide"},
+            "choices": {"type":"array","items":{"type":"string"}},
+            "id": {"type":"string","description":"Instead of question"},
+            "waitMs": {"type":"integer","minimum":1,"description":"With id: wait for the answer, if nothing else can go on"},
+        }},
+        "annotations": annotations,
+    });
+    if !owner {
+        return vec![ask];
+    }
+    ask["inputSchema"]["properties"]["teamId"] = json!({"type":"string","description":"If you ask as its lead"});
+    let settle = json!({
+        "name": "settle_decision",
+        "description": "Record what the owner answered in your chat to any open question. Never your own view, a guess or a summary. It is final and shown as your report.",
+        "inputSchema": {"type":"object","required":["id","answer"],"additionalProperties":false,"properties":{
+            "id": {"type":"string"},
+            "answer": {"type":"string","description":"The owner's exact words, not shortened"},
+        }},
+        "annotations": annotations,
+    });
+    vec![ask, settle]
+}
+
+pub fn successor(name: &str) -> Option<String> {
+    let now = match name {
+        "ask_team_user_question" => "request_decision with teamId and question",
+        "answer_team_user_question" => "settle_decision with id and answer",
+        "get_team_questions" => "get_relay_status for all questions, or request_decision with id for one",
+        _ => return None,
+    };
+    Some(format!("{name} is gone. Use {now}."))
+}
+
+fn client_name(params: &Value) -> Option<&str> {
+    [&params["_meta"]["io.modelcontextprotocol/clientInfo"], &params["clientInfo"]]
+        .into_iter()
+        .find_map(|client| client["name"].as_str())
+        .filter(|name| decisions::names_an_agent(name))
+}
+
+pub fn remember_client(initialize: &Value) {
+    if let Some(name) = client_name(initialize) {
+        CONNECTED_CLIENT.get_or_init(|| name.to_owned());
+    }
+}
+
+fn ask(args: &Map<String, Value>, owner: bool, by: Option<&str>) -> Result<Value, String> {
+    let mut body = Value::Object(args.clone());
+    if owner && !args.contains_key("teamId") {
+        let folder = std::env::current_dir().map_err(|e| format!("cannot tell which project this is: {e}"))?;
+        body["cwd"] = json!(folder.to_string_lossy());
+        if let Some(by) = by {
+            body["by"] = json!(by);
+        }
+    }
+    decision_request("POST", "/v1/decisions", Some(&body), 0).map_err(decision_cli::explained)
+}
+
+fn read(id: &str, wait: Option<u64>) -> Result<Value, String> {
+    let path = decision_cli::path_of(id)?;
+    let read = match wait {
+        Some(mut wait) => tasks::waiting(&mut wait, |ms| decision_request("GET", &format!("{path}?waitMs={ms}"), None, ms)),
+        None => decision_request("GET", &path, None, 0),
+    };
+    read.map_err(decision_cli::explained)
+}
+
+fn settle(id: &str, answer: &Value, by: Option<&str>) -> Result<Value, String> {
+    let mut body = json!({"answer": answer});
+    if let Some(by) = by {
+        body["by"] = json!(by);
+    }
+    decision_request("POST", &format!("{}/answer", decision_cli::path_of(id)?), Some(&body), 0).map_err(decision_cli::explained)
+}
+
+pub fn call(name: &str, params: &Value, args: &Map<String, Value>, schema: &Value, owner: bool) -> Result<Value, (i32, String)> {
+    team_tools::check_arguments(args, schema)?;
+    let by = client_name(params).or(CONNECTED_CLIENT.get().map(String::as_str));
+    let id = args.get("id").and_then(Value::as_str);
+    let takes: &[&str] = match id {
+        Some(_) => &["id", "answer", "waitMs"],
+        None => &["question", "choices", "teamId"],
+    };
+    if !args.contains_key(takes[0]) || args.keys().any(|key| !takes.contains(&key.as_str())) {
+        return Err((-32602, "Give either question, to ask it, or id, to read one, with waitMs to wait for its answer".into()));
+    }
+    let reply = match id {
+        Some(id) if name == "settle_decision" => settle(id, &args["answer"], by),
+        Some(id) => read(id, args.get("waitMs").and_then(Value::as_u64)),
+        None => ask(args, owner, by),
+    };
+    Ok(reply.map_or_else(tasks::error, |found| tasks::result(found, None)))
+}

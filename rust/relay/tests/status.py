@@ -88,8 +88,7 @@ class StatusTest(unittest.TestCase):
         return team, sent
 
     def ask(self, team, question='Which port should the demo use?'):
-        asked = self.post('/v1/teams/%s/questions' % team, {'question': question})
-        return asked['team']['events'][-1]['id']
+        return self.post('/v1/decisions', {'question': question, 'teamId': team})['decision']['id']
 
     def status(self, query='', expected=200):
         code, answer = self.a.request('GET', '/v1/status' + query)
@@ -420,8 +419,8 @@ class StatusTest(unittest.TestCase):
                           ('team', {'AGENT_RELAY_TEAM_TOKEN': 't'})):
             first, modern = (reply['result']['instructions'] for reply in self.mcp(begin, discover, **env))
             self.assertEqual(first, modern)
-            self.assertLessEqual(first.count('. ') + 1, 3)
-            self.assertLess(len(first), 400)
+            self.assertLessEqual(first.count('. ') + 1, 4)
+            self.assertLess(len(first), 600)
             tools = {tool['name'] for tool in self.mcp(('tools/list', {}), **env)[0]['result']['tools']}
             named = {word.strip('.,;') for word in first.split() if '_' in word} | ({'delegate'} if 'delegate' in first else set())
             self.assertTrue(named and named <= tools, named - tools)
@@ -429,6 +428,11 @@ class StatusTest(unittest.TestCase):
         for name in ('get_relay_status', 'list_agents', 'delegate'):
             self.assertIn(name, texts['owner'])
         self.assertIn('get_team_inbox', texts['team'])
+        advice = {role: next(line for line in text.split('. ') if 'only the owner can decide' in line) for role, text in texts.items()}
+        for role, how in (('owner', ('request_decision', 'teamId', 'settle_decision')), ('worker', ('request_decision', 'agent-relay status')),
+                          ('team', ('your lead', 'post_team_message', 'requestKind question'))):
+            for word in how:
+                self.assertIn(word, advice[role])
 
     def test_a_worker_that_cannot_start_is_refused_before_a_task_exists(self):
         wanted = {'agentId': 'gone', 'input': 'x', 'requestId': 'r'}
