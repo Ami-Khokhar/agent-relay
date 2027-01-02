@@ -19,10 +19,10 @@ python3 scripts/verify.py --changed PATH...  # names the checks that these paths
 
 CI runs the same command and picks the checks for the changed paths in the same
 way. `fast` also finds a document that names a missing link, an error code that no
-program answers, a setting that no program reads or a test that does not exist, and a
-document for agents that names a missing file or function. A workflow that asks for a
-Rust test that does not exist fails too, because `cargo test` calls that a success.
-It runs Ruff 0.12.12 when that is installed, and says so when it is not.
+program answers, a setting that no program reads or a test that does not exist, a
+document for agents that names a missing file or function, and a decision that names a
+missing source file. A workflow that asks for a Rust test that does not exist fails
+too, because `cargo test` calls that a success. It runs Ruff 0.12.12 when that is installed, and says so when it is not.
 Ruff finds undefined names, unused imports and accidental redefinitions. Nothing
 formats the code.
 

@@ -147,6 +147,8 @@ class Documents(unittest.TestCase):
         named = '# Keep it\n\n- Status: accepted\n- Code: `rust/relay/src/%s`\n'
         self.assertEqual(self.problems(decision=named % 'messages/', replaced=named % 'gone.rs'), [])
         self.assertEqual(self.problems(decision=named % 'gone.rs'), ['docs/decisions/keep-it.md: missing path rust/relay/src/gone.rs'])
+        for text in ('The updater (src/gone.py) did this.\n', 'Only `src/gone.py` did this.\n', '- Code: `src/gone.py`\n\nRead src/gone.py.\n'):
+            self.assertEqual(self.problems(decision=text, replaced=text), ['docs/decisions/keep-it.md: missing path src/gone.py'])
 
     def test_an_error_code_or_a_setting_that_no_program_knows_is_named(self):
         text = 'A full store answers `429 queue_full`.\n\n| Status | `error` |\n| --- | --- |\n| 404 | `unknown_task`, `{}` |\n'

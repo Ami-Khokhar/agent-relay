@@ -30,6 +30,7 @@ ANSWER_RE = re.compile(r"`[45]\d\d (\w+_\w+)`")
 ANSWER_ROW_RE = re.compile(r"^\| [45]\d\d \|([^|]*)\|", re.M)
 SETTING_RE = re.compile(r"\b(?:AGENT_RELAY|A2A_RELAY|AGENT_ARTIFACTS)_[A-Z0-9_]*[A-Z0-9]\b")
 CODE_LINE_RE = re.compile(r"^- Code: (.*)$", re.MULTILINE)
+SOURCE_FILE_RE = re.compile(r"[\w./-]+\.(?:py|rs|sh|js)\b")
 TEST_COMMAND_RE = re.compile(r"(cargo test|scripts/ci_tests\.py)((?: +[^\s`|#;&]+)+)")
 OPTIONS_WITH_A_VALUE = ("--manifest-path", "--bin", "--test", "--jobs", "--binary", "-k")
 SKIP_LINK_PREFIXES = ("http://", "https://", "mailto:")
@@ -91,9 +92,10 @@ def check_docs(root):
                 errors.append(f"{relative}: no program answers {code}")
         errors += [f"{relative}: no program reads {name}" for name in sorted(set(SETTING_RE.findall(text))) if name not in program]
     for doc in sorted((root / "docs/decisions").glob("*.md")):
-        for code in TICK_RE.findall("".join(CODE_LINE_RE.findall(doc.read_text(encoding="utf-8")))):
-            if not path_exists(root, root / "AGENTS.md", code):
-                errors.append(f"{doc.relative_to(root).as_posix()}: missing path {code}")
+        text = doc.read_text(encoding="utf-8")
+        for path in dict.fromkeys(TICK_RE.findall("".join(CODE_LINE_RE.findall(text))) + SOURCE_FILE_RE.findall(text)):
+            if not path_exists(root, root / "AGENTS.md", path):
+                errors.append(f"{doc.relative_to(root).as_posix()}: missing path {path}")
     for doc in guides(root):
         relative = doc.relative_to(root).as_posix()
         text = doc.read_text(encoding="utf-8")
