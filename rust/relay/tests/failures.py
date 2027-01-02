@@ -71,6 +71,7 @@ class Failures(unittest.TestCase):
         status, answer = relay.request('POST', '/v1/tasks', {'agentId': 'ecko', 'input': 'x'})
         self.assertEqual((status, answer['error']), (404, 'unknown_agent'))
         self.assertEqual(self.tool('delegate', {'agentId': 'ecko', 'input': 'x'}, **relay.env)['message'], answer['message'])
+        self.assertIn(answer['message'], self.run_('diagnose', '--agent', 'ecko', env=relay.env).stdout)
 
     def test_a_worker_learns_only_the_agents_that_it_may_use(self):
         refusal = json.loads(self.relay().run_task(agentId='lead', input='x')['output'])
@@ -109,6 +110,23 @@ class Failures(unittest.TestCase):
             said = self.refused(*args, env={**self.env, 'AGENT_RELAY_TOKEN': TOKEN})
             self.assertIn('Start it with `agent-relay install`', said)
             self.assertNotIn('serve', said)
+
+    def test_diagnose_asks_relay_before_it_speaks_about_the_token(self):
+        first = self.run_('diagnose').stdout
+        self.assertIn(f'No relay answers on {self.address}.', first)
+        self.assertIn('next: Start Relay with `agent-relay serve`, or as a service with `agent-relay install`. The first start creates the token file.', first)
+        relay = self.relay()
+        token = self.home / 'token'
+        token.write_text(TOKEN)
+        token.chmod(0o644)
+        env = {**relay.env, 'AGENT_RELAY_TOKEN': '', 'AGENT_RELAY_TOKEN_FILE': str(token)}
+        said = self.run_('diagnose', env=env).stdout
+        self.assertRegex(said, rf'^Relay .* runs on {relay.base}')
+        self.assertIn('daemon: reachable=true healthy=true', said)
+        self.assertIn(f'next: unsafe relay token file {token}: others can read it. Run `chmod 600 {token}`', said)
+        self.assertNotIn(TOKEN, said)
+        token.chmod(0o600)
+        self.assertIn('next: No action needed.', self.run_('diagnose', env=env).stdout)
 
 
 if __name__ == '__main__':

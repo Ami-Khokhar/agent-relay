@@ -178,7 +178,10 @@ fn diagnostics_report_separates_caller_daemon_and_worker() {
     assert_diag(&web, "worker_capability_unsupported", false, false);
     assert!(!web.to_string().contains("planted-diagnose-secret"), "{web}");
     assert_diag(&cli_json(&dir, BIN, &url, Some(TOKEN), &["--agent", "web", "--json"]), "worker_unknown", false, true);
-    assert_diag(&cli_json(&dir, BIN, &url, Some(TOKEN), &["--agent", "nope", "--json"]), "worker_unknown_agent", true, false);
+    let unknown = cli_json(&dir, BIN, &url, Some(TOKEN), &["--agent", "nope", "--json"]);
+    assert_diag(&unknown, "worker_unknown_agent", true, false);
+    let next = unknown["diagnosis"]["nextAction"].as_str().unwrap();
+    assert!(next.contains("\"nope\"") && next.contains("echo"), "{next}");
 
     let unknown_auth = cli_json(&dir, BIN, &url, Some(TOKEN), &["--agent", "pi", "--json"]);
     assert_diag(&unknown_auth, "worker_auth_unknown", false, true);
