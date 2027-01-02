@@ -98,7 +98,7 @@ impl Row {
 }
 
 fn open(state: &Path) -> Result<Connection, (u16, Value)> {
-    let db = crate::team_db::open_write(state.join("teams.sqlite3"))
+    let db = crate::team_db::open_write(state.join(crate::stores::TEAMS))
         .map_err(|e| err(500, "snapshot_db_error", e.to_string()))?;
     ensure_schema(&db)?;
     Ok(db)
@@ -134,7 +134,7 @@ fn cleanup_pending(state: &Path, db: &Connection) {
         if let Ok(ids) = stmt.query_map([], |r| r.get::<_, String>(0)) {
             for id in ids.flatten() {
                 let _ = fs::remove_dir_all(state.join("snapshot-tmp").join(&id));
-                let _ = fs::remove_file(state.join("snapshots").join(format!("{id}.json.tmp")));
+                let _ = fs::remove_file(state.join(crate::stores::WORKTREE_SNAPSHOTS).join(format!("{id}.json.tmp")));
             }
         }
     }
@@ -395,7 +395,7 @@ pub fn capture_for_event(
         return Ok(None);
     }
     let target = if let (Some(assignment), Some(attempt)) = (assignment_id, attempt_id) {
-        let db = crate::team_db::open_read(state.join("teams.sqlite3"))
+        let db = crate::team_db::open_read(state.join(crate::stores::TEAMS))
             .map_err(|e| err(500, "snapshot_db_error", e.to_string()))?;
         let (recorded, _, _) = attempt_workspace(&db, run_id, assignment, attempt)?;
         if let Some(requested) = worktree {
@@ -427,7 +427,7 @@ pub fn capture_for_event(
 }
 
 fn provenance_worktree(state: &Path, run_id: &str, assignment_id: Option<&str>) -> Option<PathBuf> {
-    let db = crate::team_db::open_read(state.join("teams.sqlite3")).ok()?;
+    let db = crate::team_db::open_read(state.join(crate::stores::TEAMS)).ok()?;
     let found: Option<String> = db
         .query_row(
             "SELECT worktree FROM dispatch_provenance WHERE run_id=?1 AND assignment_id=?2 ORDER BY assignment_revision DESC LIMIT 1",
@@ -542,7 +542,7 @@ pub fn capture(
     }
     // Atomic publication: metadata file staged + fsynced + renamed, ref set,
     // then the pending->valid flip commits in one SQLite transaction.
-    let meta_dir = state.join("snapshots");
+    let meta_dir = state.join(crate::stores::WORKTREE_SNAPSHOTS);
     fs::create_dir_all(&meta_dir).map_err(|e| err(500, "snapshot_io_error", e.to_string()))?;
     let tmp_file = meta_dir.join(format!("{id}.json.tmp"));
     let final_file = meta_dir.join(format!("{id}.json"));
@@ -738,7 +738,7 @@ pub(crate) fn attempt_workspace(db: &Connection, run: &str, assignment: &str, at
 
 /// Saved points whose immutable ref and index tree are still available.
 pub fn restorable(state: &Path, run: &str, assignment: Option<&str>) -> Result<Vec<Value>, (u16, Value)> {
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     if !path.exists() { return Ok(Vec::new()); }
     let db = crate::team_db::open_read(&path).map_err(|e| err(500, "snapshot_db_error", e.to_string()))?;
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='worktree_snapshots')", [], |r| r.get(0))

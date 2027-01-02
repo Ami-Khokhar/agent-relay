@@ -103,7 +103,7 @@ pub struct Store {
 }
 impl Store {
     pub fn open(dir: &Path) -> Result<Self, String> {
-        let path = dir.join("peers.sqlite3");
+        let path = dir.join(crate::stores::PEERS);
         OpenOptions::new().create(true).truncate(false).custom_flags(libc::O_NOFOLLOW).write(true).mode(0o600).open(&path).map_err(|e| e.to_string())?;
         let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(|e| e.to_string())?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS offers (nonce TEXT PRIMARY KEY, expires_at REAL NOT NULL); CREATE TABLE IF NOT EXISTS peers (device_id TEXT PRIMARY KEY, url TEXT NOT NULL, secret TEXT NOT NULL, permissions TEXT NOT NULL, projects TEXT NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0, remote_confirmed INTEGER NOT NULL DEFAULT 0, revoked_at REAL, paired_at REAL);").map_err(|e| e.to_string())?;

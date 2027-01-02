@@ -6,7 +6,7 @@ use std::{
 };
 
 pub fn recover(state: &Path) -> Result<(), String> {
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     if !path.exists() {
         return Ok(());
     }
@@ -37,7 +37,7 @@ pub fn recover(state: &Path) -> Result<(), String> {
             .map_err(|e| e.to_string())?
     };
     let ledger =
-        crate::team_db::open_read(state.join("executions.sqlite3")).map_err(|e| e.to_string())?;
+        crate::team_db::open_read(state.join(crate::stores::TASKS)).map_err(|e| e.to_string())?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -115,7 +115,7 @@ pub fn auto_resume(
     state: &Path,
     registry: &[serde_json::Value],
 ) -> Result<(), String> {
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     if !path.exists() {
         return Ok(());
     }
@@ -249,7 +249,7 @@ fn apply_remembered_rules(
     state: &Path,
     registry: &[Value],
 ) -> Result<(), String> {
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     if !path.exists() {
         return Ok(());
     }
@@ -385,7 +385,7 @@ fn record_block(
     prior: &str,
     reason: &str,
 ) -> Result<(), String> {
-    let db = crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
+    let db = crate::team_db::open_write(state.join(crate::stores::TEAMS)).map_err(|e| e.to_string())?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -655,7 +655,7 @@ fn recorded_editing_stop_error(db: &rusqlite::Connection, attempt: &str) -> Opti
 /// A process group cannot account for descendants that detached from it.
 /// Only an attempt known never to have started can currently be verified.
 pub fn verify_editing_stop(state: &Path, _run: &str, _assignment: &str, prior: &str, now: f64) -> Result<String, (u16, Value)> {
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     let evidence = crate::team_execution::stop_evidence(state, prior, now);
     match (evidence["status"].as_str(), evidence["evidence"].as_str()) {
         (_, Some("writer_alive")) => Err((409, json!({"error":"recovery_writer_alive","message":"A process from the prior writer's local process group is still alive; stop is not proven.","pgid":evidence["pgid"]}))),
@@ -682,7 +682,7 @@ pub fn on_attempt_settled(state: &Path, run: &str, assignment: &str, attempt: &s
 /// succeeded attempt gets no offer; a cancelled attempt's offer stays
 /// cancelled so recovery state can never revive it.
 pub fn record_offer(state: &Path, run: &str, assignment: &str, prior: &str, now: f64) -> Result<Option<Value>, String> {
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     if !path.exists() { return Ok(None); }
     let mut db = crate::team_db::open_write(&path).map_err(|e| e.to_string())?;
     ensure_schema_tx(&db)?;
@@ -705,7 +705,7 @@ pub fn record_offer(state: &Path, run: &str, assignment: &str, prior: &str, now:
 }
 pub fn mark_side_effect(state: &Path, run: &str, assignment: &str, prior: &str, kind: &str, now: f64) -> Result<Option<Value>, String> {
     record_offer(state, run, assignment, prior, now)?;
-    let db = crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
+    let db = crate::team_db::open_write(state.join(crate::stores::TEAMS)).map_err(|e| e.to_string())?;
     ensure_schema_tx(&db)?;
     db.execute("UPDATE team_recovery_offers SET side_effect_status='ambiguous',side_effect_kind=?,updated=? WHERE attempt_id=? AND side_effect_status='none'", params![kind, now, prior]).map_err(|e| e.to_string())?;
     Ok(fetch_offer(&db, prior))
@@ -713,14 +713,14 @@ pub fn mark_side_effect(state: &Path, run: &str, assignment: &str, prior: &str, 
 pub fn apply_stop_status(state: &Path, run: &str, assignment: &str, prior: &str, stop: &str, evidence: Option<&str>, now: f64) -> Result<Option<Value>, String> {
     if !["confirmed_stopped", "isolated"].contains(&stop) { return Err("invalid_stop_status".into()); }
     record_offer(state, run, assignment, prior, now)?;
-    let db = crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
+    let db = crate::team_db::open_write(state.join(crate::stores::TEAMS)).map_err(|e| e.to_string())?;
     ensure_schema_tx(&db)?;
     db.execute("UPDATE team_recovery_offers SET stop_status=?,stop_evidence=?,updated=? WHERE attempt_id=?", params![stop, evidence, now, prior]).map_err(|e| e.to_string())?;
     Ok(fetch_offer(&db, prior))
 }
 pub fn note_successor(state: &Path, run: &str, assignment: &str, prior: &str, successor: &str, now: f64) -> Result<Option<Value>, String> {
     let _ = record_offer(state, run, assignment, prior, now);
-    let db = crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
+    let db = crate::team_db::open_write(state.join(crate::stores::TEAMS)).map_err(|e| e.to_string())?;
     ensure_schema_tx(&db)?;
     let generation: Option<i64> = db.query_row("SELECT authorization_generation FROM attempts WHERE id=?", [successor], |r| r.get(0)).ok();
     db.execute("UPDATE team_recovery_offers SET state='successor_created',successor_attempt_id=?,authorization_generation=?,retries_used=retries_used+1,updated=? WHERE attempt_id=? AND state NOT IN ('cancelled','successor_created')", params![successor, generation, now, prior]).map_err(|e| e.to_string())?;
@@ -730,7 +730,7 @@ pub fn note_successor(state: &Path, run: &str, assignment: &str, prior: &str, su
 pub fn eligibility(state: &Path, run: &str, assignment: &str) -> Value {
     let policy = crate::preferences::recovery_policy(None, None, None).unwrap_or_else(|_| crate::preferences::default_recovery());
     let max = policy["maxRetries"].as_i64().unwrap_or(1);
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     let db = match crate::team_db::open_read(&path) { Ok(db) => db, Err(_) => return json!({"exists":false,"runId":run,"assignmentId":assignment,"cancelled":false,"stopStatus":"unknown","sideEffectStatus":"none","retriesUsed":0,"maxRetries":max,"retriesExhausted":false,"policy":policy}) };
     let has_table: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_recovery_offers')", [], |r| r.get(0)).unwrap_or(false);
     if !has_table { return json!({"exists":false,"runId":run,"assignmentId":assignment,"cancelled":false,"stopStatus":"unknown","sideEffectStatus":"none","retriesUsed":0,"maxRetries":max,"retriesExhausted":false,"policy":policy}); }
@@ -747,7 +747,7 @@ pub fn eligibility(state: &Path, run: &str, assignment: &str) -> Value {
 /// confirmed stop; owner calls still require no cancellation, no
 /// ambiguous side effect and retry budget when an offer exists.
 pub fn resume_gate(state: &Path, run: &str, assignment: &str, prior: &str, automatic: bool) -> Option<(u16, Value)> {
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     if let Ok(db) = crate::team_db::open_read(&path) {
         let has_offer = fetch_offer(&db, prior).is_some();
         if !has_offer { if let Some(e) = recorded_editing_stop_error(&db, prior) { return Some(e); } }
@@ -767,12 +767,12 @@ pub fn resume_gate(state: &Path, run: &str, assignment: &str, prior: &str, autom
     // A process group does not contain detached descendants; owner assertion
     // and a confirmed_failure outcome cannot prove that the writer stopped.
     let editing = {
-        let purpose: Option<String> = crate::team_db::open_read(state.join("teams.sqlite3")).ok()
+        let purpose: Option<String> = crate::team_db::open_read(state.join(crate::stores::TEAMS)).ok()
             .and_then(|db| db.query_row("SELECT purpose FROM attempts WHERE id=?", [prior], |r| r.get(0)).ok());
         purpose.is_some_and(|p| ["prototype", "implementation"].contains(&p.as_str()))
     };
     if editing {
-        let path = state.join("teams.sqlite3");
+        let path = state.join(crate::stores::TEAMS);
         if let Ok(db) = crate::team_db::open_read(&path) {
             if let Some(e) = editing_stop_error(&db, prior) { return Some(e); }
         }
@@ -882,7 +882,7 @@ fn latest_checkpoint_ref(db: &rusqlite::Connection, run: &str, assignment: &str)
     db.query_row("SELECT seq,digest FROM structured_checkpoints WHERE run_id=? AND assignment_id=? ORDER BY seq DESC LIMIT 1", params![run, assignment], |r| Ok((r.get(0)?, r.get(1)?))).ok()
 }
 fn create_successor(state: &Path, run: &str, assignment: &str, prior_attempt: &str, participant_id: &str, request: &str, registry: &[Value], expected_provider: Option<&str>, expected_model: Option<&str>, session_id: Option<&str>, max_retries: i64, now: f64) -> Result<(Value, bool), (u16, Value)> {
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     let mut db = crate::team_db::open_write(&path).map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
     ensure_schema_tx(&db).map_err(|e| (500, json!({"error":"internal_error","message":e})))?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
@@ -936,7 +936,7 @@ fn create_successor(state: &Path, run: &str, assignment: &str, prior_attempt: &s
     let id = uuid::Uuid::new_v4().to_string();
     tx.execute("UPDATE attempts SET superseded_at=?,updated=?,outcome=CASE WHEN outcome='pending' THEN 'uncertain' ELSE outcome END WHERE id=? AND run_id=? AND superseded_at IS NULL", params![now, now, prior_attempt, run]).map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
     tx.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,communication,degraded,role_unresolved,created,updated,worker,authorization_generation,outcome,replaces_attempt_id) VALUES(?,?,?,?,?,?,?,'preparing',?,?,?,?,?,?,?,'pending',?)", params![id, run, assignment, revision, request, prompt, prior["purpose"].as_str().unwrap_or(""), communication, communication == "none", role.is_none(), now, now, participant_id, generation, prior_attempt]).map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
-    tx.execute("CREATE TABLE IF NOT EXISTS native_attempt_owners (attempt_id TEXT PRIMARY KEY)", []).map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
+    tx.execute(crate::team_attempt::NATIVE_OWNERS, []).map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
     tx.execute("INSERT INTO native_attempt_owners(attempt_id) VALUES(?)", [&id]).map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
     let body = json!({"attemptId":id,"assignmentId":assignment,"requestId":request,"status":"preparing","taskId":null,"replacesAttemptId":prior_attempt,"authorizationGeneration":generation,"recovery":true,"participantId":participant_id,"agentId":agent_id,"provider":provider.clone(),"model":model.clone()}).to_string();
     tx.execute("INSERT INTO events(id,run_id,kind,actor,body,created) VALUES(?,?,'attempt','relay',?,?)", params![uuid::Uuid::new_v4().to_string(), run, body, now]).map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
@@ -952,7 +952,7 @@ fn create_successor(state: &Path, run: &str, assignment: &str, prior_attempt: &s
 /// Save (upsert) an owner-authorized remembered fallback rule. Called only
 /// after the target validated and a successor was created (#895).
 fn save_rule(state: &Path, scope: &Value, replacement_participant: &str, now: f64) -> Result<Value, String> {
-    let db = crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
+    let db = crate::team_db::open_write(state.join(crate::stores::TEAMS)).map_err(|e| e.to_string())?;
     ensure_schema_tx(&db)?;
     let workspace = scope["workspace"].as_str().unwrap_or("").to_string();
     let source_agent = scope["sourceAgent"].as_str().unwrap_or("").to_string();
@@ -984,7 +984,7 @@ pub fn decide_with_policy(state: &Path, registry: &[Value], run: &str, body: &Va
     let action = match action_raw { "retry" => "retry_same", other => other };
     // Resolve the prior attempt: explicit id wins, otherwise the latest
     // attempt for the assignment (or its latest recovery offer).
-    let db_read = match crate::team_db::open_read(state.join("teams.sqlite3")) { Ok(db) => db, Err(_) => return (404, json!({"error":"run_not_found"})) };
+    let db_read = match crate::team_db::open_read(state.join(crate::stores::TEAMS)) { Ok(db) => db, Err(_) => return (404, json!({"error":"run_not_found"})) };
     let view = match crate::teams::snapshot(&db_read, run, true) { Ok(Some(v)) => v, Ok(None) => return (404, json!({"error":"run_not_found"})), Err(e) => return (500, json!({"error":"internal_error","message":e})) };
     let explicit_prior = body.get("attemptId").or_else(|| body.get("priorAttemptId")).and_then(Value::as_str).map(str::to_string);
     let prior_attempt: String = match explicit_prior {
@@ -1008,7 +1008,7 @@ pub fn decide_with_policy(state: &Path, registry: &[Value], run: &str, body: &Va
         return (500, json!({"error":"internal_error","message":"could not record recovery offer"}));
     }
     let update_offer = |fields: &[(&str, Value)]| -> Value {
-        if let Ok(db) = crate::team_db::open_write(state.join("teams.sqlite3")) {
+        if let Ok(db) = crate::team_db::open_write(state.join(crate::stores::TEAMS)) {
             let _ = ensure_schema_tx(&db);
             let sets: Vec<String> = fields.iter().enumerate().map(|(i, (k, _))| format!("{k}=?{}", i + 1)).collect();
             let n = fields.len();
@@ -1024,7 +1024,7 @@ pub fn decide_with_policy(state: &Path, registry: &[Value], run: &str, body: &Va
         }
         json!(null)
     };
-    let fetch = |state: &Path| -> Option<Value> { crate::team_db::open_read(state.join("teams.sqlite3")).ok().and_then(|db| fetch_offer(&db, &prior_attempt)) };
+    let fetch = |state: &Path| -> Option<Value> { crate::team_db::open_read(state.join(crate::stores::TEAMS)).ok().and_then(|db| fetch_offer(&db, &prior_attempt)) };
     let purpose_for_gate = view["assignments"].as_array().and_then(|xs| xs.iter().find(|v| v["id"] == assignment)).and_then(|a| a["purpose"].as_str()).or_else(|| prior_value["purpose"].as_str()).unwrap_or("");
     let is_editing = ["prototype", "implementation"].contains(&purpose_for_gate);
     // Owner-asserted stop in any request body is recorded before gates.
@@ -1100,7 +1100,7 @@ pub fn decide_with_policy(state: &Path, registry: &[Value], run: &str, body: &Va
                 if let Some(succ_id) = offer["successorAttemptId"].as_str() {
                     // A racing decision can observe the successor committed after
                     // our initial snapshot, so read the attempt from fresh state.
-                    let fresh = crate::team_db::open_read(state.join("teams.sqlite3")).ok().and_then(|db| crate::teams::snapshot(&db, run, true).ok().flatten());
+                    let fresh = crate::team_db::open_read(state.join(crate::stores::TEAMS)).ok().and_then(|db| crate::teams::snapshot(&db, run, true).ok().flatten());
                     let succ = fresh.as_ref().and_then(|v| v["attempts"].as_array()).and_then(|xs| xs.iter().find(|a| a["id"] == succ_id)).cloned().unwrap_or(Value::Null);
                     if !succ.is_null() {
                         return (200, json!({"offer":offer,"attempt":succ,"duplicate":true}));
@@ -1202,7 +1202,7 @@ pub fn decide_with_policy(state: &Path, registry: &[Value], run: &str, body: &Va
     }
 }
 pub fn list_offers(state: &Path, run: &str) -> (u16, Value) {
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     if !path.exists() { return (404, json!({"error":"run_not_found"})); }
     let db = match crate::team_db::open_write(&path) { Ok(db) => db, Err(e) => return (500, json!({"error":"internal_error","message":e.to_string()})) };
     if let Err(e) = ensure_schema_tx(&db) { return (500, json!({"error":"internal_error","message":e})); }

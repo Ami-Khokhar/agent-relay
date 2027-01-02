@@ -56,7 +56,7 @@ pub fn route(method: &str, id: &str, action: &str, body: &Value, state: &Path) -
             },
         );
     }
-    let db = match crate::team_db::open_write(state.join("teams.sqlite3")) {
+    let db = match crate::team_db::open_write(state.join(crate::stores::TEAMS)) {
         Ok(db) => db,
         Err(_) => return err(404, "run_not_found", "Team run was not found"),
     };

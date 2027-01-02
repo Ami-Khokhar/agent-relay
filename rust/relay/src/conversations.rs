@@ -153,7 +153,7 @@ pub fn query(filters: &BTreeMap<String, String>) -> Result<Value, String> {
     let root = std::env::var_os("AGENT_RELAY_STATE_DIR")
         .or_else(|| std::env::var_os("A2A_RELAY_STATE_DIR"));
     if let Some(root) = root {
-        let path = std::path::PathBuf::from(root).join("teams.sqlite3");
+        let path = std::path::PathBuf::from(root).join(crate::stores::TEAMS);
         if std::fs::symlink_metadata(&path)
             .map(|m| m.is_file() && !m.file_type().is_symlink())
             .unwrap_or(false)

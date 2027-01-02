@@ -12,7 +12,7 @@ fn path() -> PathBuf {
             .or_else(|| std::env::var_os("A2A_RELAY_STATE_DIR"))
             .unwrap_or_else(|| ".".into()),
     )
-    .join("named-sessions.json")
+    .join(crate::stores::NAMED_SESSIONS)
 }
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty()

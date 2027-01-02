@@ -38,7 +38,7 @@ fn dir() -> std::path::PathBuf {
         .or_else(|| std::env::var_os("A2A_RELAY_STATE_DIR"))
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("agent-relay"))
-        .join("workflows-native")
+        .join(crate::stores::WORKFLOWS)
 }
 fn valid_id(id: &str) -> bool {
     id.len() == 35

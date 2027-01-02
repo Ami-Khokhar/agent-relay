@@ -92,7 +92,7 @@ impl ProjectFolders {
     fn read<T: Default>(&self, query: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, &'static str> {
         let mut db = held(&self.db);
         if db.is_none() {
-            let path = self.state.join("teams.sqlite3");
+            let path = self.state.join(crate::stores::TEAMS);
             if !path.exists() {
                 return Ok(T::default());
             }

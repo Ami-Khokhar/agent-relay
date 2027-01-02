@@ -30,7 +30,7 @@ fn table_exists(db: &Connection, name: &str) -> bool {
     db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [name], |r| r.get(0)).unwrap_or(false)
 }
 fn open_read(state: &Path) -> Option<Connection> { crate::projects::open_database(state, false).ok().flatten() }
-fn open_write(state: &Path) -> Result<Connection, (u16, Value)> {
+pub(crate) fn open_write(state: &Path) -> Result<Connection, (u16, Value)> {
     let db = crate::projects::open_database(state, true)?.ok_or_else(|| err(500, "project_store_unavailable"))?;
     db.execute_batch(DDL).map_err(|_| err(500, "project_store_unavailable"))?;
     Ok(db)

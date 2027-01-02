@@ -369,7 +369,7 @@ pub fn route(method: &str, path: &str) -> (u16, Value) {
         .or_else(|| std::env::var_os("A2A_RELAY_STATE_DIR"))
         .map(PathBuf::from)
         .unwrap_or_default();
-    let path = dir.join("teams.sqlite3");
+    let path = dir.join(crate::stores::TEAMS);
     if std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return if id.is_some() {
             (
@@ -464,7 +464,7 @@ pub fn owner_route(
             if method != "GET" {
                 return (405, json!({"error":"method_not_allowed"}));
             }
-            let db = crate::team_db::open_read(state.join("teams.sqlite3"));
+            let db = crate::team_db::open_read(state.join(crate::stores::TEAMS));
             match db {
                 Ok(db) => match attempts_for_run(&db, id) {
                     Ok(Some(attempts)) => (200, json!({"attempts": attempts})),

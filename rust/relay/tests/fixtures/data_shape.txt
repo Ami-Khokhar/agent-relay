@@ -1,0 +1,48 @@
+data schema 1
+executions.sqlite3 outcome_cursor_secret: id INTEGER key, secret TEXT required
+executions.sqlite3 task_outcomes: seq INTEGER key, id TEXT required, taskId TEXT required, delegator TEXT required, status TEXT required, finishedAt TEXT, notify TEXT, urgency TEXT, stale INTEGER, acknowledgedAt TEXT
+executions.sqlite3 tasks: id TEXT key, parentTaskId TEXT, rootTaskId TEXT, depth INTEGER, sessionId TEXT, agentId TEXT, workflowId TEXT, stepId TEXT, teamId TEXT, assignmentId TEXT, participantId TEXT, status TEXT, createdAt TEXT, startedAt TEXT, finishedAt TEXT, runtimeMs INTEGER, inputChars INTEGER, outputChars INTEGER, inputTokens INTEGER, outputTokens INTEGER, delegator TEXT, notify TEXT, urgency TEXT
+teams.sqlite3 artifacts: id TEXT key, run_id TEXT required, actor TEXT required, kind TEXT required, title TEXT required, uri TEXT required, created REAL required
+teams.sqlite3 assignments: id TEXT key, run_id TEXT required, participant_id TEXT required, text TEXT required, dependencies TEXT required, updated REAL required, purpose TEXT, revision INTEGER, dependency_revisions TEXT
+teams.sqlite3 attempts: id TEXT key, run_id TEXT required, assignment_id TEXT required, assignment_revision INTEGER required, request_id TEXT required, prompt TEXT required, purpose TEXT required, status TEXT required, task_id TEXT, result TEXT, communication TEXT, degraded INTEGER, role_unresolved INTEGER, created REAL required, updated REAL required, worker TEXT, authorization_generation INTEGER, outcome TEXT, replaces_attempt_id TEXT, superseded_at REAL
+teams.sqlite3 deliveries: event_id TEXT key, recipient TEXT key, acknowledged REAL, receipt TEXT, lease_until REAL, ack_receipt TEXT
+teams.sqlite3 dispatch_provenance: run_id TEXT key, assignment_id TEXT key, assignment_revision INTEGER key, source_repo TEXT, base_commit TEXT, branch TEXT, worktree TEXT, after_seq INTEGER, created REAL required
+teams.sqlite3 e9_assignment_authority: assignment_id TEXT key, run_id TEXT required, independent_completion INTEGER, created REAL required
+teams.sqlite3 e9_continuations: assignment_id TEXT key, attempt_id TEXT key, run_id TEXT required, request_id TEXT, created REAL required
+teams.sqlite3 e9_lead_state: run_id TEXT key, lead TEXT required, generation INTEGER, status TEXT, previous_lead TEXT, abandoned_expires_at REAL, updated REAL required
+teams.sqlite3 e9_owner_notices: id TEXT key, run_id TEXT required, dedup_key TEXT required, kind TEXT required, status TEXT, assignment_id TEXT, attempt_id TEXT, body TEXT required, created REAL required, dismissed_at REAL
+teams.sqlite3 e9_remote_stops: attempt_id TEXT key, run_id TEXT required, assignment_id TEXT, state TEXT required, confirmed INTEGER, updated REAL required
+teams.sqlite3 events: seq INTEGER key, id TEXT required, run_id TEXT required, kind TEXT required, actor TEXT required, recipient TEXT, thread_id TEXT, assignment_id TEXT, body TEXT required, created REAL required, request_kind TEXT, reply_to TEXT
+teams.sqlite3 native_attempt_owners: attempt_id TEXT key
+teams.sqlite3 participants: run_id TEXT key, id TEXT key, role TEXT required, harness TEXT, model TEXT, agent_id TEXT
+teams.sqlite3 project_credentials: token_hash TEXT key, project_id TEXT required, participant_id TEXT required, created REAL required
+teams.sqlite3 project_deliveries: id TEXT key, project_id TEXT required, sender TEXT required, recipient_id TEXT required, body TEXT required, created REAL required
+teams.sqlite3 project_links: project_id TEXT key, kind TEXT key, ref_id TEXT key, created REAL required
+teams.sqlite3 project_participants: project_id TEXT key, participant_id TEXT key, kind TEXT required, created REAL required
+teams.sqlite3 projects: id TEXT key, owner TEXT, name TEXT required, parent_id TEXT, created REAL required, updated REAL required
+teams.sqlite3 runs: id TEXT key, objective TEXT required, lead TEXT required, phase TEXT required, spec TEXT, approved INTEGER required, closed INTEGER required, limits TEXT required, created REAL required, updated REAL required, window_started REAL
+teams.sqlite3 shared_request_revisions: id TEXT key, request_id TEXT required, run_id TEXT required, revision INTEGER required, text TEXT required, author TEXT required, author_kind TEXT required, previous_revision_id TEXT, artifact_id TEXT required, created REAL required
+teams.sqlite3 shared_requests: id TEXT key, run_id TEXT required, author TEXT required, author_kind TEXT required, artifact_id TEXT required, current_revision_id TEXT required, created REAL required
+teams.sqlite3 structured_checkpoints: run_id TEXT key, assignment_id TEXT key, attempt_id TEXT, seq INTEGER key, trigger TEXT required, created REAL required, digest TEXT required, evidence TEXT required
+teams.sqlite3 team_execution_processes: attempt_id TEXT key, run_id TEXT required, assignment_id TEXT required, pid INTEGER required, pgid INTEGER required, started_at REAL required
+teams.sqlite3 team_recovery_notices: attempt_id TEXT key, run_id TEXT required, channel TEXT required, notified_at REAL required
+teams.sqlite3 team_recovery_offers: attempt_id TEXT key, run_id TEXT required, assignment_id TEXT required, state TEXT required, stop_status TEXT, stop_evidence TEXT, side_effect_status TEXT, side_effect_kind TEXT, retries_used INTEGER, successor_attempt_id TEXT, chosen_participant TEXT, chosen_agent TEXT, chosen_provider TEXT, chosen_model TEXT, session_id TEXT, authorization_generation INTEGER, outcome TEXT, created REAL required, updated REAL required, failure_reason TEXT, pause_reason TEXT, workspace TEXT, proposed_participant TEXT, proposed_agent TEXT, proposed_harness TEXT, proposed_model TEXT, notification_channel TEXT
+teams.sqlite3 team_recovery_rules: workspace TEXT key, source_agent TEXT key, failure_reason TEXT key, replacement_agent TEXT required, replacement_participant TEXT, created REAL required, created_by TEXT required
+teams.sqlite3 user_questions: event_id TEXT key, answer_event_id TEXT
+teams.sqlite3 worktree_snapshots: id TEXT key, run_id TEXT required, assignment_id TEXT, attempt_id TEXT, successor_attempt_id TEXT, kind TEXT required, status TEXT required, branch TEXT required, head_commit TEXT required, snapshot_commit TEXT, index_tree TEXT, worktree_path TEXT required, source_repo TEXT required, pinned INTEGER, protections TEXT, terminal_kind TEXT, terminal_at REAL, expires_at REAL, exclusions TEXT, created REAL required, updated REAL required
+events.sqlite3 events: seq INTEGER key, id TEXT required, origin TEXT required, stream TEXT required, stream_seq INTEGER required, kind TEXT required, task_id TEXT, workflow_id TEXT, team_id TEXT, project_id TEXT, session_id TEXT, payload TEXT required, created_at TEXT required
+events.sqlite3 inbox: event_id TEXT key, subscription_id TEXT key, acknowledged_at TEXT, handled_at TEXT
+events.sqlite3 subscriptions: id TEXT key, subscriber TEXT required, scope_kind TEXT required, scope_id TEXT required, lifetime TEXT required, lease_until REAL, created_at TEXT required, closed_at TEXT, final_delivered INTEGER
+outputs/outputs.sqlite3 dependency_holds: hold_id TEXT key, workflow_id TEXT required, step_id TEXT required, object_id TEXT required, created_at_ms INTEGER required
+outputs/outputs.sqlite3 leases: lease_id TEXT key, object_id TEXT required, ref_id TEXT, expires_at_ms INTEGER required
+outputs/outputs.sqlite3 objects: object_id TEXT key, task_id TEXT required, attempt_id TEXT required, delegator TEXT required, byte_len INTEGER required, truncated INTEGER, sha256 TEXT required, created_at TEXT required, created_at_ms INTEGER, expires_at_ms INTEGER, content_type TEXT
+outputs/outputs.sqlite3 refs: ref_id TEXT key, object_id TEXT required, scope_kind TEXT required, scope_id TEXT required, created_by TEXT required, created_at TEXT required, retention_kind TEXT, expires_at_ms INTEGER, pinned INTEGER, revoked INTEGER
+peers.sqlite3 offers: nonce TEXT key, expires_at REAL required
+peers.sqlite3 peers: device_id TEXT key, url TEXT required, secret TEXT required, permissions TEXT required, projects TEXT required, confirmed INTEGER, remote_confirmed INTEGER, revoked_at REAL, paired_at REAL
+peer-delivery.sqlite3 outbound: id INTEGER key, peer_id TEXT required, origin TEXT required, event_id TEXT required, stream TEXT required, stream_seq INTEGER required, body TEXT required, attempts INTEGER, next_attempt REAL required, acked_at REAL
+peer-delivery.sqlite3 receipts: origin TEXT key, event_id TEXT key, received_at REAL required, handled_at REAL
+remote-tasks.sqlite3 submissions: peer_id TEXT key, request_id TEXT key, owner_device TEXT required, local_task_id TEXT, remote_task_id TEXT, status TEXT required, stale INTEGER, projection TEXT required
+intake-queue.sqlite3 dedupe: submitter_id TEXT key, workspace_id TEXT key, client_task_id TEXT key, fingerprint TEXT required, fingerprint_version TEXT required, task_id TEXT required, status TEXT required, first_receipt_at TEXT required, updated_at TEXT required, retain_until TEXT required, request_json TEXT
+intake-queue.sqlite3 entries: entry_id TEXT key, submitter_id TEXT required, workspace_id TEXT required, client_task_id TEXT required, fingerprint TEXT required, fingerprint_version TEXT required, task_id TEXT required, request_json TEXT required, receipt_at TEXT required, status TEXT required, transferred_at TEXT, cancel_requested_at TEXT, failure TEXT
+intake-queue.sqlite3 meta: key TEXT key, value TEXT required
+intake-queue.sqlite3 transfers: task_id TEXT key, transfer_id TEXT required, committed_at TEXT required, application_task_json TEXT required, state TEXT required

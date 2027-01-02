@@ -304,7 +304,7 @@ pub(crate) fn settle(state: &Path, id: &str, run: Option<&str>, by: &str, body: 
     if words.trim() == "..." {
         return Err(refuse(400, "invalid_answer", "Put your answer in place of the dots: agent-relay answer ID \"your answer\""));
     }
-    let store = state.join("teams.sqlite3");
+    let store = state.join(crate::stores::TEAMS);
     if !store.exists() {
         return Err(not_found());
     }

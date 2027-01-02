@@ -20,9 +20,9 @@ use std::{
 pub(crate) const SNAPSHOT_SCHEMA: &str = "agent-relay.release-snapshot/v1";
 const MANIFEST_NAME: &str = "manifest.json";
 const SPACE_SLACK_BYTES: u64 = 16 * 1024 * 1024;
-const DB_NAMES: [&str; 2] = ["executions.sqlite3", "teams.sqlite3"];
+const DB_NAMES: [&str; 2] = [crate::stores::TASKS, crate::stores::TEAMS];
 const EXCLUDED_PREFIXES: [&str; 5] = [
-    "intake-queue.sqlite3",
+    crate::stores::INTAKE_QUEUE,
     "release-notices.sqlite3",
     "release-notices",
     "consent",
@@ -114,7 +114,7 @@ fn plan(journal: &Path, data: &Path, agents_json: Option<&Path>, prior_executabl
             planned.push(Planned { entry_path: "agents.json".into(), kind: "config", source: agents.to_path_buf() });
         }
     }
-    let schema_path = data.join("app-schema.json");
+    let schema_path = data.join(crate::stores::DATA_SCHEMA);
     if schema_path.exists() {
         planned.push(Planned { entry_path: "app-schema.json".into(), kind: "config", source: schema_path });
     }
@@ -370,7 +370,7 @@ pub(crate) fn restore_snapshot_at(journal: &Path, data: &Path, transaction_id: &
         if kind == "prior-executable" {
             continue;
         }
-        if rel.starts_with("intake-queue.sqlite3") {
+        if rel.starts_with(crate::stores::INTAKE_QUEUE) {
             continue;
         }
         let dest = if rel == "agents.json" {

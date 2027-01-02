@@ -25,7 +25,7 @@ fn reaches(
         .is_some_and(|v| v.iter().any(|d| reaches(d, target, g, seen)))
 }
 pub fn assign(id: &str, body: &Value, state: &Path) -> (u16, Value) {
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     if !path.exists() {
         return error(404, "run_not_found", "Team run was not found");
     }

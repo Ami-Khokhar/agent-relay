@@ -9,7 +9,7 @@ fn db(write: bool) -> Result<Option<Connection>, String> {
     let dir = std::env::var_os("AGENT_RELAY_STATE_DIR")
         .or_else(|| std::env::var_os("A2A_RELAY_STATE_DIR"));
     let Some(dir) = dir else { return Ok(None) };
-    let path = PathBuf::from(dir).join("teams.sqlite3");
+    let path = PathBuf::from(dir).join(crate::stores::TEAMS);
     if !path.exists() {
         return Ok(None);
     }

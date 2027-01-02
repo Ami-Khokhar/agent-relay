@@ -25,7 +25,7 @@ fn err(status: u16, code: &str) -> (u16, Value) {
     (status, json!({"error": code}))
 }
 
-const DDL: &str = "CREATE TABLE IF NOT EXISTS shared_requests(
+pub(crate) const DDL: &str = "CREATE TABLE IF NOT EXISTS shared_requests(
     id TEXT PRIMARY KEY, run_id TEXT NOT NULL, author TEXT NOT NULL,
     author_kind TEXT NOT NULL, artifact_id TEXT NOT NULL,
     current_revision_id TEXT NOT NULL, created REAL NOT NULL);
@@ -211,7 +211,7 @@ pub fn route_read(method: &str, path: &str, state: &Path) -> (u16, Value) {
 }
 
 fn open(state: &Path, write: bool) -> Result<Connection, (u16, Value)> {
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     if write {
         crate::team_db::open_write(&path).map_err(|_| err(404, "run_not_found"))
     } else {

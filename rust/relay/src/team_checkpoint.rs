@@ -198,7 +198,7 @@ pub fn inspect(state: &Path, registry: &[Value], run: &str, body: &Value) -> (u1
     let Some(assignment) = body.get("assignmentId").and_then(Value::as_str) else {
         return (400, json!({"error":"invalid_request"}));
     };
-    let db = match crate::team_db::open_read(state.join("teams.sqlite3")) {
+    let db = match crate::team_db::open_read(state.join(crate::stores::TEAMS)) {
         Ok(db) => db,
         Err(_) => return (404, json!({"error":"run_not_found"})),
     };
@@ -263,7 +263,7 @@ fn real_now() -> f64 {
         .as_secs_f64()
 }
 
-fn ensure_table(db: &rusqlite::Connection) -> Result<(), String> {
+pub(crate) fn ensure_table(db: &rusqlite::Connection) -> Result<(), String> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS structured_checkpoints(
             run_id TEXT NOT NULL, assignment_id TEXT NOT NULL, attempt_id TEXT,
@@ -468,7 +468,7 @@ fn insert_checkpoint(
 }
 
 fn open_db(state: &Path) -> Result<Option<rusqlite::Connection>, String> {
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     if !path.is_file() {
         return Ok(None);
     }
@@ -633,7 +633,7 @@ pub fn list_checkpoints(
     trigger: Option<&str>,
     limit: usize,
 ) -> Result<Value, (u16, Value)> {
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     let interval = crate::preferences::effective(None, None, assignment)
         .map(|v| crate::preferences::checkpoint_interval_seconds(&v))
         .unwrap_or(crate::preferences::CHECKPOINT_INTERVAL_DEFAULT_SECONDS);

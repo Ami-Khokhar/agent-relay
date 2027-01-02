@@ -26,7 +26,7 @@ pub(crate) fn now() -> Result<f64, (u16, Value)> {
 }
 
 pub(crate) fn open_database(state: &Path, create: bool) -> Result<Option<Connection>, (u16, Value)> {
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     if !create {
         if !path.exists() {
             return Ok(None);
@@ -81,8 +81,8 @@ fn legacy_ids(state: &Path) -> Vec<String> {
             }
         }
     };
-    collect(&state.join("events.sqlite3"), false);
-    collect(&state.join("peers.sqlite3"), true);
+    collect(&state.join(crate::stores::EVENTS), false);
+    collect(&state.join(crate::stores::PEERS), true);
     ids.into_iter().collect()
 }
 
@@ -380,7 +380,7 @@ fn update(id: &str, body: &Value, state: &Path) -> (u16, Value) {
             None => return (400, json!({"error":"invalid_folder","message":"folder must be the absolute path of an existing folder"})),
         },
     };
-    let exists = state.join("teams.sqlite3").exists();
+    let exists = state.join(crate::stores::TEAMS).exists();
     if !exists {
         return err(404, "project_not_found");
     }

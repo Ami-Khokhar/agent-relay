@@ -85,6 +85,7 @@ mod setup;
 mod shared_requests;
 mod skills;
 mod status;
+mod stores;
 mod task_resources;
 mod tasks;
 mod team_assign;

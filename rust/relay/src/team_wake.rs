@@ -78,7 +78,7 @@ fn record_blocked(
     assignment: &str,
     event: &str,
 ) -> Result<(), String> {
-    let mut db = crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
+    let mut db = crate::team_db::open_write(state.join(crate::stores::TEAMS)).map_err(|e| e.to_string())?;
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
@@ -123,7 +123,7 @@ pub fn wake(
     if let Some((_, refusal)) = crate::update_gate::Gate::refusal(&guard) {
         return vec![skipped(refusal["error"].as_str().unwrap_or("admission_closed"))];
     }
-    let Ok(db) = crate::team_db::open_read(state.join("teams.sqlite3")) else {
+    let Ok(db) = crate::team_db::open_read(state.join(crate::stores::TEAMS)) else {
         return vec![];
     };
     let late_answers = crate::team_lead_loss::parent_expired(&db, run_id, now())
@@ -267,7 +267,7 @@ pub fn reconcile(
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(2));
         let registry = engine.agents();
-        let path = state.join("teams.sqlite3");
+        let path = state.join(crate::stores::TEAMS);
         if !path.exists() {
             continue;
         }

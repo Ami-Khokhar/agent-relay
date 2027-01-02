@@ -54,7 +54,7 @@ fn open(path: impl AsRef<Path>, mode: OpenFlags) -> rusqlite::Result<Connection>
 
 pub(crate) fn create_private(state: &Path) -> std::io::Result<PathBuf> {
     fs::create_dir_all(state)?;
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
         Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
         _ if !path.symlink_metadata()?.is_file() => return Err(Error::other("invalid database")),

@@ -18,7 +18,7 @@ impl TeamAuth {
     }
 
     pub fn mint(&mut self, id: &str, body: &Value, state: &Path) -> (u16, Value) {
-        let db = match crate::team_db::open_read(state.join("teams.sqlite3")) {
+        let db = match crate::team_db::open_read(state.join(crate::stores::TEAMS)) {
             Ok(db) => db,
             Err(_) => {
                 return (
@@ -85,7 +85,7 @@ impl TeamAuth {
     }
 
     pub fn view(&self, id: &str, participant: &str, state: &Path) -> (u16, Value) {
-        let db = match crate::team_db::open_read(state.join("teams.sqlite3")) {
+        let db = match crate::team_db::open_read(state.join(crate::stores::TEAMS)) {
             Ok(db) => db,
             Err(_) => return (404, json!({"error":"run_not_found"})),
         };

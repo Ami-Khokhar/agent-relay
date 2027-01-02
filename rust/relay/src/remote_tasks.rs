@@ -15,7 +15,7 @@ pub struct Store {
 }
 impl Store {
     pub fn open(dir: &Path) -> Result<Self, String> {
-        let path = dir.join("remote-tasks.sqlite3");
+        let path = dir.join(crate::stores::REMOTE_TASKS);
         std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&path).map_err(|e| e.to_string())?;
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(|e| e.to_string())?;
         let sql: String = db.query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='submissions'", [], |r| r.get(0)).optional().map_err(|e| e.to_string())?.unwrap_or_default();

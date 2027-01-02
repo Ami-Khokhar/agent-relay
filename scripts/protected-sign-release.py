@@ -100,8 +100,8 @@ def main():
     for option in ("archive", "manifest", "version", "commit", "sequence", "key-file", "key-id", "output-dir", "trust-file"):
         parser.add_argument("--" + option, required=True)
     parser.add_argument("--platform", required=True, choices=("linux-x86_64", "linux-aarch64", "macos-x86_64", "macos-aarch64"))
-    parser.add_argument("--data-schema", default="1")
-    parser.add_argument("--reads", default="1")
+    parser.add_argument("--data-schema")
+    parser.add_argument("--reads")
     parser.add_argument("--severity", default="routine")
     parser.add_argument("--category", default="maintenance")
     parser.add_argument("--affected-versions", default="")
@@ -126,7 +126,8 @@ def main():
         values = vars(args).copy()
         values.update(archive=str(archive), manifest=str(manifest), output_dir=str(metadata), trust_file=str(trust.resolve()))
         for key, value in values.items():
-            cmd.extend(["--" + key.replace("_", "-"), value])
+            if value is not None:
+                cmd.extend(["--" + key.replace("_", "-"), value])
         result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if result.returncode:
             raise ValueError("signing or independent verification failed; inspect inputs and approved trust")

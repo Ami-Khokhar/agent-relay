@@ -68,8 +68,10 @@ impl Journal {
             .mode(0o600)
             .open(dir.join("executions.lock"))
             .map_err(|e| e.to_string())?;
-        let lock = FileLock::try_new(lock).map_err(|e| e.to_string())?;
-        let path = dir.join("executions.sqlite3");
+        let lock = FileLock::try_new(lock)
+            .map_err(|e| format!("another relay already uses the state folder {}: {e}", dir.display()))?;
+        crate::release_schema::check_reads(dir, crate::release_schema::CURRENT_DATA_SCHEMA)?;
+        let path = dir.join(crate::stores::TASKS);
         OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -265,7 +267,7 @@ impl Journal {
                 crate::events::on_task(&task, &delegator);
             }
         }
-        if crate::release_schema::CURRENT_DATA_SCHEMA >= 2 {
+        if crate::release_schema::CURRENT_DATA_SCHEMA > crate::release_schema::DATA_SCHEMA {
             let has_generation: bool = db
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='schemaGeneration')",
@@ -278,9 +280,7 @@ impl Journal {
                     .map_err(|e| e.to_string())?;
             }
         }
-        let schema_path = dir.join("app-schema.json");
-        let schema_body = format!("{{\"schema\":{}}}\n", crate::release_schema::CURRENT_DATA_SCHEMA);
-        fs::write(&schema_path, schema_body).map_err(|e| e.to_string())?;
+        crate::release_schema::record_start(dir)?;
         Ok(Self {
             _lock: lock,
             db: Mutex::new(db),

@@ -90,7 +90,7 @@ impl Store {
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        let path = dir.join("events.sqlite3");
+        let path = dir.join(crate::stores::EVENTS);
         OpenOptions::new()
             .create(true)
             .truncate(false)

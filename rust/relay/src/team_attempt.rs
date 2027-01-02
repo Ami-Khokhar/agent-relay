@@ -5,6 +5,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub(crate) const NATIVE_OWNERS: &str = "CREATE TABLE IF NOT EXISTS native_attempt_owners (attempt_id TEXT PRIMARY KEY)";
+
 fn err(code: &str, message: &str) -> (u16, Value) {
     (409, json!({"error":code,"message":message}))
 }
@@ -52,7 +54,7 @@ pub fn prepare_inner(
             json!({"error":"invalid_request_id","message":"A stable request ID is required"}),
         ));
     }
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     if !path.exists() {
         return Err((
             404,
@@ -448,7 +450,7 @@ pub fn prepare_inner(
         }
     }
     tx.execute(
-        "CREATE TABLE IF NOT EXISTS native_attempt_owners (attempt_id TEXT PRIMARY KEY)",
+        NATIVE_OWNERS,
         [],
     )
     .map_err(internal)?;
@@ -491,7 +493,7 @@ pub fn abort_resume(
     resume: &Resume<'_>,
 ) -> Result<bool, String> {
     let mut db =
-        crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
+        crate::team_db::open_write(state.join(crate::stores::TEAMS)).map_err(|e| e.to_string())?;
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;

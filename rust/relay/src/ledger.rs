@@ -267,7 +267,7 @@ pub fn query(kind: &str, filters: &BTreeMap<String, String>) -> Result<Value, St
             std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
                 .join(".local/state/agent-relay")
         });
-    let path = dir.join("executions.sqlite3");
+    let path = dir.join(crate::stores::TASKS);
     // Reject symlinks in every path component before SQLite can follow them.
     let mut component = std::path::PathBuf::new();
     for part in path.components() {

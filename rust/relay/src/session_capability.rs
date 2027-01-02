@@ -60,7 +60,7 @@ fn probe_can_steer(b: &Value, p: &Value, reg_steer_stdio: bool) -> bool {
 /// Only a missing file is an empty store. Anything unreadable fails closed: treating it as
 /// empty restarts revisions, which revives old consent, and the next save drops every binding.
 pub(crate) fn load_all(state: &Path) -> Result<BTreeMap<String, Value>, (u16, Value)> {
-    let read = match std::fs::read(state.join("harness_sessions.json")) {
+    let read = match std::fs::read(state.join(crate::stores::HARNESS_SESSIONS)) {
         Ok(s) => serde_json::from_slice::<BTreeMap<String, Value>>(&s).map_err(|e| e.to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(e) => Err(e.to_string()),
@@ -86,7 +86,7 @@ fn save(state: &Path, map: &BTreeMap<String, Value>) -> Result<(), String> {
         .map_err(|e| e.to_string())
         .and_then(|mut f| serde_json::to_writer(&mut f, map).map_err(|e| e.to_string()));
     let result = written.and_then(|()| {
-        std::fs::rename(&tmp, state.join("harness_sessions.json")).map_err(|e| e.to_string())
+        std::fs::rename(&tmp, state.join(crate::stores::HARNESS_SESSIONS)).map_err(|e| e.to_string())
     });
     let _ = std::fs::remove_file(&tmp);
     result

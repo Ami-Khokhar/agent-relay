@@ -12,7 +12,7 @@ use std::{
 const KINDS: &str = "'message','question','proposal','challenge','request','advice','conclusion'";
 
 pub(crate) fn team_reader(path: &Path) -> Result<Connection, String> {
-    if path.file_name().and_then(|s| s.to_str()) != Some("teams.sqlite3") {
+    if path.file_name().and_then(|s| s.to_str()) != Some(crate::stores::TEAMS) {
         return Err("no existing team database".into());
     }
     let parent = path.parent().ok_or("invalid team database path")?;
@@ -33,7 +33,7 @@ pub(crate) fn team_reader(path: &Path) -> Result<Connection, String> {
     }
     // Avoid creating SQLite sidecars during a read-only request.
     for suffix in ["-wal", "-shm", "-journal"] {
-        match fs::symlink_metadata(parent.join(format!("teams.sqlite3{suffix}"))) {
+        match fs::symlink_metadata(parent.join(format!("{}{suffix}", crate::stores::TEAMS))) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             _ => return Err("team database has active sidecar state".into()),
         }

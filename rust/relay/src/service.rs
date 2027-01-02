@@ -1720,7 +1720,7 @@ fn route_teams(
         // only active attempts before the transition makes them terminal.
         let mut auth = team_auth.lock().unwrap();
         let task_ids = (|| -> Result<Vec<String>, String> {
-            let db = crate::team_db::open_read(team_state.join("teams.sqlite3"))
+            let db = crate::team_db::open_read(team_state.join(crate::stores::TEAMS))
                 .map_err(|e| e.to_string())?;
             let mut stmt = db.prepare("SELECT task_id FROM attempts WHERE run_id=? AND superseded_at IS NULL AND status IN ('preparing','queued','running','submission_unknown') AND task_id IS NOT NULL")
                 .map_err(|e| e.to_string())?;

@@ -209,7 +209,7 @@ impl Machine {
 
     fn used_state(&self) -> (PathBuf, PathBuf) {
         let [separate, shared] = services::state_folders(&self.home);
-        let started = |folder: &Path| fs::metadata(folder.join("app-schema.json")).and_then(|m| m.modified()).ok();
+        let started = |folder: &Path| fs::metadata(folder.join(crate::stores::DATA_SCHEMA)).and_then(|m| m.modified()).ok();
         if started(&shared.0) > started(&separate.0) { shared } else { separate }
     }
 

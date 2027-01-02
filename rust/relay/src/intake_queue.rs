@@ -126,7 +126,7 @@ impl IntakeQueue {
     }
     #[cfg(test)]
     fn with_capacity(dir: &Path, max: usize) -> Result<Self, String> { let mut q = Self::open(dir)?; q.max = max.max(1); Ok(q) }
-    fn db_path(&self) -> PathBuf { self.dir.join("intake-queue.sqlite3") }
+    fn db_path(&self) -> PathBuf { self.dir.join(crate::stores::INTAKE_QUEUE) }
     fn lock(&self) -> Result<LockGuard, String> {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let f = OpenOptions::new().create(true).truncate(false).custom_flags(libc::O_NOFOLLOW).read(true).write(true).mode(0o600).open(self.dir.join("intake-queue.lock")).map_err(|e| e.to_string())?;

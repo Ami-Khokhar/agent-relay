@@ -23,7 +23,7 @@ pub struct Store {
 }
 impl Store {
     pub fn open(dir: &Path) -> Result<Self, String> {
-        let path = dir.join("peer-delivery.sqlite3");
+        let path = dir.join(crate::stores::PEER_DELIVERY);
         std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&path).map_err(|e| e.to_string())?;
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(|e| e.to_string())?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS outbound (id INTEGER PRIMARY KEY AUTOINCREMENT, peer_id TEXT NOT NULL, origin TEXT NOT NULL, event_id TEXT NOT NULL, stream TEXT NOT NULL, stream_seq INTEGER NOT NULL, body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL, acked_at REAL, UNIQUE(peer_id, origin, event_id)); CREATE TABLE IF NOT EXISTS receipts (origin TEXT NOT NULL, event_id TEXT NOT NULL, received_at REAL NOT NULL, handled_at REAL, PRIMARY KEY(origin, event_id));").map_err(|e| e.to_string())?;

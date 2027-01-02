@@ -40,7 +40,7 @@ pub fn route(method: &str, path: &str, body: &Value, state: &Path) -> (u16, Valu
         };
         return recorded.map_or_else(|refusal| refusal, |()| recorded_team(state, id));
     }
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     let db = match if method == "GET" {
         crate::team_db::open_read(path)
     } else {

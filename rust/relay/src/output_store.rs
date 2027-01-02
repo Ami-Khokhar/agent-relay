@@ -402,7 +402,7 @@ impl OutputStore {
                 clock,
             });
         }
-        let dir = state_dir.join("outputs");
+        let dir = state_dir.join(crate::stores::OUTPUTS);
         let objects_dir = dir.join("objects");
         for d in [&dir, &objects_dir] {
             fs::DirBuilder::new().recursive(true).mode(0o700).create(d).map_err(|e| e.to_string())?;

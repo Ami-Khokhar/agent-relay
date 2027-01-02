@@ -16,7 +16,7 @@ pub(crate) fn ledger(state: &Path) -> Result<BTreeMap<String, Value>, String> {
     load(state)
 }
 fn load(state: &Path) -> Result<BTreeMap<String, Value>, String> {
-    match std::fs::read(state.join("session_resume.json")) {
+    match std::fs::read(state.join(crate::stores::RESUMED_SESSIONS)) {
         Ok(s) => {
             serde_json::from_slice(&s).map_err(|e| format!("session resume ledger unreadable: {e}"))
         }
@@ -46,7 +46,7 @@ fn save(state: &Path, map: &BTreeMap<String, Value>) -> Result<(), String> {
     let result = (|| {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
         serde_json::to_writer(&mut f, map).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, state.join("session_resume.json")).map_err(|e| e.to_string())
+        std::fs::rename(&tmp, state.join(crate::stores::RESUMED_SESSIONS)).map_err(|e| e.to_string())
     })();
     let _ = std::fs::remove_file(&tmp);
     result

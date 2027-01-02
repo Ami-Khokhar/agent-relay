@@ -24,7 +24,7 @@ pub(crate) fn resume_expected(
     let Some(assignment) = body.get("assignmentId").and_then(Value::as_str) else {
         return (400, json!({"error":"invalid_request"}));
     };
-    let db = match crate::team_db::open_read(state.join("teams.sqlite3")) {
+    let db = match crate::team_db::open_read(state.join(crate::stores::TEAMS)) {
         Ok(db) => db,
         Err(_) => return (404, json!({"error":"run_not_found"})),
     };

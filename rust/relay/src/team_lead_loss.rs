@@ -206,7 +206,7 @@ pub fn check_time_limit(
 }
 
 pub fn check_dispatch_allowed(state: &Path, run: &str, body: &Value, now: f64) -> Result<(), (u16, Value)> {
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     if !path.exists() {
         return Ok(());
     }
@@ -410,7 +410,7 @@ fn reconcile_run_tx(db: &Connection, run: &str, now: f64) -> Res<Value> {
 }
 
 fn open_write(state: &Path) -> Res<Connection> {
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     if !path.exists() {
         return Err("run_not_found".into());
     }
@@ -421,7 +421,7 @@ fn open_write(state: &Path) -> Res<Connection> {
 /// team_recovery::recover; E8 may also call reconcile_run_at after its own
 /// recovery pass). Idempotent across restarts.
 pub fn reconcile_at(state: &Path, now: f64) -> Res<Value> {
-    if !state.join("teams.sqlite3").exists() {
+    if !state.join(crate::stores::TEAMS).exists() {
         return Ok(json!({"runs":0}));
     }
     let db = open_write(state)?;
@@ -647,7 +647,7 @@ pub fn transition_at(state: &Path, run: &str, action: &str, body: &Value, actor:
     if code == 200 && action == "cancel" {
         // Owner cancellation is also an execution event: capture immediate
         // checkpoints (and opted-in final snapshots through the checkpoint hook).
-        let cancelled: Vec<(String, String)> = crate::team_db::open_read(state.join("teams.sqlite3"))
+        let cancelled: Vec<(String, String)> = crate::team_db::open_read(state.join(crate::stores::TEAMS))
             .ok()
             .and_then(|db| {
                 let mut stmt = db.prepare("SELECT id,assignment_id FROM attempts WHERE run_id=? AND status='cancelled' AND updated=?").ok()?;

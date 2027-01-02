@@ -89,7 +89,7 @@ pub fn route_as(
     {
         return (400, json!({"error":"invalid_unread_only"}));
     }
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     let db = match if action == "inbox" {
         crate::team_db::open_read(&path)
     } else {
