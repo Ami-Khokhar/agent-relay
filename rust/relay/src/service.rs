@@ -1251,6 +1251,8 @@ fn route_api(
             is_owner,
             context.team_state,
         )
+    } else if path.starts_with("/v1/page/") {
+        crate::page::route(method, path, &body, is_owner)
     } else if path == "/v1/decisions" || path.starts_with("/v1/decisions/") {
         match decision_caller(auth, is_owner, context) {
             Some(caller) => crate::decisions::route(engine, method, path, query, &body, &caller),
@@ -2071,38 +2073,19 @@ fn body_wait_is_blocking(bytes: &[u8]) -> bool {
         .is_some_and(|n| (1..=crate::engine::max_wait_ms()).contains(&n))
 }
 
-/// The team board page. No credential is needed, the page asks for one itself, and only these
-/// exact paths name a file.
-fn respond_board(req: tiny_http::Request, method: &str, path: &str) {
-    let asset = match path {
-        "/board/" | "/board/index.html" => Some((
-            "text/html; charset=utf-8",
-            include_str!("web/board/index.html"),
-        )),
-        "/board/board.css" => Some((
-            "text/css; charset=utf-8",
-            include_str!("web/board/board.css"),
-        )),
-        "/board/board.js" => Some((
-            "text/javascript; charset=utf-8",
-            include_str!("web/board/board.js"),
-        )),
-        _ => None,
-    };
-    let (status, header, body) = match asset {
-        _ if method != "GET" => return respond_json(req, 405, json!({"error":"method_not_allowed"})),
-        _ if path == "/board" => (301, ("Location", "/board/"), ""),
-        Some((mime, body)) => (200, ("Content-Type", mime), body),
-        None => return respond_json(req, 404, json!({"error":"not_found"})),
-    };
-    let response = Response::from_data(body.as_bytes())
-        .with_status_code(StatusCode(status))
-        .with_header(tiny_http::Header::from_bytes(header.0, header.1).unwrap())
-        .with_header(tiny_http::Header::from_bytes("Cache-Control", "no-store").unwrap());
-    let _ = req.respond(response);
+fn header(req: &tiny_http::Request, name: &'static str) -> Option<String> {
+    req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str().to_owned())
 }
 
-fn respond_json(req: tiny_http::Request, status: u16, body: Value) {
+fn is_from_here(req: &tiny_http::Request, port: u16, origins: &[String]) -> bool {
+    let sent_once = |name: &&'static str| req.headers().iter().filter(|h| h.field.equiv(name)).count() <= 1;
+    let host = header(req, "Host").unwrap_or_default().to_ascii_lowercase();
+    ["Host", "Origin", "Authorization"].iter().all(sent_once)
+        && ["localhost", "127.0.0.1", "[::1]"].iter().any(|name| host == format!("{name}:{port}"))
+        && header(req, "Origin").is_none_or(|origin| origin == format!("http://{host}") || origins.contains(&origin))
+}
+
+pub(crate) fn respond_json(req: tiny_http::Request, status: u16, body: Value) {
     let response = Response::from_string(body.to_string())
         .with_status_code(StatusCode(status))
         .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap());
@@ -2338,28 +2321,11 @@ pub fn run() -> Result<(), String> {
                 receiver.recv()
             } {
                 let HttpJob { mut req, pre_body } = job;
-                let header = |name: &'static str| {
-                    req.headers()
-                        .iter()
-                        .find(|h| h.field.equiv(name))
-                        .map(|h| h.value.as_str().to_owned())
-                };
-                let host = header("Host").unwrap_or_default().to_ascii_lowercase();
-                let unique_headers = ["Host", "Origin", "Authorization"]
-                    .iter()
-                    .all(|name| req.headers().iter().filter(|h| h.field.equiv(name)).count() <= 1);
-                let valid_host = [
-                    format!("localhost:{port}"),
-                    format!("127.0.0.1:{port}"),
-                    format!("[::1]:{port}"),
-                ]
-                .contains(&host);
-                let origin_ok = header("Origin")
-                    .map(|o| origins.contains(&o))
-                    .unwrap_or(true);
-                let auth = header("Authorization")
+                let from_here = is_from_here(&req, port, &origins);
+                let auth = header(&req, "Authorization")
                     .and_then(|a| a.strip_prefix("Bearer ").map(str::to_owned));
-                let is_owner = auth.as_deref() == Some(owner.as_str());
+                let on_page = auth.as_deref().is_some_and(crate::page::has_session);
+                let is_owner = on_page || auth.as_deref() == Some(owner.as_str());
                 let url = req.url().to_owned();
                 let (path, raw_query) = url.split_once('?').unwrap_or((&url, ""));
                 let pairs: Vec<(String, String)> =
@@ -2376,22 +2342,13 @@ pub fn run() -> Result<(), String> {
                     *tags = all.collect::<Vec<_>>().join("\n");
                 }
                 let method = req.method().as_str().to_owned();
-                if unique_headers
-                    && valid_host
-                    && origin_ok
-                    && (path == "/board" || path.starts_with("/board/"))
-                {
-                    respond_board(req, &method, path);
+                if from_here && crate::page::serves(path) {
+                    crate::page::respond(req, &method, path);
                     continue;
                 }
-                if path == "/v1/outcomes/stream"
-                    && unique_headers
-                    && unique_query
-                    && valid_host
-                    && origin_ok
-                    && auth.is_some()
-                {
-                    let last_event_id = header("Last-Event-ID");
+                let allowed = from_here && unique_query && (!on_page || crate::page::session_may(&method, path));
+                if path == "/v1/outcomes/stream" && allowed && auth.is_some() {
+                    let last_event_id = header(&req, "Last-Event-ID");
                     let last_event_id_count = req
                         .headers()
                         .iter()
@@ -2414,7 +2371,7 @@ pub fn run() -> Result<(), String> {
                     continue;
                 }
                 let (status, body) =
-                    if !unique_headers || !unique_query || !valid_host || !origin_ok {
+                    if !allowed {
                         (403, json!({"error":"forbidden"}))
                     } else if path == "/healthz" && method == "GET" {
                         (
@@ -2426,7 +2383,7 @@ pub fn run() -> Result<(), String> {
                     } else if !path.starts_with("/v1/") {
                         (404, json!({"error":"not_found"}))
                     } else if path.starts_with("/v1/peer/") {
-                        let peer_auth = header("Authorization");
+                        let peer_auth = header(&req, "Authorization");
                         let mut bytes = Vec::new();
                         let read_ok = req.as_reader().take(max + 1).read_to_end(&mut bytes).is_ok();
                         if !read_ok || bytes.len() as u64 > max {
@@ -2436,7 +2393,7 @@ pub fn run() -> Result<(), String> {
                             let body = if bytes.is_empty() { json!({}) } else { serde_json::from_slice(&bytes).unwrap_or(json!({})) };
                             crate::peers::route_peer(&method, path, &body, peer_auth.as_deref(), &raw, &engine)
                         }
-                    } else if auth.is_none() {
+                    } else if auth.is_none() && path != crate::page::SESSIONS_PATH {
                         (401, json!({"error":"unauthorized"}))
                     } else if req.body_length().map(|n| n as u64 > max).unwrap_or(false) {
                         (413, json!({"error":"body_too_large"}))
@@ -2544,28 +2501,6 @@ pub fn run() -> Result<(), String> {
     }
     workers.push(std::thread::spawn(move || {
         while let Ok(req) = server.recv() {
-            let header = |name: &'static str| {
-                req.headers()
-                    .iter()
-                    .find(|h| h.field.equiv(name))
-                    .map(|h| h.value.as_str().to_owned())
-            };
-            let host = header("Host").unwrap_or_default().to_ascii_lowercase();
-            let unique_headers = ["Host", "Origin", "Authorization"]
-                .iter()
-                .all(|name| req.headers().iter().filter(|h| h.field.equiv(name)).count() <= 1);
-            let valid_host = [
-                format!("localhost:{port}"),
-                format!("127.0.0.1:{port}"),
-                format!("[::1]:{port}"),
-            ]
-            .contains(&host);
-            let origin_ok = header("Origin")
-                .map(|o| origins.contains(&o))
-                .unwrap_or(true);
-            let auth_present = header("Authorization")
-                .and_then(|a| a.strip_prefix("Bearer ").map(str::to_owned))
-                .is_some();
             let url = req.url().to_owned();
             let (path, raw_query) = url.split_once('?').unwrap_or((&url, ""));
             let pairs: Vec<(String, String)> =
@@ -2578,7 +2513,8 @@ pub fn run() -> Result<(), String> {
             // Requests that fail the cheap header checks stay ordinary so
             // workers reproduce the original 401/403 ordering. Only a
             // request that passes them may take a watch permit.
-            let checks_pass = unique_headers && valid_host && origin_ok && auth_present;
+            let checks_pass = is_from_here(&req, port, &origins)
+                && header(&req, "Authorization").is_some_and(|a| a.starts_with("Bearer "));
             let mut blocking = false;
             if checks_pass && method == "POST" && path == "/v1/tasks" {
                 // The wait for a submitted task is in the body, so the

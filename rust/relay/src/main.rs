@@ -17,6 +17,7 @@ mod console_server;
 mod console_session;
 mod conversations;
 mod decision_cli;
+mod decision_tools;
 mod decisions;
 mod delivery;
 #[path = "../../development_build.rs"]
@@ -47,6 +48,7 @@ mod ledger;
 mod mcp;
 mod output_store;
 mod owner_tools;
+mod page;
 mod preferences;
 mod preferences_cli;
 mod project_folders;
@@ -143,6 +145,8 @@ enum Command {
         #[arg(long, help = "Print the answer as JSON on one line")]
         json: bool,
     },
+    #[command(about = "Open the page that shows the status in your browser and takes your answers")]
+    Open,
     #[command(about = "Ask the owner a question; it waits in agent-relay status until it has an answer")]
     Ask(decision_cli::Ask),
     #[command(about = "Answer a question in your own words; the first answer counts")]
@@ -428,6 +432,17 @@ fn owner() -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+fn ask_relay(method: &str, path: &str) -> Result<Value, String> {
+    let answer = client::owner_request(method, path, None, std::time::Duration::from_secs(10));
+    if let (Err(_), Ok(url)) = (&answer, client::base_url()) {
+        if client::health(&url, std::time::Duration::from_secs(2)).is_none() {
+            eprintln!("Relay is not running at {}.\nStart it with `agent-relay serve`, or see why with `agent-relay diagnose`.", url.as_str().trim_end_matches('/'));
+            std::process::exit(1)
+        }
+    }
+    answer.map_err(|e| if e.code.as_deref() == Some("not_found") { decision_cli::OLDER_RELAY.into() } else { e.message })
 }
 
 fn release_now() -> i64 {
@@ -907,6 +922,11 @@ fn run_with(c: Cli) -> Result<(), String> {
         }
         Command::Ask(ask) => return ask.run(),
         Command::Answer(answer) => return answer.run(),
+        Command::Open => {
+            owner()?;
+            let issued = ask_relay("POST", page::CODES_PATH)?;
+            return page::open(issued["code"].as_str().ok_or(decision_cli::OLDER_RELAY)?);
+        }
         Command::Status { project, since, json } => {
             if decision_cli::in_a_worker() {
                 return decision_cli::status(project.is_some() || since != status::WINDOW, json);
@@ -914,16 +934,9 @@ fn run_with(c: Cli) -> Result<(), String> {
             owner()?;
             let mut query = BTreeMap::from([("since".to_owned(), since.clone())]);
             query.extend(project.map(|project| ("project".to_owned(), project)));
-            let answer = client::request("GET", &path("/v1/status", &query), None);
-            if let (Err(_), Ok(url)) = (&answer, client::base_url()) {
-                if client::health(&url, std::time::Duration::from_secs(2)).is_none() {
-                    eprintln!("Relay is not running at {}.\nStart it with `agent-relay serve`, or see why with `agent-relay diagnose`.", url.as_str().trim_end_matches('/'));
-                    std::process::exit(1)
-                }
-            }
-            let answer = answer?;
+            let answer = ask_relay("GET", &path("/v1/status", &query))?;
             if answer["needsYou"].is_null() {
-                return Err("the running Relay is older than this command; restart it".into());
+                return Err(decision_cli::OLDER_RELAY.into());
             }
             if !json {
                 print!("{}", status::render(&answer, &since));

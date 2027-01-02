@@ -4771,17 +4771,17 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             'kind': 'document', 'title': 'Design', 'uri': 'file:///design.md',
         })
         self.assertEqual(artifact_status, 200)
-        question_status, _ = self.request('POST', base + '/questions', {
-            'question': 'Which platform should we target?',
+        question_status, _ = self.request('POST', '/v1/decisions', {
+            'question': 'Which platform should we target?', 'teamId': run_id,
         })
-        self.assertEqual(question_status, 200)
+        self.assertEqual(question_status, 201)
         view = store.get_run(run_id)
         question = next(item for item in view['questions'] if item['pending'])
         self.assertEqual(view['summary']['text'], 'Current summary')
         self.assertEqual(view['artifacts'][0]['title'], 'Design')
         self.assertEqual(question['body'], 'Which platform should we target?')
 
-        answer_status, _ = self.request('POST', base + '/questions/' + question['id'], {
+        answer_status, _ = self.request('POST', '/v1/decisions/' + question['id'] + '/answer', {
             'answer': 'Linux',
         })
         self.assertEqual(answer_status, 200)
@@ -5015,7 +5015,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
 
         Expected access matrix (rust/relay/src/mcp.rs):
         - Owner (AGENT_RELAY_TOKEN only):
-            Advertises core owner tools, team tools, owner_tools, artifact_tools, and task tools.
+            Advertises core owner tools, team tools, owner_tools, artifact_tools, task tools
+            and decision tools.
             Permitted calls succeed across all categories.
         - Team participant (AGENT_RELAY_TEAM_TOKEN set):
             Advertises ONLY the 5 participant team tools:
@@ -5024,7 +5025,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             Hidden tools (task tools, owner team tools, core owner tools, owner_tools,
             artifact_tools) fail direct tools/call with -32602 and zero side effects.
         - Task-scoped worker (AGENT_RELAY_WORKER_TOKEN + AGENT_RELAY_PARENT_TASK_ID set):
-            Advertises ONLY the 11 task tools:
+            Advertises ONLY request_decision and the 11 task tools:
             list_agents, delegate, preview_task, get_task, list_tasks, wait_task,
             cancel_task, inspect_output, read_output_page, get_usage,
             get_delegation_policy.
@@ -5169,7 +5170,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             expected_worker = {
                 'list_agents', 'delegate', 'preview_task', 'get_task', 'list_tasks',
                 'wait_task', 'cancel_task', 'inspect_output', 'read_output_page',
-                'get_usage', 'get_delegation_policy',
+                'get_usage', 'get_delegation_policy', 'request_decision',
             }
             self.assertEqual({t['name'] for t in w_ok[1]['result']['tools']}, expected_worker)
             for rid in (2, 3, 4):

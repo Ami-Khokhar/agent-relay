@@ -147,7 +147,7 @@ fn required<'a>(a: &'a Map<String, Value>, k: &str, max: usize) -> Result<&'a st
         .ok_or_else(|| invalid(format!("{k} must be a non-empty string")))?;
     Ok(s)
 }
-fn result(v: Value, task_id: Option<String>) -> Value {
+pub(crate) fn result(v: Value, task_id: Option<String>) -> Value {
     let mut content = vec![json!({"type":"text","text":v.to_string()})];
     if let Some(id) = task_id {
         content.push(json!({
@@ -159,6 +159,9 @@ fn result(v: Value, task_id: Option<String>) -> Value {
         }));
     }
     json!({"content":content,"structuredContent":v})
+}
+pub(crate) fn error(e: String) -> Value {
+    json!({"content":[{"type":"text","text":e}],"isError":true})
 }
 pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Value, (i32, String)> {
     let props = schema["inputSchema"]["properties"].as_object().unwrap();

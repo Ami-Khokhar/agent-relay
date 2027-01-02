@@ -148,6 +148,7 @@ Register the MCP server (the relay starts on demand):
     [mcp_servers.agent-relay]
     command = {exe}
     args = ["mcp"]
+    env_vars = ["AGENT_RELAY_URL", "AGENT_RELAY_WORKER_TOKEN", "AGENT_RELAY_PARENT_TASK_ID", "AGENT_RELAY_TEAM_TOKEN"]
     env = {{ A2A_RELAY_URL = "{url}" }}
   OpenCode (opencode.json):
     {{ "mcp": {{ "agent-relay": {{ "type": "local", "command": [{exe}, "mcp"],

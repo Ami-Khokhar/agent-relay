@@ -20,7 +20,8 @@ substitute for a type, test, or lint.
 | Workflows | `rust/relay/src/workflows.rs`, `rust/relay/src/workflow_*.rs` | `workflow_`; `workflow_runs.py` |
 | MCP | `rust/relay/src/mcp.rs`, `rust/relay/src/skills.rs` | `mcp::`; `mcp_tools.py` |
 | Teams, worktrees, wake, board | `rust/relay/src/teams.rs`, `rust/relay/src/team_*.rs`, `rust/relay/src/web/board/` | `team_`; `service.py`, `team_limits.py` |
-| Projects, decisions and status | `rust/relay/src/projects.rs`, `rust/relay/src/project_folders.rs`, `rust/relay/src/decisions.rs`, `rust/relay/src/decision_cli.rs`, `rust/relay/src/status.rs` | `project`, `decision`; `projects.py`, `decisions.py`, `status.py` |
+| Projects, decisions and status | `rust/relay/src/projects.rs`, `rust/relay/src/project_folders.rs`, `rust/relay/src/decisions.rs`, `rust/relay/src/decision_cli.rs`, `rust/relay/src/decision_tools.rs`, `rust/relay/src/status.rs` | `project`, `decision`; `projects.py`, `decisions.py`, `status.py` |
+| The page and its sessions | `rust/relay/src/page.rs`, `rust/relay/src/web/page/`, `rust/relay/src/web/session.js` | `page::`; `page.py`, `node --test rust/relay/tests/page.test.cjs` |
 | Inbox and delivery | `rust/relay/src/delivery.rs` | `delivery::`; `delivery_peers.py`, `failed_claim_cases.py` |
 | Artifacts | the service `artifactd` in `rust/src/`, and the relay's tools in `rust/relay/src/artifact_tools.rs` | `cargo test --locked --manifest-path rust/Cargo.toml`; `artifact_cli.py` |
 | Console | `rust/relay/src/console_server.rs`, `rust/relay/src/console_data.rs`, `rust/relay/src/web/console/` | `console_`; `console.py`, `console_controls.py` |

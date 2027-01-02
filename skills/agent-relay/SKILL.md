@@ -44,10 +44,13 @@ Use it when the user wants to:
   `tools/list` is authoritative.
 - see what needs the owner, what is stuck, what runs, what is done and what was decided with
   `agent-relay status` or owner MCP `get_relay_status { project?, since? }`; look there first.
-- ask the owner for a decision with `agent-relay ask "Question?" -o yes -o no` in a shell, also as a
-  worker. Add `--wait` only when nothing else can go on. In a worker, `agent-relay status` shows what
-  was decided in its project. In the owner's chat, record the owner's answer with
-  `agent-relay answer ID "exact words"`.
+  `agent-relay open` shows the owner the same in a browser, where the owner also answers.
+- ask the owner for a decision with MCP `request_decision { question, choices? }`, also as a worker.
+  As the lead of a team, add `teamId`. Call it again with only the `id` to read the answer, and add
+  `waitMs` only when nothing else can go on. In the owner's chat, record the owner's exact words with
+  `settle_decision { id, answer }`, and never your own view. In a team, a worker asks its lead with
+  `post_team_message`. Without MCP, `agent-relay ask "Question?" -o yes -o no` in a shell does the
+  same. In a worker, `agent-relay status` shows what was decided in its project.
 
 Handle small, clear requests directly without extra calls unless the user explicitly asks for
 delegation. For work that may benefit from delegation, read `get_delegation_policy` and
@@ -662,16 +665,18 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
 - Single-user local service. Every `/v1/` route needs the bearer token from
   `~/.config/agent-relay/token` (created `0600` on first start; the MCP tools send it). Anyone
   with the token can run every agent and read every stored task; `sessionId` is not access
-  control. Browser `Origin`s are rejected.
+  control. Only the page that `agent-relay open` starts works without the token: it trades a code
+  for a narrower session. Browser `Origin`s other than Relay's own address are rejected.
 - Binds to loopback (`A2A_RELAY_HOST`, default `127.0.0.1`) with no TLS. Any other
   address is refused.
 - `http` adapters receive the full prompt and must listen on a loopback address; redirects are
   never followed.
 - Recursive delegation is supported under a policy. Local command and stdio workers receive
   task-bound `AGENT_RELAY_WORKER_TOKEN` and `AGENT_RELAY_URL` values. Their worker MCP access
-  is limited to eligible agent discovery, delegation, direct-child task operations, and policy
-  and usage for their own task. The relay enforces per-agent `delegateTo`, rejects cycles, and
-  caps depth (`AGENT_RELAY_MAX_DELEGATION_DEPTH`, 2) and descendant tasks
+  is limited to eligible agent discovery, delegation, direct-child task operations, policy
+  and usage for their own task, and questions to the owner. The relay enforces per-agent
+  `delegateTo`, rejects cycles, and caps depth (`AGENT_RELAY_MAX_DELEGATION_DEPTH`, 2) and
+  descendant tasks
   (`AGENT_RELAY_MAX_DELEGATED_TASKS`, 20). This scopes API access, not same-user filesystem
   access. HTTP adapters receive no worker credential.
 - Every stored task keeps its full prompt, output, error, and cwd in memory, readable by any

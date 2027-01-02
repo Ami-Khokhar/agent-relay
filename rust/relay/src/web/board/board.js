@@ -1,6 +1,6 @@
 (() => {
   const $ = (selector, root = document) => root.querySelector(selector);
-  const state = { token: '', teams: [], teamsSnapshot: '', selectedId: null, detail: null, detailSnapshot: '', activeThread: null, activeThreadId: null, timer: null, inFlight: false, lastGood: 0, selectionVersion: 0, opener: null };
+  const state = { teams: [], teamsSnapshot: '', selectedId: null, detail: null, detailSnapshot: '', activeThread: null, activeThreadId: null, timer: null, inFlight: false, lastGood: 0, selectionVersion: 0, opener: null };
   const listEl = $('#run-list'), content = $('#run-content'), errorEl = $('#error-banner'), statusEl = $('#board-status');
   const drawer = $('#conversation-drawer');
   const text = (value, fallback = '—') => value === null || value === undefined || value === '' ? fallback : String(value);
@@ -12,22 +12,13 @@
 
   const TEAMS_PATH = '/v1/teams';
   const POLL_MS = 15000;
-  const REQUEST_TIMEOUT_MS = 8000;
-  class AuthError extends Error {
-    constructor() { super('Access token was rejected; reconnect with an owner token'); this.name = 'AuthError'; }
-  }
+  class SessionEnded extends Error {}
   function snapshot(value) { try { return JSON.stringify(value); } catch (_) { return null; } }
   async function request(path) {
-    const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-    try {
-      const response = await fetch(path, { headers: { Authorization: `Bearer ${state.token}`, Accept: 'application/json' }, cache: 'no-store', signal: controller.signal });
-      if (response.status === 401 || response.status === 403) throw new AuthError();
-      if (!response.ok) throw new Error(`${response.status} ${response.statusText || 'Request failed'}`);
-      return await response.json();
-    } catch (error) {
-      if (error.name === 'AbortError') throw new Error('Request timed out');
-      throw error;
-    } finally { clearTimeout(timeout); }
+    const { status, answer } = await relay.request(path);
+    if (status === 401) throw new SessionEnded(answer.message);
+    if (status !== 200) throw new Error(`${status} ${answer.error || 'Request failed'}`);
+    return answer;
   }
   function setBusy(busy, message) {
     content.setAttribute('aria-busy', busy ? 'true' : 'false');
@@ -35,13 +26,6 @@
   }
   function setBackgroundInert(value) {
     [document.querySelector('main'), document.querySelector('header')].forEach(node => { if (node) node.inert = value; });
-  }
-  function authFailed() {
-    closeDrawer();
-    state.token = '';
-    clearInterval(state.timer); state.timer = null;
-    $('#connect-panel').classList.remove('connected');
-    $('#token').focus();
   }
   function setConnection(label, connected) {
     $('#connection-status').textContent = label;
@@ -214,10 +198,10 @@
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
   }
   async function refresh() {
-    if (state.inFlight || !state.token || document.hidden) return; state.inFlight = true;
+    if (state.inFlight || document.hidden) return; state.inFlight = true;
     setBusy(true);
     try {
-      const teams = unwrapTeams(await request(TEAMS_PATH)); state.teams = teams;
+      const teams = unwrapTeams(await request(TEAMS_PATH)); state.teams = teams; $('#run-layout').hidden = false;
       const teamsSnapshot = snapshot(teams);
       if (teamsSnapshot !== state.teamsSnapshot) { state.teamsSnapshot = teamsSnapshot; renderRuns(); }
       const chosen = state.selectedId && teams.some(t => identity(t) === state.selectedId) ? state.selectedId : identity(teams[0]);
@@ -234,16 +218,14 @@
       } else if (chosen) await selectRun(chosen); else { state.selectedId = null; content.replaceChildren(element('p', 'empty-note', 'No team runs are available yet.')); }
       showError('');
     } catch (error) {
-      showError(`Refresh failed. ${error.message}`);
-      if (error instanceof AuthError) authFailed();
+      if (error instanceof SessionEnded) { closeDrawer(); clearInterval(state.timer); showError(error.message); }
+      else showError(`Refresh failed. ${error.message}`);
     }
     finally { state.inFlight = false; setBusy(false); }
   }
-  function connect(token) { state.token = token.trim(); if (!state.token) return; $('#connect-panel').classList.add('connected'); $('#run-layout').hidden = false; refresh(); clearInterval(state.timer); state.timer = setInterval(refresh, POLL_MS); }
-  $('#connect-form').addEventListener('submit', e => { e.preventDefault(); connect($('#token').value); });
-  $('#connect-toggle').addEventListener('click', () => { $('#connect-panel').classList.toggle('connected'); $('#token').focus(); });
   $('#refresh').addEventListener('click', refresh); $('.close-drawer').addEventListener('click', closeDrawer); $('#scrim').addEventListener('click', closeDrawer);
   document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
   drawer.addEventListener('keydown', trapDrawerFocus);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+  refresh(); state.timer = setInterval(refresh, POLL_MS);
 })();

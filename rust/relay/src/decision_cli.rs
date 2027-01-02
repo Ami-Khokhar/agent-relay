@@ -5,7 +5,7 @@ use std::{io::IsTerminal, thread, time::Duration};
 
 const WAIT_MS: u64 = 60_000;
 const RETRY: Duration = Duration::from_secs(1);
-const OLDER_RELAY: &str = "the running Relay is older than this command; restart it";
+pub(crate) const OLDER_RELAY: &str = "the running Relay is older than this command; restart it";
 
 #[derive(Args)]
 pub struct Ask {
@@ -33,7 +33,7 @@ fn typed_by_a_person() -> bool {
     std::io::stdin().is_terminal()
 }
 
-fn explained(error: client::RequestError) -> String {
+pub(crate) fn explained(error: client::RequestError) -> String {
     if error.transport {
         let address = client::base_url().map(|url| url.to_string()).unwrap_or_default();
         return format!("Relay did not answer at {address}. agent-relay diagnose says why. You can run the same command again.");
@@ -44,6 +44,13 @@ fn explained(error: client::RequestError) -> String {
         None if in_a_worker() => "This task has no access to Relay, as every read-only task without a team. Write your question into your result.".into(),
         None => error.message,
     }
+}
+
+pub(crate) fn path_of(id: &str) -> Result<String, String> {
+    if !crate::tasks::valid_task_id(id) {
+        return Err(format!("There is no question {id:?}. agent-relay status shows the open ones."));
+    }
+    Ok(format!("/v1/decisions/{id}"))
 }
 
 fn send(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
@@ -116,15 +123,13 @@ fn wait_for_answer(id: &str) -> Result<Value, String> {
 
 impl Answer {
     pub fn run(self) -> Result<(), String> {
-        if !crate::tasks::valid_task_id(&self.id) {
-            return Err(format!("There is no question {}. agent-relay status shows the open ones.", self.id));
-        }
+        let path = path_of(&self.id)?;
         let mut body = json!({"answer": self.answer});
         let typed = typed_by_a_person();
         if typed {
             body["by"] = json!("owner");
         }
-        let settled = send("POST", &format!("/v1/decisions/{}/answer", self.id), Some(&body))?;
+        let settled = send("POST", &format!("{path}/answer"), Some(&body))?;
         let decision = &settled["decision"];
         let told = if typed { "in your exact words" } else { "as reported by an agent, because nobody typed it in a terminal" };
         let text = |field: &str| decision[field].as_str().unwrap_or("");

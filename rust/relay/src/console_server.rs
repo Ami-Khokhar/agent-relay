@@ -176,7 +176,7 @@ fn respond(stream: &mut TcpStream, code: u16, mime: &str, body: &[u8], cookie: O
         _ => "Service Unavailable",
     };
     let cookie=cookie.map(|v|format!("Set-Cookie: relay_console={v}; HttpOnly; SameSite=Strict; Path=/api/console/; Max-Age={}\r\n",if v.is_empty(){0}else{900})).unwrap_or_default();
-    let head=format!("HTTP/1.1 {code} {reason}\r\nContent-Type: {mime}; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'\r\n{cookie}Connection: close\r\n\r\n",body.len());
+    let head=format!("HTTP/1.1 {code} {reason}\r\nContent-Type: {mime}; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: {}\r\n{cookie}Connection: close\r\n\r\n",body.len(),crate::page::CONTENT_POLICY);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let _ = stream
         .write_all(head.as_bytes())

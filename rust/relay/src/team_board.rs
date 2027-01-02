@@ -16,29 +16,19 @@ fn now() -> f64 {
 }
 pub fn route(method: &str, path: &str, body: &Value, state: &Path) -> (u16, Value) {
     let parts: Vec<_> = path.trim_start_matches("/v1/teams/").split('/').collect();
-    let (id, action, question) = match parts.as_slice() {
-        [id, action] => (*id, *action, None),
-        [id, "questions", question] => (*id, "questions", Some(*question)),
-        _ => return (404, json!({"error":"not_found"})),
+    let [id, action] = parts.as_slice() else {
+        return (404, json!({"error":"not_found"}));
     };
-    if id.trim().is_empty() || question.is_some_and(|question| question.trim().is_empty()) {
+    let (id, action) = (*id, *action);
+    if id.trim().is_empty() {
         return error(
             400,
             "invalid_id",
             "Run, actor, participant, assignment, and thread IDs must be nonempty strings",
         );
     }
-    if method != "POST"
-        && !(method == "GET" && question.is_none() && ["summary", "artifacts", "questions"].contains(&action))
-    {
+    if method != "POST" && !(method == "GET" && ["summary", "artifacts"].contains(&action)) {
         return (405, json!({"error":"method_not_allowed"}));
-    }
-    if method == "POST" && action == "questions" {
-        let recorded = match question {
-            Some(question) => crate::decisions::settle(state, question, Some(id), "lead", body).map(|_| ()),
-            None => crate::decisions::ask_as_lead(state, id, "lead", body),
-        };
-        return recorded.map_or_else(|refusal| refusal, |()| recorded_team(state, id));
     }
     let path = state.join(crate::stores::TEAMS);
     let db = match if method == "GET" {
@@ -200,12 +190,4 @@ pub fn route(method: &str, path: &str, body: &Value, state: &Path) -> (u16, Valu
     })();
     result.unwrap_or_else(|_| (500, json!({"error":"internal_error"})))
 }
-fn recorded_team(state: &Path, id: &str) -> (u16, Value) {
-    let team = crate::team_db::open_read(state.join(crate::stores::TEAMS))
-        .map_err(|e| e.to_string())
-        .and_then(|db| crate::teams::snapshot(&db, id, true));
-    match team {
-        Ok(Some(team)) => (200, json!({"ok":true,"team":team})),
-        _ => (500, json!({"error":"internal_error"})),
-    }
-}
+

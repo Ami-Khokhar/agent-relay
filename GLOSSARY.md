@@ -93,12 +93,16 @@ The read-only view of a team run's recorded state.
 _Avoid_: dashboard, console, UI, panel
 
 **Decision**:
-A question to the owner and, once given, the owner's answer in the exact words. Only the first answer counts.
+A question to the owner and, once given, the owner's answer in the exact words. Only the first answer counts. An answer that an agent passed on is always shown as reported by that agent.
 _Avoid_: approval, user question, needs-answer item
 
 **Status**:
 The one answer to what needs the owner, what is stuck, what runs, what is done and what was decided, taken only from what Relay recorded.
 _Avoid_: snapshot, overview, dashboard
+
+**Page**:
+The status in the owner's browser, where the owner also answers questions. A page session opens it, and holds less authority than the owner.
+_Avoid_: dashboard, console, UI, app
 
 **Session**:
 One live interaction with a harness, owned by that harness and not proof of shared memory with an earlier one.
