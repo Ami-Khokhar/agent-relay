@@ -16,7 +16,7 @@ and only then returns `202` with `"durableQueued": true`.
   `0600`, auxiliary lock `intake-queue.lock`, WAL, `synchronous=FULL`,
   `busy_timeout=5000`, `BEGIN IMMEDIATE` per enqueue.
 - Schema: `agent-relay.intake-queue/v1` (`meta`, `entries`, `dedupe`,
-  `transfers` tables; created by `rust/relay/src/intake_queue.rs`).
+  `transfers` tables; created by `rust/relay/src/tasks/intake_queue.rs`).
 - The queue DB is outside restored application data: a rollback snapshot
   never restores it (lane C excludes `intake-queue.sqlite3*`), so queued
   work survives rollback.
@@ -62,7 +62,7 @@ and only then returns `202` with `"durableQueued": true`.
 
 ## Fingerprint (`agent-relay.task-fingerprint/v1`)
 
-`fingerprint()` in `intake_queue.rs` hashes the SHA-256 of canonical compact
+`fingerprint()` in `tasks/intake_queue.rs` hashes the SHA-256 of canonical compact
 JSON (object keys recursively sorted, array order preserved, UTF-8) over
 exactly these meaningful fields when present: `agentId`, `input`,
 `sessionId`, `timeoutMs`, `notify`, `urgency`, `readOnly`, `parentTaskId`,

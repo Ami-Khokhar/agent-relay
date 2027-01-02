@@ -16,18 +16,18 @@ substitute for a type, test, or lint.
 | Part | Code | Closest tests |
 |---|---|---|
 | Commands | `rust/relay/src/main.rs`, `rust/relay/src/client.rs` | `client::`; `registry_and_commands.py`, `access.py` |
-| Tasks, queue, adapters, pressure | `rust/relay/src/engine.rs`, `rust/relay/src/engine/task_state.rs`, `rust/relay/src/tasks.rs`, `rust/relay/src/adapter.rs`, `rust/relay/src/pressure.rs` | `engine::`; `lifecycle.py`, `service.py`, `sandbox.py`, `device_pressure.py` |
-| Workflows | `rust/relay/src/workflows.rs`, `rust/relay/src/workflow_*.rs` | `workflow_`; `workflow_runs.py` |
-| MCP | `rust/relay/src/mcp.rs`, `rust/relay/src/skills.rs` | `mcp::`; `mcp_tools.py` |
-| Teams, worktrees, wake, board | `rust/relay/src/teams.rs`, `rust/relay/src/team_*.rs`, `rust/relay/src/web/board/` | `team_`; `service.py`, `team_limits.py` |
-| Projects, decisions and status | `rust/relay/src/projects.rs`, `rust/relay/src/project_folders.rs`, `rust/relay/src/decisions.rs`, `rust/relay/src/decision_cli.rs`, `rust/relay/src/decision_tools.rs`, `rust/relay/src/status.rs` | `project`, `decision`; `projects.py`, `decisions.py`, `status.py` |
+| Tasks, queue, adapters, pressure | `rust/relay/src/tasks/engine.rs`, `rust/relay/src/tasks/engine/task_state.rs`, `rust/relay/src/tasks/cli.rs`, `rust/relay/src/agents/adapter.rs`, `rust/relay/src/agents/pressure.rs` | `engine::`; `lifecycle.py`, `service.py`, `sandbox.py`, `device_pressure.py` |
+| Workflows | `rust/relay/src/workflows/mod.rs`, `rust/relay/src/workflow_*.rs` | `workflow_`; `workflow_runs.py` |
+| MCP | `rust/relay/src/mcp/mod.rs`, `rust/relay/src/mcp/skills.rs` | `mcp::`; `mcp_tools.py` |
+| Teams, worktrees, wake, board | `rust/relay/src/teams/mod.rs`, `rust/relay/src/teams/`, `rust/relay/src/web/board/` | `team_`; `service.py`, `team_limits.py` |
+| Projects, decisions and status | `rust/relay/src/projects/mod.rs`, `rust/relay/src/projects/folders.rs`, `rust/relay/src/decisions/mod.rs`, `rust/relay/src/decisions/cli.rs`, `rust/relay/src/decisions/tools.rs`, `rust/relay/src/status.rs` | `project`, `decision`; `projects.py`, `decisions.py`, `status.py` |
 | The page and its sessions | `rust/relay/src/page.rs`, `rust/relay/src/web/page/`, `rust/relay/src/web/session.js` | `page::`; `page.py`, `node --test rust/relay/tests/page.test.cjs` |
-| Inbox and delivery | `rust/relay/src/delivery.rs` | `delivery::`; `delivery_peers.py`, `failed_claim_cases.py` |
-| Artifacts | the service `artifactd` in `rust/src/`, and the relay's tools in `rust/relay/src/artifact_tools.rs` | `cargo test --locked --manifest-path rust/Cargo.toml`; `artifact_cli.py` |
-| Console | `rust/relay/src/console_server.rs`, `rust/relay/src/console_data.rs`, `rust/relay/src/web/console/` | `console_`; `console.py`, `console_controls.py` |
-| Doorway | `rust/relay/src/doorway_server.rs`, `rust/relay/src/doorway_dispatch.rs` | `doorway_`; `doorway_mcp.py`, `doorway_sync.py` |
-| Install, rollback and uninstall | `rust/relay/src/install.rs`; the kept version in `release_previous.rs`, service text in `service_definition.rs`, launchd and systemd in `service_manager.rs` | `service_`; `service_install.py`. The CI job `install` runs `real_install.py` on a throwaway Linux and macOS machine |
-| Updates | `rust/relay/src/release_*.rs`, `rust/relay/src/update_*.rs` | `release_`; `native_update.py`, `release_updates.py`, `update_flow.py` |
+| Inbox and delivery | `rust/relay/src/messages/delivery.rs` | `delivery::`; `delivery_peers.py`, `failed_claim_cases.py` |
+| Artifacts | the service `artifactd` in `rust/src/`, and the relay's tools in `rust/relay/src/artifacts/tools.rs` | `cargo test --locked --manifest-path rust/Cargo.toml`; `artifact_cli.py` |
+| Console | `rust/relay/src/console/server.rs`, `rust/relay/src/console/data.rs`, `rust/relay/src/web/console/` | `console_`; `console.py`, `console_controls.py` |
+| Doorway | `rust/relay/src/doorway/server.rs`, `rust/relay/src/doorway/dispatch.rs` | `doorway_`; `doorway_mcp.py`, `doorway_sync.py` |
+| Install, rollback and uninstall | `rust/relay/src/install/mod.rs`; the kept version in `releases/previous.rs`, service text in `install/service_definition.rs`, launchd and systemd in `install/service_manager.rs` | `service_`; `service_install.py`. The CI job `install` runs `real_install.py` on a throwaway Linux and macOS machine |
+| Updates | `rust/relay/src/releases/`, `rust/relay/src/update_*.rs` | `release_`; `native_update.py`, `release_updates.py`, `update_flow.py` |
 
 A name that ends with `::` or `_` filters the unit tests:
 `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay engine::`.

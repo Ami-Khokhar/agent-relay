@@ -27,7 +27,7 @@ package or process without feature unification. This proof uses a minimal
 hand-written stdio JSON-RPC client over the existing `serde_json`.
 
 ## What the client exercises
-`rust/relay/src/acp_client.rs` spawns the given command with piped stdin and
+`rust/relay/src/sessions/acp_client.rs` spawns the given command with piped stdin and
 stdout, sends JSON-RPC 2.0 `initialize` (`id: 1`, protocol version `1`, empty
 client capabilities), and reads one JSON line under a deadline. It checks the
 reply object, id, JSON-RPC error, result object and `protocolVersion`, and
@@ -50,7 +50,7 @@ kills and reaps it. On timeout it kills and reaps before returning and joins the
 reply reader.
 
 ## Proven and not exercised
-Tests in `rust/relay/src/acp_client.rs` use disposable temp folders and cover:
+Tests in `rust/relay/src/sessions/acp_client.rs` use disposable temp folders and cover:
 valid handshake with advertised capabilities; minimal and explicit-false
 responses leaving every optional capability `Unknown`; unsupported version
 `2`; malformed shape and invalid JSON replies; timeout; and child exit or

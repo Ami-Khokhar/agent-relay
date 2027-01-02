@@ -5013,7 +5013,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
     def test_mcp_catalog_and_dispatch_permissions_by_caller_role(self):
         """#963: verify MCP tools/list and direct tools/call permissions per caller role.
 
-        Expected access matrix (rust/relay/src/mcp.rs):
+        Expected access matrix (rust/relay/src/mcp/mod.rs):
         - Owner (AGENT_RELAY_TOKEN only):
             Advertises core owner tools, team tools, owner_tools, artifact_tools, task tools
             and decision tools.

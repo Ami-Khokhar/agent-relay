@@ -46,11 +46,11 @@ loopback.
 
 | Piece | Where | Status |
 | --- | --- | --- |
-| MCP tool table and dispatch | `rust/relay/src/mcp.rs` | exists, stdio only |
+| MCP tool table and dispatch | `rust/relay/src/mcp/mod.rs` | exists, stdio only |
 | Streamable HTTP transport at `/mcp` | `rust/relay/src/service.rs`, reusing the tool table | new |
 | Request auth | `rust/relay/src/service.rs` | extend with principals |
-| Task store and statuses | `rust/relay/src/engine.rs` | extend with 4 fields and 3 statuses |
-| Agent invocation | `rust/relay/src/adapter.rs` | unchanged |
+| Task store and statuses | `rust/relay/src/tasks/engine.rs` | extend with 4 fields and 3 statuses |
+| Agent invocation | `rust/relay/src/agents/adapter.rs` | unchanged |
 | Session resume | registry `resume` field, new | new |
 | Approval journal | `STATE_DIR/remote/approvals.jsonl` | new |
 | Approval UI | `rust/relay/src/web/board/` | extend |
@@ -103,7 +103,7 @@ Principal record, at `~/.config/agent-relay/principals.json`, mode 0600, hashed 
 ]}
 ```
 
-It follows the team credentials (`rust/relay/src/team_auth.rs`), which are already stored
+It follows the team credentials (`rust/relay/src/teams/auth.rs`), which are already stored
 hashed and never in clear text.
 
 Task fields added: `principal`, `approval` (`pending` or `approved` or `denied`), `question`,

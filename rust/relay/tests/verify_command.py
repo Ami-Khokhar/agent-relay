@@ -92,7 +92,7 @@ class Checks(unittest.TestCase):
     def test_changed_paths_name_the_checks_that_they_need(self):
         both = 'fast artifactd relay'
         for paths, needed in ((['GLOSSARY.md'], 'fast'), (['docs/decisions.md', '../elsewhere'], 'fast'),
-                              (['rust/relay/src/mcp.rs'], 'fast relay'), (['rust/relay/tests/helper.py'], 'fast relay'),
+                              (['rust/relay/src/mcp/mod.rs'], 'fast relay'), (['rust/relay/tests/helper.py'], 'fast relay'),
                               (['rust/relay/build.rs'], 'fast relay'), (['rust/src/web/view.html'], both), (['rust/Cargo.lock'], both),
                               (['rust/build_revision.rs'], both), (['rust/development_build.rs'], both),
                               (['.github/workflows/agent-checks.yml'], both)):
@@ -120,7 +120,7 @@ class Documents(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / 'rust/relay/src').mkdir(parents=True)
-            (root / 'rust/relay/src/delivery.rs').write_text('pub(crate) fn claim(id: &str) -> [&str; 2] { ["queue_full", "unknown_task"] }\n')
+            (root / 'rust/relay/src/messages/delivery.rs').write_text('pub(crate) fn claim(id: &str) -> [&str; 2] { ["queue_full", "unknown_task"] }\n')
             for name, text in {'AGENTS': 'ok\n', **documents}.items():
                 path = root / {'AGENTS': 'AGENTS.md', 'skill': '.agents/skills/check-it/SKILL.md'}[name]
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -128,14 +128,14 @@ class Documents(unittest.TestCase):
             return load_verify().check_docs(root)
 
     def test_a_missing_file_a_missing_link_and_a_missing_function_are_named_with_their_document(self):
-        self.assertEqual(self.problems(skill='Read `rust/relay/src/delivery.rs` and `delivery.rs`.\n'
-                                             '- `rust/relay/src/delivery.rs`: `claim`, `a value`\n'), [])
+        self.assertEqual(self.problems(skill='Read `rust/relay/src/messages/delivery.rs` and `delivery.rs`.\n'
+                                             '- `rust/relay/src/messages/delivery.rs`: `claim`, `a value`\n'), [])
         self.assertEqual(self.problems(AGENTS='See [gone](docs/gone.md), [out](../out.md) and `rust/relay/src/gone.rs`.\n'), [
             'AGENTS.md: missing link target docs/gone.md', 'AGENTS.md: link escapes the repository: ../out.md',
             'AGENTS.md: missing path rust/relay/src/gone.rs'])
-        for listed in ('- `rust/relay/src/delivery.rs`: `claim`, `renamed`\n', '| `rust/relay/src/delivery.rs` | `renamed` |\n'):
+        for listed in ('- `rust/relay/src/messages/delivery.rs`: `claim`, `renamed`\n', '| `rust/relay/src/messages/delivery.rs` | `renamed` |\n'):
             self.assertEqual(self.problems(skill=listed), [
-                '.agents/skills/check-it/SKILL.md: no function renamed in rust/relay/src/delivery.rs'])
+                '.agents/skills/check-it/SKILL.md: no function renamed in rust/relay/src/messages/delivery.rs'])
 
     def test_an_error_code_or_a_setting_that_no_program_knows_is_named(self):
         text = 'A full store answers `429 queue_full`.\n\n| Status | `error` |\n| --- | --- |\n| 404 | `unknown_task`, `{}` |\n'

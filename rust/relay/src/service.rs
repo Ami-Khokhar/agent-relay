@@ -162,7 +162,7 @@ fn validate_agent_metadata(
                 "Invalid options: agent {id}: options need a command or stdio agent"
             ));
         }
-        crate::agent_options::check(id, options)?;
+        crate::agents::options::check(id, options)?;
     }
     if obj.get("allowInsecureHttp") == Some(&json!(true)) {
         return Err(format!(
@@ -427,10 +427,10 @@ fn validate_registry(config: &Value, base: &Path) -> Result<Vec<Value>, String> 
 type RouteResult = (u16, Value);
 
 struct TeamContext<'a> {
-    engine: &'a Arc<crate::engine::Engine>,
+    engine: &'a Arc<crate::tasks::engine::Engine>,
     team_registry: &'a Arc<Vec<Value>>,
     team_state: &'a Arc<PathBuf>,
-    team_auth: &'a Arc<std::sync::Mutex<crate::team_auth::TeamAuth>>,
+    team_auth: &'a Arc<std::sync::Mutex<crate::teams::auth::TeamAuth>>,
 }
 
 const ORDINARY_HTTP_WORKERS: usize = 8;
@@ -541,7 +541,7 @@ fn acquire_stream(
 }
 
 struct OutcomeStream {
-    engine: Arc<crate::engine::Engine>,
+    engine: Arc<crate::tasks::engine::Engine>,
     token: String,
     owner: String,
     delegator: String,
@@ -830,7 +830,7 @@ fn handle_outcome_stream(
     last_event_id_count: usize,
     body_length: Option<usize>,
     auth: String,
-    engine: Arc<crate::engine::Engine>,
+    engine: Arc<crate::tasks::engine::Engine>,
     owner: Arc<String>,
     counts: StreamCounts,
     config: StreamConfig,
@@ -992,7 +992,7 @@ fn route_api(
         let held = engine.update_gate.lock().drain.is_held();
         return (
             200,
-            crate::update_drain::idle_view(
+            crate::releases::update_drain::idle_view(
                 crate::revision::commit(),
                 active,
                 queued,
@@ -1041,7 +1041,7 @@ fn route_api(
                     && (path.ends_with("/dispatch") || path.ends_with("/resume") || path.ends_with("/recovery")))));
     let _admission = if creates_work {
         let guard = engine.update_gate.lock();
-        if let Some(refusal) = crate::update_gate::Gate::refusal(&guard) {
+        if let Some(refusal) = crate::releases::update_gate::Gate::refusal(&guard) {
             return refusal;
         }
         Some(guard)
@@ -1057,7 +1057,7 @@ fn route_api(
         } else if method != "POST" {
             (405, json!({"error":"method_not_allowed"}))
         } else {
-            crate::delivery::route(action, &body)
+            crate::messages::delivery::route(action, &body)
         }
     } else if path == "/v1/history/conversations" {
         if !is_owner {
@@ -1065,7 +1065,7 @@ fn route_api(
         } else if method != "GET" {
             (405, json!({"error":"method_not_allowed"}))
         } else {
-            match crate::conversations::query(query) {
+            match crate::messages::conversations::query(query) {
                 Ok(v) => (200, v),
                 Err(e) => (400, json!({"error":e})),
             }
@@ -1108,7 +1108,7 @@ fn route_api(
         } else if method != "GET" {
             (405, json!({"error":"method_not_allowed"}))
         } else {
-            match crate::ledger::query(path.rsplit('/').next().unwrap(), query) {
+            match crate::tasks::ledger::query(path.rsplit('/').next().unwrap(), query) {
                 Ok(v) => (200, v),
                 Err(e) => (400, json!({"error":e})),
             }
@@ -1234,15 +1234,15 @@ fn route_api(
         || path == "/v1/subscriptions"
         || path.starts_with("/v1/subscriptions/")
     {
-        crate::events::route(method, path, query, &body, auth, is_owner, engine)
+        crate::messages::events::route(method, path, query, &body, auth, is_owner, engine)
     } else if path == "/v1/peers" || path.starts_with("/v1/peers/") {
-        crate::peers::route_owner(method, path, &body, is_owner)
+        crate::devices::peers::route_owner(method, path, &body, is_owner)
     } else if path == "/v1/remote/tasks" || path.starts_with("/v1/remote/tasks/") {
-        crate::remote_tasks::route_owner(method, path, &body, is_owner)
+        crate::devices::remote_tasks::route_owner(method, path, &body, is_owner)
     } else if path == "/v1/workspace" || path == "/v1/events/inbox" {
-        crate::workspace::route(method, path, query, is_owner)
+        crate::devices::workspace::route(method, path, query, is_owner)
     } else if path == "/v1/projects" || path.starts_with("/v1/projects/") {
-        crate::project_participants::route(
+        crate::projects::participants::route(
             method,
             path,
             query,
@@ -1264,7 +1264,7 @@ fn route_api(
         let mut result = route_teams(method, path, query, &body, auth, is_owner, context);
         if result.0 == 200 || result.0 == 201 {
             if let Some(team) = result.1.get_mut("team") {
-                crate::team_create::describe(team, context.team_registry);
+                crate::teams::create::describe(team, context.team_registry);
             }
         }
         result
@@ -1274,7 +1274,7 @@ fn route_api(
         } else if path == "/v1/sessions/continuations"
             || path.ends_with("/continuations/resolve")
         {
-            crate::session_continuation::route(
+            crate::sessions::continuation::route(
                 method,
                 path,
                 query,
@@ -1295,7 +1295,7 @@ fn route_api(
                 || path.contains("/steering-opt-in")
                 || path.ends_with("/steer")
             {
-                crate::session_resume::route(
+                crate::sessions::resume::route(
                     engine,
                     method,
                     path,
@@ -1305,7 +1305,7 @@ fn route_api(
                     context.team_state.as_path(),
                 )
             } else {
-                crate::session_capability::route(
+                crate::sessions::capability::route(
                     method,
                     path,
                     query,
@@ -1323,12 +1323,12 @@ fn route_api(
             (403, json!({"error":"forbidden"}))
         } else if path == "/v1/pressure" {
             if method == "GET" {
-                (200, crate::pressure::snapshot())
+                (200, crate::agents::pressure::snapshot())
             } else {
                 (405, json!({"error":"method_not_allowed"}))
             }
         } else if method == "POST" {
-            let reading = crate::pressure::snapshot();
+            let reading = crate::agents::pressure::snapshot();
             let detail = reading["reasons"]
                 .as_array()
                 .map(|reasons| {
@@ -1416,7 +1416,7 @@ fn route_output_references(
     body: &Value,
     auth: Option<&str>,
     is_owner: bool,
-    engine: &Arc<crate::engine::Engine>,
+    engine: &Arc<crate::tasks::engine::Engine>,
 ) -> RouteResult {
     let store = engine.output_store();
     if path == "/v1/output-references" {
@@ -1438,11 +1438,11 @@ fn route_output_references(
                 let kind = ret.get("kind").and_then(Value::as_str);
                 let ttl = ret.get("ttlSeconds").and_then(Value::as_u64);
                 match kind {
-                    Some(k) => Some(crate::output_store::Retention::parse(k, ttl)),
+                    Some(k) => Some(crate::tasks::output_store::Retention::parse(k, ttl)),
                     None => Some(Err("invalid_request: retention.kind required".into())),
                 }
             } else if let Some(k) = obj.get("retentionKind").and_then(Value::as_str) {
-                Some(crate::output_store::Retention::parse(k, obj.get("ttlSeconds").and_then(Value::as_u64)))
+                Some(crate::tasks::output_store::Retention::parse(k, obj.get("ttlSeconds").and_then(Value::as_u64)))
             } else {
                 None
             };
@@ -1467,11 +1467,11 @@ fn route_output_references(
             return (400, json!({"error":"invalid_request"}));
         };
         let created = match retention {
-            Some(ret) => store.create_reference_for(&object_id, kind, scope_id, ret, &crate::output_store::Principal::owner()),
+            Some(ret) => store.create_reference_for(&object_id, kind, scope_id, ret, &crate::tasks::output_store::Principal::owner()),
             None => store.create_reference(&object_id, kind, scope_id, "owner"),
         };
         return match created {
-            Ok(r) => match store.resolve(&r.ref_id, &crate::output_store::Principal::owner()) {
+            Ok(r) => match store.resolve(&r.ref_id, &crate::tasks::output_store::Principal::owner()) {
                 Ok((r, m)) => (201, r.to_json(&m)),
                 Err(e) => output_error(e),
             },
@@ -1501,7 +1501,7 @@ fn route_output_references(
             if !is_owner {
                 return (403, json!({"error":"forbidden"}));
             }
-            return match store.remove_reference(head, &crate::output_store::Principal::owner()) {
+            return match store.remove_reference(head, &crate::tasks::output_store::Principal::owner()) {
                 Ok(()) => (200, json!({"removed":true,"refId":head})),
                 Err(e) => output_error(e),
             };
@@ -1510,7 +1510,7 @@ fn route_output_references(
             if !is_owner {
                 return (403, json!({"error":"forbidden"}));
             }
-            let owner = crate::output_store::Principal::owner();
+            let owner = crate::tasks::output_store::Principal::owner();
             let ttl = body.get("ttlSeconds").and_then(Value::as_u64);
             let result = match tail.unwrap() {
                 "pin" => store.pin_reference(head, &owner),
@@ -1531,23 +1531,23 @@ fn route_output_references(
     }
     // Principals re-derived per request: owner, delegator of the caller's
     // task, task/<own>, worker/<own>, team worker/<participant>.
-    let mut principals: Vec<crate::output_store::Principal> = Vec::new();
+    let mut principals: Vec<crate::tasks::output_store::Principal> = Vec::new();
     if is_owner {
-        principals.push(crate::output_store::Principal::owner());
+        principals.push(crate::tasks::output_store::Principal::owner());
     } else if let Some(token) = auth {
         if let Some((_, participant)) = engine.team_scope(token) {
-            if let Ok(pr) = crate::output_store::Principal::new("worker", &participant) {
+            if let Ok(pr) = crate::tasks::output_store::Principal::new("worker", &participant) {
                 principals.push(pr);
             }
         }
         if let Some(task_id) = engine.delegator_for_token(token) {
             for kind in ["task", "worker"] {
-                if let Ok(pr) = crate::output_store::Principal::new(kind, &task_id) {
+                if let Ok(pr) = crate::tasks::output_store::Principal::new(kind, &task_id) {
                     principals.push(pr);
                 }
             }
             if let Some(d) = engine.task_delegator_for_token(token) {
-                if let Ok(pr) = crate::output_store::Principal::new("delegator", &d) {
+                if let Ok(pr) = crate::tasks::output_store::Principal::new("delegator", &d) {
                     principals.push(pr);
                 }
             }
@@ -1557,11 +1557,11 @@ fn route_output_references(
 }
 
 fn serve_output_get(
-    store: &crate::output_store::OutputStore,
+    store: &crate::tasks::output_store::OutputStore,
     method: &str,
     path: &str,
     query: &BTreeMap<String, String>,
-    principals: &[crate::output_store::Principal],
+    principals: &[crate::tasks::output_store::Principal],
 ) -> RouteResult {
     let rest = path.strip_prefix("/v1/output-references/").unwrap_or("");
     let (ref_id, inspect_only) = if let Some(id) = rest.strip_suffix("/metadata") {
@@ -1588,7 +1588,7 @@ fn serve_output_get(
         }
     };
     let (offset, limit) = match (parse_q("offset"), parse_q("limit")) {
-        (Ok(o), Ok(l)) => (o.unwrap_or(0), l.unwrap_or(crate::output_store::DEFAULT_PAGE as u64)),
+        (Ok(o), Ok(l)) => (o.unwrap_or(0), l.unwrap_or(crate::tasks::output_store::DEFAULT_PAGE as u64)),
         (Err(e), _) | (_, Err(e)) => return e,
     };
     if inspect_only {
@@ -1646,9 +1646,9 @@ fn route_teams(
     {
         if method == "POST" {
             let _guard = team_auth.lock().unwrap();
-            crate::team_recovery::route(method, path, body, team_registry, team_state, engine)
+            crate::teams::recovery::route(method, path, body, team_registry, team_state, engine)
         } else if method == "GET" {
-            crate::team_recovery::route(method, path, body, team_registry, team_state, engine)
+            crate::teams::recovery::route(method, path, body, team_registry, team_state, engine)
         } else {
             (405, json!({"error":"method_not_allowed"}))
         }
@@ -1659,7 +1659,7 @@ fn route_teams(
     {
         if method == "POST" {
             let _guard = team_auth.lock().unwrap();
-            crate::team_resume::resume(engine, team_state, team_registry, id, body)
+            crate::teams::resume::resume(engine, team_state, team_registry, id, body)
         } else {
             (405, json!({"error":"method_not_allowed"}))
         }
@@ -1669,14 +1669,14 @@ fn route_teams(
         .filter(|id| !id.is_empty() && !id.contains('/'))
     {
         match method {
-            "GET" => crate::team_checkpoint::list_checkpoints(
+            "GET" => crate::teams::checkpoint::list_checkpoints(
                 team_state,
                 id,
                 query.get("assignmentId").map(String::as_str),
                 query.get("trigger").map(String::as_str),
                 query.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100),
             ).map(|v| (200, v)).unwrap_or_else(|e| e),
-            "POST" => crate::team_checkpoint::capture_route(team_state, id, body),
+            "POST" => crate::teams::checkpoint::capture_route(team_state, id, body),
             _ => (405, json!({"error":"method_not_allowed"})),
         }
     } else if let Some(id) = path
@@ -1685,7 +1685,7 @@ fn route_teams(
         .filter(|id| !id.is_empty() && !id.contains('/'))
     {
         if method == "POST" {
-            crate::team_checkpoint::inspect(team_state, team_registry, id, body)
+            crate::teams::checkpoint::inspect(team_state, team_registry, id, body)
         } else {
             (405, json!({"error":"method_not_allowed"}))
         }
@@ -1696,7 +1696,7 @@ fn route_teams(
     {
         if method == "POST" {
             let _guard = team_auth.lock().unwrap();
-            crate::team_dispatch::dispatch(engine, team_state, team_registry, id, body)
+            crate::teams::dispatch::dispatch(engine, team_state, team_registry, id, body)
         } else {
             (405, json!({"error":"method_not_allowed"}))
         }
@@ -1722,7 +1722,7 @@ fn route_teams(
         // only active attempts before the transition makes them terminal.
         let mut auth = team_auth.lock().unwrap();
         let task_ids = (|| -> Result<Vec<String>, String> {
-            let db = crate::team_db::open_read(team_state.join(crate::stores::TEAMS))
+            let db = crate::teams::db::open_read(team_state.join(crate::stores::TEAMS))
                 .map_err(|e| e.to_string())?;
             let mut stmt = db.prepare("SELECT task_id FROM attempts WHERE run_id=? AND superseded_at IS NULL AND status IN ('preparing','queued','running','submission_unknown') AND task_id IS NOT NULL")
                 .map_err(|e| e.to_string())?;
@@ -1800,7 +1800,7 @@ fn route_teams(
 }
 
 fn attach_wake(
-    engine: &Arc<crate::engine::Engine>,
+    engine: &Arc<crate::tasks::engine::Engine>,
     state: &Path,
     registry: &[Value],
     run: &str,
@@ -1808,7 +1808,7 @@ fn attach_wake(
     owner: bool,
     mut result: RouteResult,
 ) -> RouteResult {
-    let mut wake = crate::team_wake::wake(engine, state, registry, run, recipient);
+    let mut wake = crate::teams::wake::wake(engine, state, registry, run, recipient);
     if !owner {
         for item in &mut wake {
             if let Some(map) = item.as_object_mut() {
@@ -1854,7 +1854,7 @@ fn route_team_participant(
                         || path == format!("/v1/teams/{run}/ack"))) =>
         {
             let result =
-                crate::team_messages::route_as(method, path, query, body, team_state, &participant);
+                crate::teams::messages::route_as(method, path, query, body, team_state, &participant);
             if method == "POST" && path.ends_with("/messages") && result.0 == 200 {
                 attach_wake(
                     engine,
@@ -1877,7 +1877,7 @@ fn route_team_participant(
         {
             let action = path.rsplit('/').next().unwrap_or("");
             drop(guard);
-            crate::team_lead_loss::transition_at(
+            crate::teams::lead_loss::transition_at(
                 team_state,
                 &run,
                 action,
@@ -1894,7 +1894,7 @@ fn route_team_participant(
             if method == "GET"
                 && path.starts_with(&format!("/v1/teams/{run}/shared-requests/")) =>
         {
-            crate::shared_requests::route_read(method, path, team_state)
+            crate::devices::shared_requests::route_read(method, path, team_state)
         }
         _ => (403, json!({"error":"forbidden"})),
     }
@@ -2015,7 +2015,7 @@ impl Drop for WatchPermit {
 fn try_acquire_watch(active: &Arc<AtomicUsize>) -> Option<WatchPermit> {
     let mut current = active.load(Ordering::SeqCst);
     loop {
-        if current >= crate::task_resources::MAX_WATCHES {
+        if current >= crate::mcp::task_resources::MAX_WATCHES {
             return None;
         }
         match active.compare_exchange_weak(
@@ -2033,7 +2033,7 @@ fn try_acquire_watch(active: &Arc<AtomicUsize>) -> Option<WatchPermit> {
 fn valid_wait_ms(value: Option<&String>) -> bool {
     value
         .and_then(|v| v.parse::<u64>().ok())
-        .is_some_and(|n| (1..=crate::engine::max_wait_ms()).contains(&n))
+        .is_some_and(|n| (1..=crate::tasks::engine::max_wait_ms()).contains(&n))
 }
 
 // Blocking-wait forms, recognized from the request line alone. POST
@@ -2070,7 +2070,7 @@ fn body_wait_is_blocking(bytes: &[u8]) -> bool {
     serde_json::from_slice::<Value>(bytes)
         .ok()
         .and_then(|body| body.get("waitMs").and_then(Value::as_u64))
-        .is_some_and(|n| (1..=crate::engine::max_wait_ms()).contains(&n))
+        .is_some_and(|n| (1..=crate::tasks::engine::max_wait_ms()).contains(&n))
 }
 
 fn header(req: &tiny_http::Request, name: &'static str) -> Option<String> {
@@ -2133,7 +2133,7 @@ pub(crate) fn load_registry() -> Result<(Vec<Value>, PathBuf), String> {
     let config: Value = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
     let base = registry.parent().filter(|p| !p.as_os_str().is_empty());
     let mut agents = validate_registry(&config, base.unwrap_or(Path::new(".")))?;
-    crate::agent_options::order(&mut agents, &text)?;
+    crate::agents::options::order(&mut agents, &text)?;
     Ok((agents, registry))
 }
 
@@ -2143,7 +2143,7 @@ extern "C" fn forward_signal(signal: libc::c_int) {
     unsafe { libc::write(SIGNAL_PIPE.load(Ordering::SeqCst), [signal as u8].as_ptr().cast(), 1) };
 }
 /// Swaps in the registry file's agents; on an error nothing changes.
-fn reload_registry(engine: &crate::engine::Engine) -> Result<(usize, PathBuf), String> {
+fn reload_registry(engine: &crate::tasks::engine::Engine) -> Result<(usize, PathBuf), String> {
     let (agents, registry) = load_registry()?;
     let count = agents.len();
     engine.set_agents(agents);
@@ -2184,42 +2184,42 @@ pub fn run() -> Result<(), String> {
     );
     let (agents, registry) = load_registry().map_err(|e| format!("Configuration error: {e}"))?;
     crate::preferences::resolved(None, None, None)?;
-    crate::pressure::validate_settings()?;
-    crate::engine::max_wait_setting()?;
+    crate::agents::pressure::validate_settings()?;
+    crate::tasks::engine::max_wait_setting()?;
     crate::client::create_token_file()?;
     let owner = Arc::new(crate::client::token()?);
     let started_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let python = crate::service_definition::python_relay(&home()?);
+    let python = crate::install::service_definition::python_relay(&home()?);
     if let (Some(python), None) = (python, env("AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR")) {
         return Err(format!("the Python relay ({}) uses the default state folder; name another one with AGENT_RELAY_STATE_DIR", python.path.display()));
     }
     let state = create_and_resolve(&crate::stores::folder()?)?;
-    crate::release_schema::check_may_change(&state)?;
+    crate::releases::schema::check_may_change(&state)?;
     std::env::set_var("AGENT_RELAY_STATE_DIR", &state);
     // Clients take `localhost` as 127.0.0.1.
     let address = if host == "localhost" { "127.0.0.1" } else { &host };
     let server = Arc::new(Server::http((address, port)).map_err(|e| e.to_string())?);
     let team_state = Arc::new(state.clone());
-    let team_auth = Arc::new(std::sync::Mutex::new(crate::team_auth::TeamAuth::default()));
-    let journal = crate::journal::Journal::open(&state)?;
-    drop(crate::events::store().map_err(|e| format!("event store: {e}"))?);
-    crate::peers::ensure_device(&state)?;
-    drop(crate::peers::store().map_err(|e| format!("peer store: {e}"))?);
-    drop(crate::peer_delivery::store().map_err(|e| format!("peer delivery: {e}"))?);
-    drop(crate::remote_tasks::store().map_err(|e| format!("remote tasks: {e}"))?);
-    crate::peer_delivery::start();
-    crate::session_resume::recover(&state).map_err(|e| format!("session resume ledger: {e}"))?;
-    crate::team_recovery::recover(&state)?;
-    if let Err(e) = crate::team_lead_loss::reconcile(&state) {
+    let team_auth = Arc::new(std::sync::Mutex::new(crate::teams::auth::TeamAuth::default()));
+    let journal = crate::tasks::journal::Journal::open(&state)?;
+    drop(crate::messages::events::store().map_err(|e| format!("event store: {e}"))?);
+    crate::devices::peers::ensure_device(&state)?;
+    drop(crate::devices::peers::store().map_err(|e| format!("peer store: {e}"))?);
+    drop(crate::devices::delivery::store().map_err(|e| format!("peer delivery: {e}"))?);
+    drop(crate::devices::remote_tasks::store().map_err(|e| format!("remote tasks: {e}"))?);
+    crate::devices::delivery::start();
+    crate::sessions::resume::recover(&state).map_err(|e| format!("session resume ledger: {e}"))?;
+    crate::teams::recovery::recover(&state)?;
+    if let Err(e) = crate::teams::lead_loss::reconcile(&state) {
         log!("lead-loss reconciliation failed: {e}");
     }
-    let engine = crate::engine::Engine::new(agents, journal, &state)?;
+    let engine = crate::tasks::engine::Engine::new(agents, journal, &state)?;
     let team_registry = engine.agents();
     // Periodic structured checkpoints (#880): heartbeat/wake independent,
     // no model turns. Tick uses the real clock; tests call capture_due
     // with an explicit fake `now`.
     let _checkpoint_thread =
-        crate::team_checkpoint::spawn_periodic(state.clone(), (*team_registry).clone());
+        crate::teams::checkpoint::spawn_periodic(state.clone(), (*team_registry).clone());
     let signalled_engine = engine.clone();
     for signal in [libc::SIGTERM, libc::SIGINT] {
         unsafe { libc::signal(signal, handler) };
@@ -2265,12 +2265,12 @@ pub fn run() -> Result<(), String> {
     }
     {
         let guard = engine.update_gate.lock();
-        if crate::update_gate::Gate::refusal(&guard).is_none() {
-            if let Err(e) = crate::team_recovery::auto_resume(&engine, &team_state, &team_registry)
+        if crate::releases::update_gate::Gate::refusal(&guard).is_none() {
+            if let Err(e) = crate::teams::recovery::auto_resume(&engine, &team_state, &team_registry)
             {
                 log!("automatic team recovery failed: {e}");
             }
-            if let Err(e) = crate::team_lead_loss::reconcile(team_state.as_path()) {
+            if let Err(e) = crate::teams::lead_loss::reconcile(team_state.as_path()) {
                 log!("lead-loss reconciliation after recovery failed: {e}");
             }
             drop(guard);
@@ -2278,11 +2278,11 @@ pub fn run() -> Result<(), String> {
             std::thread::spawn(move || { drain_engine.drain_intake(); });
         }
     }
-    crate::release_notices::start_scheduled_checks();
+    crate::releases::notices::start_scheduled_checks();
     let stream_counts: StreamCounts = Arc::new(Mutex::new(HashMap::new()));
     let stream_cfg = stream_config();
-    crate::team_wake::reconcile(engine.clone(), team_state.clone());
-    crate::pressure::start_guard();
+    crate::teams::wake::reconcile(engine.clone(), team_state.clone());
+    crate::agents::pressure::start_guard();
     log!("listening at http://{} (registry: {}, state folder: {})", server.server_addr(), registry.display(), state.display());
     let mut workers = Vec::new();
     // One dispatcher thread owns recv() and classification, so a blocking
@@ -2293,14 +2293,14 @@ pub fn run() -> Result<(), String> {
     // dispatcher rejects promptly with 503 instead of queueing.
     let (ordinary_tx, ordinary_rx) = mpsc::sync_channel(ORDINARY_QUEUE_CAPACITY);
     let (watch_tx, watch_rx) =
-        mpsc::sync_channel::<(HttpJob, Option<WatchPermit>)>(crate::task_resources::MAX_WATCHES);
+        mpsc::sync_channel::<(HttpJob, Option<WatchPermit>)>(crate::mcp::task_resources::MAX_WATCHES);
     let (submission_tx, submission_rx) =
         mpsc::sync_channel::<SubmissionJob>(SUBMISSION_QUEUE_CAPACITY);
     let submission_rx = Arc::new(Mutex::new(submission_rx));
     let ordinary_rx = Arc::new(Mutex::new(ordinary_rx));
     let watch_rx = Arc::new(Mutex::new(watch_rx));
     let watch_active = Arc::new(AtomicUsize::new(0));
-    for index in 0..(ORDINARY_HTTP_WORKERS + crate::task_resources::MAX_WATCHES) {
+    for index in 0..(ORDINARY_HTTP_WORKERS + crate::mcp::task_resources::MAX_WATCHES) {
         let receiver = if index < ORDINARY_HTTP_WORKERS {
             ordinary_rx.clone()
         } else {
@@ -2376,7 +2376,7 @@ pub fn run() -> Result<(), String> {
                     } else if path == "/healthz" && method == "GET" {
                         (
                             200,
-                            json!({"ok":true,"startedAt":started_at,"revision":crate::revision::report(),"schema":crate::release_schema::CURRENT_DATA_SCHEMA,"limits":engine.limits(max, max_role_prompt())}),
+                            json!({"ok":true,"startedAt":started_at,"revision":crate::revision::report(),"schema":crate::releases::schema::CURRENT_DATA_SCHEMA,"limits":engine.limits(max, max_role_prompt())}),
                         )
                     } else if path == "/healthz" {
                         (405, json!({"error":"method_not_allowed"}))
@@ -2391,7 +2391,7 @@ pub fn run() -> Result<(), String> {
                         } else {
                             let raw = String::from_utf8_lossy(&bytes);
                             let body = if bytes.is_empty() { json!({}) } else { serde_json::from_slice(&bytes).unwrap_or(json!({})) };
-                            crate::peers::route_peer(&method, path, &body, peer_auth.as_deref(), &raw, &engine)
+                            crate::devices::peers::route_peer(&method, path, &body, peer_auth.as_deref(), &raw, &engine)
                         }
                     } else if auth.is_none() && path != crate::page::SESSIONS_PATH {
                         (401, json!({"error":"unauthorized"}))
@@ -2691,11 +2691,11 @@ mod tests {
     fn output_reference_routes_page_inspect_and_deny() {
         let dir = crate::testing::temp_dir().join(format!("relay-out-route-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = crate::output_store::OutputStore::open_with(&dir, crate::output_store::Mode::Persistent, 1 << 20).unwrap();
+        let store = crate::tasks::output_store::OutputStore::open_with(&dir, crate::tasks::output_store::Mode::Persistent, 1 << 20).unwrap();
         let body = "héllo😀 world";
         let m = store.publish("t1", "a1", "boss", body.as_bytes(), false).unwrap();
         let r = store.create_reference(&m.object_id, "task", "reader1", "owner").unwrap();
-        let owner = vec![crate::output_store::Principal::owner()];
+        let owner = vec![crate::tasks::output_store::Principal::owner()];
         let q = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>();
         let (code, v) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}/metadata", r.ref_id), &q(&[]), &owner);
         assert_eq!(code, 200, "{v}");
@@ -2722,7 +2722,7 @@ mod tests {
         assert_eq!((code, v["eof"].clone(), v["bytesReturned"].clone()), (200, json!(true), json!(0)));
         let (code, _) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}", r.ref_id), &q(&[]), &[]);
         assert_eq!(code, 401);
-        let stranger = vec![crate::output_store::Principal::new("task", "other").unwrap()];
+        let stranger = vec![crate::tasks::output_store::Principal::new("task", "other").unwrap()];
         let (code, _) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}/metadata", r.ref_id), &q(&[]), &stranger);
         assert_eq!(code, 403);
         store.revoke_references_for_scope("task", "reader1").unwrap();
@@ -2757,7 +2757,7 @@ mod tests {
     #[test]
     fn watch_permits_cap_at_max_watches() {
         let active = Arc::new(AtomicUsize::new(0));
-        let permits: Vec<_> = (0..crate::task_resources::MAX_WATCHES)
+        let permits: Vec<_> = (0..crate::mcp::task_resources::MAX_WATCHES)
             .map(|_| try_acquire_watch(&active).expect("permit"))
             .collect();
         assert!(try_acquire_watch(&active).is_none());

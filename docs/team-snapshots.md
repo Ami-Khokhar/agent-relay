@@ -1,7 +1,7 @@
 # Worktree snapshots (#881, E7)
 
 Opt-in, non-destructive preservation of dedicated Relay worktrees in the
-relay (`rust/relay/src/team_snapshot.rs`). Builds on the attempt
+relay (`rust/relay/src/teams/snapshot.rs`). Builds on the attempt
 identity contract in `docs/team-recovery.md` (#878). Owner recovery policy
 (#879) and periodic checkpoints (#880) hook in through `capture_for_event`;
 this module does not decide when recovery happens.
@@ -77,7 +77,7 @@ cannot affect subsequent edits there. There is no automatic restore.
 ## Schema and API
 
 Lazy table `worktree_snapshots` (created idempotently by this module;
-`team_schema.sql`/`team_db.rs` untouched): id, run/assignment/attempt/
+`team_schema.sql`/`teams/db.rs` untouched): id, run/assignment/attempt/
 successor ids, kind (`periodic|checkpoint|final|handoff`), status
 (`pending|valid|pruned`), branch, head/snapshot commits, index tree,
 worktree path, source repo, pinned, protections (JSON), terminal

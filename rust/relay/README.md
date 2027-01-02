@@ -404,7 +404,7 @@ existing privacy-sensitive installs persist nothing new. Quota:
 `AGENT_RELAY_OUTPUT_STORE_MAX_BYTES` (positive integer, default 67108864);
 over-quota publishes fail with `quota_exceeded` and leave no payload or
 reference. Only `completed` tasks with output publish, on the completion
-path in `engine.rs`, before the terminal journal record; the task then gains
+path in `tasks/engine.rs`, before the terminal journal record; the task then gains
 `outputObjectId`. A store failure is logged without output content and does
 not fail the task. Existing capture limits apply upstream: `byteLen` is the
 stored length and `truncated` (from `outputTruncated`) distinguishes a
@@ -431,7 +431,7 @@ Storage (persistent, under `<state-dir>/outputs/`, dirs `0700`, files `0600`):
   their references, so a crash before commit never exposes a broken
   reference (#872 can add expiry/retention/pin columns to `refs`/`objects`).
 
-Reference API (`rust/relay/src/output_store.rs`, exposed in `service.rs`;
+Reference API (`rust/relay/src/tasks/output_store.rs`, exposed in `service.rs`;
 an ID or path never grants permission — reads check the authenticated
 principal server-side: owner, or exact `(scopeKind, scopeId)` match):
 
@@ -557,7 +557,7 @@ the unlinked object's bytes are reclaimed only when nothing protects them
 any more.
 
 Workflow dependency holds: when a workflow step starts, for each completed
-`needs` step the runner (`workflow_run.rs`) looks up each task's
+`needs` step the runner (`workflows/run.rs`) looks up each task's
 `outputObjectId` and acquires a hold on that exact immutable object version
 for `(workflowId, stepId)`. Holds are persisted additively in the step
 record as `_outputDeps` (`[{holdId, workflowId, stepId, objectId,

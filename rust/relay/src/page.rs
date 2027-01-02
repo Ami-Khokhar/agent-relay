@@ -28,7 +28,7 @@ impl Secrets {
 
     fn issue(&mut self, now: SystemTime) -> Result<String, String> {
         self.ends.retain(|_, end| now < *end);
-        let secret = URL_SAFE_NO_PAD.encode(crate::doorway_lifecycle::random::<32>()?);
+        let secret = URL_SAFE_NO_PAD.encode(crate::doorway::lifecycle::random::<32>()?);
         self.ends.insert(secret.clone(), now + self.life);
         Ok(secret)
     }

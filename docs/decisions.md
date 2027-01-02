@@ -38,10 +38,10 @@ Read the matching prose section below before changing the named paths.
 | D029 | superseded | The release-check timer's units carry no relay environment | — |
 | D030 | accepted | A state directory that cannot be made private refuses the update | — |
 | D031 | accepted | Release identity is resolved from canonical tag refs and consent is a private device-local record | — |
-| D032 | accepted | The update drain is a server-held shared lock with an opaque, transaction-bound capability | `rust/relay/src/update_drain.rs` |
-| D033 | accepted | The holder's acquire may be repeated, and only its creator releases the drain | `rust/relay/src/update_drain.rs` |
-| D034 | accepted | The activation transaction is a durable journal and a restart-surviving admission barrier | `rust/relay/src/release_package_operations.rs` |
-| D035 | accepted | Failed activation rolls back to the exact journaled revision, automatically, with the barrier until it is proven | `rust/relay/src/release_package_operations.rs` |
+| D032 | accepted | The update drain is a server-held shared lock with an opaque, transaction-bound capability | `rust/relay/src/releases/update_drain.rs` |
+| D033 | accepted | The holder's acquire may be repeated, and only its creator releases the drain | `rust/relay/src/releases/update_drain.rs` |
+| D034 | accepted | The activation transaction is a durable journal and a restart-surviving admission barrier | `rust/relay/src/releases/package_operations.rs` |
+| D035 | accepted | Failed activation rolls back to the exact journaled revision, automatically, with the barrier until it is proven | `rust/relay/src/releases/package_operations.rs` |
 | D036 | superseded | A worker carries a role, and the role carries its instructions | — |
 | D037 | accepted | Terminal rollback recovery proves the live drain is gone | — |
 | D038 | accepted | Workflow summary previews stay bounded and selectors are checked before waiting | — |
@@ -116,29 +116,29 @@ Read the matching prose section below before changing the named paths.
 | D107 | accepted | One old release does not fail an update check, and a bad signature always does | — |
 | D108 | accepted | Team messages and artifact reviews keep two stores behind one inbox | — |
 | D109 | accepted | The Rust relay runs on macOS and Linux, and retiring Python ends native Windows support | — |
-| D110 | accepted | An MCP session never mentions a release | `rust/relay/src/mcp.rs` |
+| D110 | accepted | An MCP session never mentions a release | `rust/relay/src/mcp/mod.rs` |
 | D111 | accepted | Local event subscriptions reuse the journal and stay on one machine | — |
 | D112 | accepted | Device trust uses owner-confirmed pairing and peer HMAC, not network location | — |
 | D113 | accepted | Peer delivery stores outbound rows with local events and deduplicates before ack | — |
 | D114 | accepted | The accepting Relay is the only writer of a remote task | — |
 | D115 | accepted | Workspace reads stay on demand and fall back to the durable inbox | — |
-| D116 | accepted | A native update always needs an approval of the exact release, and D144 adds the typed yes | `rust/relay/src/release_activation.rs` |
-| D117 | accepted | Continuation discovery offers fresh first and never exposes a harness reference | `rust/relay/src/session_continuation.rs` |
-| D118 | accepted | Harness setup discovers locally and writes only on owner confirmation | `rust/relay/src/harness_setup.rs` |
+| D116 | accepted | A native update always needs an approval of the exact release, and D144 adds the typed yes | `rust/relay/src/releases/activation.rs` |
+| D117 | accepted | Continuation discovery offers fresh first and never exposes a harness reference | `rust/relay/src/sessions/continuation.rs` |
+| D118 | accepted | Harness setup discovers locally and writes only on owner confirmation | `rust/relay/src/agents/harness_setup.rs` |
 | D119 | accepted | One diagnostics view separates caller, daemon and worker with a stable recovery action | `rust/relay/src/diagnostics.rs` |
 | D120 | accepted | Team task identity stays stable across attempts; only one generation may commit, and unknown outcomes stay uncertain | `docs/team-recovery.md` |
-| D121 | accepted | ACP initialization uses a minimal stdio client over existing serde_json and trusts only advertised capabilities | `rust/relay/src/acp_client.rs`, `docs/acp/rust-sdk.md` |
-| D135 | accepted | The time limit stops new work, never the owner's answer | `rust/relay/src/team_wake.rs` |
-| D138 | accepted | Rust updates only a native package | `rust/relay/src/release_package_operations.rs` |
-| D150 | accepted | Work joins its project by the folder it runs in, and the project grants nothing | `rust/relay/src/project_folders.rs` |
+| D121 | accepted | ACP initialization uses a minimal stdio client over existing serde_json and trusts only advertised capabilities | `rust/relay/src/sessions/acp_client.rs`, `docs/acp/rust-sdk.md` |
+| D135 | accepted | The time limit stops new work, never the owner's answer | `rust/relay/src/teams/wake.rs` |
+| D138 | accepted | Rust updates only a native package | `rust/relay/src/releases/package_operations.rs` |
+| D150 | accepted | Work joins its project by the folder it runs in, and the project grants nothing | `rust/relay/src/projects/folders.rs` |
 | D148 | accepted | Relay has no public entrance | — |
-| D154 | accepted | One function changes the state of a task | `rust/relay/src/engine/task_state.rs` |
-| D144 | accepted | One command installs, updates and takes over the relay | `rust/relay/src/install.rs`, `rust/relay/src/service_definition.rs` |
-| D145 | accepted | Relay orders only a service that comes from the definition it read | `rust/relay/src/service_manager.rs` |
-| D143 | accepted | A relay that is stopped ends the workers that it started | `rust/relay/src/engine.rs`, `rust/relay/src/service.rs` |
-| D156 | accepted | One list holds every question to the owner, and the first answer counts | `rust/relay/src/decisions.rs` |
+| D154 | accepted | One function changes the state of a task | `rust/relay/src/tasks/engine/task_state.rs` |
+| D144 | accepted | One command installs, updates and takes over the relay | `rust/relay/src/install/mod.rs`, `rust/relay/src/install/service_definition.rs` |
+| D145 | accepted | Relay orders only a service that comes from the definition it read | `rust/relay/src/install/service_manager.rs` |
+| D143 | accepted | A relay that is stopped ends the workers that it started | `rust/relay/src/tasks/engine.rs`, `rust/relay/src/service.rs` |
+| D156 | accepted | One list holds every question to the owner, and the first answer counts | `rust/relay/src/decisions/mod.rs` |
 | D158 | accepted | Relay is one program, written in Rust | `rust/`, `src/server.py`, `src/mcp_server.py` |
-| D146 | accepted | Rollback swaps the running version with the one before | `rust/relay/src/install.rs`, `rust/relay/src/release_previous.rs` |
+| D146 | accepted | Rollback swaps the running version with the one before | `rust/relay/src/install/mod.rs`, `rust/relay/src/releases/previous.rs` |
 | D147 | accepted | One state folder, one list of stores and one relay | `rust/relay/src/stores.rs`, `rust/relay/src/autostart.rs` |
 | D160 | accepted | A page session reads the status and the teams, answers questions, and does nothing else | `rust/relay/src/page.rs` |
 ## Team task identity is stable across attempts, and only the current generation commits
@@ -1057,7 +1057,7 @@ remain maintainer responsibilities.
 
 **Context:** The native relay needs a proven ACP client boundary before any slice launches a real agent, and the protocol's optional capabilities are easy to over-claim from absent fields. Evaluating the official `agent-client-protocol` `5.10.0` showed its unconditional `serde_json/preserve_order` feature changes canonical JSON key ordering across this crate and breaks checked digest contracts.
 
-**Decision:** Do not add `agent-client-protocol` to `rust/relay/Cargo.toml` while it enables `serde_json/preserve_order` for the package. Prove ACP v1 `initialize` over local stdio with a minimal hand-written client in `rust/relay/src/acp_client.rs` using the existing `serde_json`. It sends protocol version `1`, rejects any other negotiated version, maps every optional agent capability to `Unknown` unless the reply advertises it (`true` for flags, an object for session/options/auth capabilities), and leaves missing, `null` and explicit `false` values `Unknown`.
+**Decision:** Do not add `agent-client-protocol` to `rust/relay/Cargo.toml` while it enables `serde_json/preserve_order` for the package. Prove ACP v1 `initialize` over local stdio with a minimal hand-written client in `rust/relay/src/sessions/acp_client.rs` using the existing `serde_json`. It sends protocol version `1`, rejects any other negotiated version, maps every optional agent capability to `Unknown` unless the reply advertises it (`true` for flags, an object for session/options/auth capabilities), and leaves missing, `null` and explicit `false` values `Unknown`.
 
 **Consequence:** Later ACP slices can build on this framing and capability contract without a new dependency. Adopting the official SDK requires isolating it or making its `serde_json` features optional so the relay's canonical JSON ordering stays unchanged. Session setup, prompts, real agent launch, unstable features, draft protocol v2 and UI remain out of scope until their own slices.
 
@@ -1111,11 +1111,11 @@ remain maintainer responsibilities.
 
 ## One function changes the state of a task
 
-**Context:** When a task changes its state, five things follow: the history, the team, the stored queue, the access to results and everybody who waits. `engine.rs` did this by hand in seven places, and one of them forgot three (#1074). Cancelling a task also forgot the children that an update held in the stored queue.
+**Context:** When a task changes its state, five things follow: the history, the team, the stored queue, the access to results and everybody who waits. `tasks/engine.rs` did this by hand in seven places, and one of them forgot three (#1074). Cancelling a task also forgot the children that an update held in the stored queue.
 
 **Decision:** `Engine::admit` takes a task in and `Engine::change_state` is the only way to change its state. It knows which states can follow each other, writes the state and does all that follows. A task that ended cannot change again. `TaskData` can be read everywhere, but only `task_state.rs` can write it, so a second place does not compile.
 
-**Consequence:** Whatever must follow a change of state belongs in `change_state`. Only an end wakes the callers that wait, because they wait for the end. This also holds for a task that an update holds back: `wait_for_end` treats it as open until it is cancelled, refused or ended (#1076). Relay makes room by dropping the results that ended first, so a reader still finds a long task that has just ended. An entry in the stored queue is not a task yet: it keeps its own states in `intake_queue.rs`, and `Engine::cancel_stored` cancels it. Nothing waits across a restart, so `Journal::open` still records unfinished work as `interrupted` by itself.
+**Consequence:** Whatever must follow a change of state belongs in `change_state`. Only an end wakes the callers that wait, because they wait for the end. This also holds for a task that an update holds back: `wait_for_end` treats it as open until it is cancelled, refused or ended (#1076). Relay makes room by dropping the results that ended first, so a reader still finds a long task that has just ended. An entry in the stored queue is not a task yet: it keeps its own states in `tasks/intake_queue.rs`, and `Engine::cancel_stored` cancels it. Nothing waits across a restart, so `Journal::open` still records unfinished work as `interrupted` by itself.
 
 ## One command installs, updates and takes over the relay
 
@@ -1145,7 +1145,7 @@ remain maintainer responsibilities.
 
 **Context:** Only the lead of a team could ask the owner. A worker without a team had nobody to ask, an answer could not be found later, and the owner needed an agent to give it (#1071).
 
-**Decision:** `user_questions` and its events in `teams.sqlite3` stay the one store, also for a question without a team, whose event has an empty run ID. `decisions.rs` is its only writer, and the status, the console and the list read through it. The added columns can be empty, so an older Relay keeps working on the same file and its questions are in the list again after an update. A worker asks and reads only in the project of its task, and has at most five open questions. In a team only the lead asks (D057). Only the owner's credential records an answer, in its exact words, which need not be one of the choices. The first answer counts, and a second one is refused and shows the first. The command marks an answer as the owner's own only when it runs in a terminal, and the page always does (D160). Over MCP, `request_decision` asks and reads one question, and `settle_decision` records what the owner said in a chat. A worker has only the first. It needs it because the sandbox of some harnesses keeps a shell from reaching Relay. Relay believes the `by` of a caller with the owner's credential, so both tools send the name of the MCP client, never `owner`, and take no argument for it. Every answer that is not marked as the owner's is shown as reported, and none approves something protected (D116). Relay starts nobody because of an answer (D001).
+**Decision:** `user_questions` and its events in `teams.sqlite3` stay the one store, also for a question without a team, whose event has an empty run ID. `decisions/mod.rs` is its only writer, and the status, the console and the list read through it. The added columns can be empty, so an older Relay keeps working on the same file and its questions are in the list again after an update. A worker asks and reads only in the project of its task, and has at most five open questions. In a team only the lead asks (D057). Only the owner's credential records an answer, in its exact words, which need not be one of the choices. The first answer counts, and a second one is refused and shows the first. The command marks an answer as the owner's own only when it runs in a terminal, and the page always does (D160). Over MCP, `request_decision` asks and reads one question, and `settle_decision` records what the owner said in a chat. A worker has only the first. It needs it because the sandbox of some harnesses keeps a shell from reaching Relay. Relay believes the `by` of a caller with the owner's credential, so both tools send the name of the MCP client, never `owner`, and take no argument for it. Every answer that is not marked as the owner's is shown as reported, and none approves something protected (D116). Relay starts nobody because of an answer (D001).
 
 What happens around an open question:
 

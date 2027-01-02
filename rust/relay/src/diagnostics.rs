@@ -5,7 +5,7 @@
 //! not used), never creates a task or retries a submission, and never copies
 //! a token or registry secret into the report.
 use serde_json::{json, Value};
-use crate::service_definition::RELAY_LOG;
+use crate::install::service_definition::RELAY_LOG;
 use std::{io::{Read, Seek, SeekFrom}, path::PathBuf, time::Duration};
 
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -147,13 +147,13 @@ fn daemon_probe(base: &url::Url, versions: &Value, stale: bool) -> (Value, Optio
 }
 fn service_layer() -> Value {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let Some(job) = crate::service_definition::defined_relay(&home) else {
+    let Some(job) = crate::install::service_definition::defined_relay(&home) else {
         return match crate::stores::folder() {
             Ok(state) => json!({"definition":null,"state":state,"log":Some(state.join(RELAY_LOG)).filter(|log| log.exists())}),
             Err(problem) => json!({"definition":null,"problem":problem}),
         };
     };
-    let installed = crate::service_definition::installed_relay(&home, &job.kind)
+    let installed = crate::install::service_definition::installed_relay(&home, &job.kind)
         .and_then(|relay| relay.ok_or_else(|| "the Python relay is installed; `agent-relay install` says how to replace it".into()))
         .and_then(|relay| Ok((crate::install::kept(&relay)?, relay)));
     match installed {
@@ -196,7 +196,7 @@ fn null_worker(id: &str, require: Option<&str>) -> Value {
     worker_layer(id, Value::Null, json!({"harness":null,"provider":null,"model":null}), Caps::default(), require)
 }
 fn fetch_worker(base: &url::Url, token: &str, id: &str, require: Option<&str>, check: bool) -> (Value, Option<Diag>) {
-    let path = format!("/v1/agents/{}", crate::owner_tools::segment(id));
+    let path = format!("/v1/agents/{}", crate::mcp::owner_tools::segment(id));
     match probe(base, "GET", &path, Some(token), None) {
         Probe::Answered(404, _) => (null_worker(id, require), Some(diag("worker_unknown_agent", "No agent with this id; list agents and use an exact id.", true, false))),
         Probe::Answered(200, Some(body)) => {
@@ -219,7 +219,7 @@ fn fetch_worker(base: &url::Url, token: &str, id: &str, require: Option<&str>, c
 /// The shared report. `agent`/`require`/`check` mirror the CLI flags and the
 /// MCP `get_relay_status` diagnostic arguments.
 pub(crate) fn diagnose(agent: Option<&str>, require: Option<&str>, check: bool) -> Value {
-    let versions = crate::owner_tools::version_evidence();
+    let versions = crate::mcp::owner_tools::version_evidence();
     let stale = versions["mcpRestartRequired"] == true;
     let agent = agent.filter(|s| !s.is_empty());
     let require = require.filter(|r| REQUIREMENTS.contains(r));

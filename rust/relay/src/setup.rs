@@ -113,7 +113,7 @@ fn skill(home: &Path) -> Result<bool, String> {
             println!("left {}: it is not a folder", folder.display());
             continue;
         }
-        for (name, text) in crate::skills::FILES {
+        for (name, text) in crate::mcp::skills::FILES {
             let path = folder.join(name);
             let parent = path.parent().unwrap_or(&folder);
             std::fs::create_dir_all(parent).map_err(|e| failed(parent, e))?;

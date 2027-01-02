@@ -1,7 +1,7 @@
 # Release updates: discovery, notices and consent (Lane B, #722)
 
-Status: implemented in `rust/relay/src/release_notices.rs` (store and
-checker), `rust/relay/src/release_consent.rs` (typed approval), the
+Status: implemented in `rust/relay/src/releases/notices.rs` (store and
+checker), `rust/relay/src/releases/consent.rs` (typed approval), the
 `release updates` / `release notice` / `release approve-release` CLI
 commands, and the local owner console (`release` summary section plus
 `/release/check|approve|switch|keep|snooze|skip|cancel` POSTs).
@@ -82,7 +82,7 @@ preferences and decisions survive. Different `HOME` values stay isolated.
 
 ## Consent (one flow)
 
-`release_consent.rs` is the single consent module:
+`releases/consent.rs` is the single consent module:
 
 - CLI: interactive TTY only. The owner reads version, tag, commit,
   platform, severity, artifact and manifest digests and identity digest,

@@ -46,7 +46,7 @@ a state directory that you set into the service.
 `agent-relay rollback` goes back one version, and a second one undoes it. For an older
 version, check out its commit and run `bash scripts/install-service.sh` again. It shows
 both commits and asks for your `yes`. The earlier commit must have
-`rust/relay/src/install.rs`, and there is no way back to the Python relay.
+`rust/relay/src/install/mod.rs`, and there is no way back to the Python relay.
 
 ### You still run the Python relay
 

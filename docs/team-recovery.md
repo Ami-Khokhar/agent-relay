@@ -134,7 +134,7 @@ Tests set up disposable state the same way existing team tests do:
 assignment/attempt rows, then drive module APIs (`team_attempt::prepare`,
 `team_dispatch::persist`, `team_dispatch::persist_with_generation`,
 `team_recovery::recover`, `team_recovery::decide_with_policy`).
-See `recovery_fixture()` in `team_recovery.rs` tests for a ready-made
+See `recovery_fixture()` in `teams/recovery.rs` tests for a ready-made
 fixture (interrupted prior attempt, one assignment, its source and worktree
 folders, a process that has ended). No paid calls, network or live workers
 are needed.
@@ -198,7 +198,7 @@ insert), so a partial checkpoint is never visible and no sequence is
 consumed.
 ## Lead loss, independent continuation and owner notices (#882, E9)
 
-`team_lead_loss.rs` owns durable lead lifecycle on top of the attempt
+`teams/lead_loss.rs` owns durable lead lifecycle on top of the attempt
 ledger above. Lazy tables (created idempotently by the module, not in
 `team_schema.sql`): `e9_lead_state(run_id, lead, generation, status,
 previous_lead, abandoned_expires_at)` with status `active` /
