@@ -269,7 +269,7 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!("history-{}", uuid::Uuid::new_v4()));
+            let root = crate::testing::temp_dir().join(format!("history-{}", uuid::Uuid::new_v4()));
             fs::create_dir(&root).unwrap();
             Self(fs::canonicalize(root).unwrap())
         }

@@ -260,7 +260,7 @@ mod tests {
         assert!(!approval_context_allowed(true, false, false));
         assert!(!approval_context_allowed(false, true, false));
         assert!(!approval_context_allowed(false, false, true));
-        let state = std::env::temp_dir().join(format!("relay-notices-consent-{}", random_hex().unwrap()));
+        let state = crate::testing::temp_dir().join(format!("relay-notices-consent-{}", random_hex().unwrap()));
         let state = fs::canonicalize(state.parent().unwrap()).unwrap().join(state.file_name().unwrap());
         let cand = Candidate {
             repository: "Ami-Khokhar/agent-relay".into(), version: "1.2.0".into(),
@@ -287,7 +287,7 @@ mod tests {
     #[test]
     fn rejects_unsafe_device_and_state_symlink() {
         use std::os::unix::fs::symlink;
-        let state = std::env::temp_dir().join(format!("relay-consent-{}", random_hex().unwrap()));
+        let state = crate::testing::temp_dir().join(format!("relay-consent-{}", random_hex().unwrap()));
         prepare_state(&state).unwrap();
         symlink("/dev/null", state.join("device-id")).unwrap();
         assert!(device(&state).is_err());

@@ -219,7 +219,7 @@ pub(crate) mod tests {
     use std::process::Command;
 
     pub(crate) fn scratch(commands: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("relay-folders-{}", uuid::Uuid::new_v4()));
+        let root = crate::testing::temp_dir().join(format!("relay-folders-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let root = std::fs::canonicalize(root).unwrap();
         let identity = [("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")];

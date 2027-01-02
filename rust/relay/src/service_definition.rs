@@ -674,7 +674,7 @@ mod tests {
     impl Home {
         fn new() -> Self {
             let name = format!("service & 100% 'quoted\" \\home-{}", uuid::Uuid::new_v4());
-            let home = Self(std::env::temp_dir().canonicalize().unwrap().join(name));
+            let home = Self(crate::testing::temp_dir().canonicalize().unwrap().join(name));
             home.write("package/agent-relay", "program", 0o755);
             home.write("token", "secret-token", 0o600);
             home.write("agents.json", "{}", 0o600);

@@ -536,7 +536,7 @@ mod tests {
 
     #[test]
     fn admission_and_request_replay() {
-        let dir = std::env::temp_dir().join(format!("team-attempt-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("team-attempt-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(include_str!("team_schema.sql")).unwrap();

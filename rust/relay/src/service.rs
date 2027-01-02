@@ -2738,7 +2738,7 @@ mod tests {
 
     #[test]
     fn output_reference_routes_page_inspect_and_deny() {
-        let dir = std::env::temp_dir().join(format!("relay-out-route-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-out-route-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = crate::output_store::OutputStore::open_with(&dir, crate::output_store::Mode::Persistent, 1 << 20).unwrap();
         let body = "héllo😀 world";

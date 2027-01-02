@@ -23,7 +23,7 @@ fn other_lines(text: &str) -> Vec<&str> {
 }
 impl Fixture {
     fn new() -> Self {
-        let dir = std::env::temp_dir()
+        let dir = crate::testing::temp_dir()
             .canonicalize()
             .unwrap()
             .join(format!("native-package-swap-{}", uuid::Uuid::new_v4()));

@@ -479,7 +479,7 @@ mod tests {
     fn save_output_uses_exclusive_unique_temp_and_preserves_sibling() {
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("task-save-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("task-save-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let dest = dir.join("report.txt");
         let sibling = dir.join(".report.txt.tmp");
@@ -502,7 +502,7 @@ mod tests {
 
     #[test]
     fn save_output_cleans_temp_when_atomic_replace_fails() {
-        let dir = std::env::temp_dir().join(format!("task-save-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("task-save-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let dest = dir.join("blocked");
         std::fs::create_dir(&dest).unwrap();

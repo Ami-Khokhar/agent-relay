@@ -1122,7 +1122,7 @@ mod tests {
     struct F { base: PathBuf, home: PathBuf, binary: PathBuf, candidate: PathBuf, state: PathBuf, port: u16, token: String, binding: Value }
     impl Drop for F { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.base); } }
     fn fixture() -> F {
-        let base = std::env::temp_dir().canonicalize().unwrap().join(format!("pkg-ops-{}", uuid::Uuid::new_v4().simple()));
+        let base = crate::testing::temp_dir().canonicalize().unwrap().join(format!("pkg-ops-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir(&base).unwrap(); fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
         let home = base.join("home"); fs::create_dir(&home).unwrap(); fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
         let install = home.join("install"); fs::create_dir(&install).unwrap(); fs::set_permissions(&install, fs::Permissions::from_mode(0o700)).unwrap();

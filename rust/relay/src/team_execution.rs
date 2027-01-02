@@ -179,7 +179,7 @@ mod tests {
     };
 
     fn state_dir() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("team-exec-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("team-exec-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         dir
     }

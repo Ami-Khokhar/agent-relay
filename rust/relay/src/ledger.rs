@@ -406,7 +406,7 @@ mod tests {
     }
     #[test]
     fn task_pages_read_the_created_index_without_sorting() {
-        let dir = std::env::temp_dir().join(format!("ledger-plan-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("ledger-plan-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("executions.sqlite3");
         Connection::open(&path).unwrap().execute_batch(

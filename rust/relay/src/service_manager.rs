@@ -345,7 +345,7 @@ mod tests {
     #[test]
     fn a_replaced_service_has_a_definition_at_every_moment() {
         for kind in [LAUNCHD, SYSTEMD] {
-            let home = std::env::temp_dir().join(format!("relay-manager-{}", uuid::Uuid::new_v4()));
+            let home = crate::testing::temp_dir().join(format!("relay-manager-{}", uuid::Uuid::new_v4()));
             let definition = |label: &str| {
                 let job = Job { kind: kind.into(), label: label.into(), path: home.join(label) };
                 Definition { job, text: label.into() }

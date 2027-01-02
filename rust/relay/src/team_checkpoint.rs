@@ -720,7 +720,7 @@ mod tests {
     }
     #[test]
     fn checkpoint_reports_secrets_removed_in_later_commits() {
-        let dir = std::env::temp_dir().join(format!("checkpoint-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("checkpoint-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
         git_ok(&dir, &["init", "-q"]);
         git_ok(&dir, &["config", "user.email", "test@example.invalid"]);
@@ -758,7 +758,7 @@ mod tests {
     }
 
     fn seed_state() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ckpt880-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("ckpt880-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
         let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(
@@ -918,7 +918,7 @@ mod tests {
 
     #[test]
     fn terminal_dispatch_persist_writes_an_immediate_sanitized_checkpoint() {
-        let dir = std::env::temp_dir().join(format!("checkpoint-hook-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("checkpoint-hook-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(include_str!("team_schema.sql")).unwrap();

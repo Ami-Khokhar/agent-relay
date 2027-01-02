@@ -710,7 +710,7 @@ mod tests {
     use rusqlite::Connection;
 
     fn fixture(limits: &str, created: f64) -> (std::path::PathBuf, Connection) {
-        let dir = std::env::temp_dir().join(format!("e9-lead-loss-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("e9-lead-loss-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let db = Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(include_str!("team_schema.sql")).unwrap();

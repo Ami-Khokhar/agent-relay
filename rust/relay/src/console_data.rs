@@ -365,7 +365,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     #[test]
     fn team_projections_are_bounded_and_text_requires_opt_in() {
-        let dir = std::env::temp_dir().join(format!("console-data-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("console-data-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.join("teams.sqlite3");

@@ -323,7 +323,7 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!("worktree-{}", uuid::Uuid::new_v4()));
+            let root = crate::testing::temp_dir().join(format!("worktree-{}", uuid::Uuid::new_v4()));
             fs::create_dir(&root).unwrap();
             let root = fs::canonicalize(root).unwrap();
             let (source, state) = (root.join("source"), root.join("state"));

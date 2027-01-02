@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn missing_database_is_not_created() {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = crate::testing::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("teams.sqlite3");
         assert!(open_read(&path).is_err());
@@ -274,7 +274,7 @@ mod tests {
 
     #[test]
     fn read_connection_cannot_write() {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = crate::testing::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("teams.sqlite3");
         Connection::open(&path)
@@ -289,7 +289,7 @@ mod tests {
 
     #[test]
     fn write_open_migrates_legacy_events_columns_and_backfills_requests() {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = crate::testing::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("teams.sqlite3");
         {
@@ -325,7 +325,7 @@ mod tests {
 
     #[test]
     fn write_open_migrates_legacy_attempts_idempotently() {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = crate::testing::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("teams.sqlite3");
         {
@@ -357,7 +357,7 @@ mod tests {
 
     #[test]
     fn connections_reject_database_symlinks() {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = crate::testing::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         let target = dir.join("target.sqlite3");
         Connection::open(&target).unwrap();
@@ -370,7 +370,7 @@ mod tests {
 
     #[test]
     fn write_open_creates_secondary_indexes_and_skips_write_lock_when_current() {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = crate::testing::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("teams.sqlite3");
         {

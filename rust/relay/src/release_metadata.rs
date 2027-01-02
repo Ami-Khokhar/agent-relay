@@ -532,7 +532,7 @@ mod tests {
     }
     #[test]
     fn trust_file_requires_private_owner_only_file() {
-        let dir = std::env::temp_dir().join(format!("relay-trust-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-trust-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("trust.json");
         let doc = json!({"schema": TRUST_SCHEMA, "keys": [

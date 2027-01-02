@@ -256,7 +256,7 @@ mod tests {
     struct State(PathBuf);
     impl State {
         fn new() -> Self {
-            let root = fs::canonicalize(std::env::temp_dir())
+            let root = fs::canonicalize(crate::testing::temp_dir())
                 .unwrap()
                 .join(format!("relay-status-{}", uuid::Uuid::new_v4()));
             for dir in [root.clone(), root.join("update")] {
@@ -297,7 +297,7 @@ mod tests {
 
     #[test]
     fn missing_state_reports_no_transaction_and_creates_nothing() {
-        let path = std::env::temp_dir().join(format!("relay-status-{}", uuid::Uuid::new_v4()));
+        let path = crate::testing::temp_dir().join(format!("relay-status-{}", uuid::Uuid::new_v4()));
         assert!(status_native(&path, 43125).unwrap()["transaction"].is_null());
         assert!(!path.exists());
     }

@@ -1298,7 +1298,7 @@ mod tests {
     use super::*;
     #[test]
     fn records_a_single_block_per_attempt_and_skips_closed_runs() {
-        let dir = std::env::temp_dir().join(format!("team-block-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("team-block-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(include_str!("team_schema.sql")).unwrap();
@@ -1332,7 +1332,7 @@ mod tests {
     }
     #[test]
     fn recovers_only_native_active_attempts() {
-        let dir = std::env::temp_dir().join(format!("team-recovery-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("team-recovery-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(include_str!("team_schema.sql")).unwrap();
@@ -1406,7 +1406,7 @@ mod tests {
         db.execute("UPDATE attempts SET status='failed',task_id=NULL WHERE id=?", [attempt]).unwrap();
     }
     fn recovery_fixture() -> (std::path::PathBuf, rusqlite::Connection) {
-        let dir = std::env::temp_dir().join(format!("team-recovery-e8-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("team-recovery-e8-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(include_str!("team_schema.sql")).unwrap();
@@ -2011,7 +2011,7 @@ mod tests {
 
     #[test]
     fn read_only_legacy_owner_stop_assertion_still_works() {
-        let dir = std::env::temp_dir().join(format!("team-recovery-ro-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("team-recovery-ro-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(include_str!("team_schema.sql")).unwrap();
@@ -2071,7 +2071,7 @@ mod tests {
 
     #[test]
     fn recover_completed_ledger_creates_no_offer_or_notice() {
-        let dir = std::env::temp_dir().join(format!("team-recovery-complete-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("team-recovery-complete-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(include_str!("team_schema.sql")).unwrap();

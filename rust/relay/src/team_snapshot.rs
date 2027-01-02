@@ -876,7 +876,7 @@ mod tests {
     }
     struct Fixture { root: PathBuf, state: PathBuf, source: PathBuf, target: PathBuf, branch: String }
     fn fixture() -> Fixture {
-        let root = std::env::temp_dir().join(format!("snap-e7-{}", uuid::Uuid::new_v4()));
+        let root = crate::testing::temp_dir().join(format!("snap-e7-{}", uuid::Uuid::new_v4()));
         let state = root.join("state");
         let source = root.join("source");
         fs::create_dir_all(&state).unwrap();

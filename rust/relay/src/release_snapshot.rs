@@ -409,7 +409,7 @@ mod tests {
     }
     impl Fixture {
         fn new() -> Self {
-            let root = std::env::temp_dir().canonicalize().unwrap().join(format!("snapshot-{}", uuid::Uuid::new_v4().simple()));
+            let root = crate::testing::temp_dir().canonicalize().unwrap().join(format!("snapshot-{}", uuid::Uuid::new_v4().simple()));
             let state = root.join("state");
             fs::create_dir_all(state.join("artifacts/sub")).unwrap();
             fs::create_dir_all(state.join("update")).unwrap();

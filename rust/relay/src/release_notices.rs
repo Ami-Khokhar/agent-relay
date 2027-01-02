@@ -1384,7 +1384,7 @@ mod tests {
         }
     }
     fn state_dir(tag: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!("relay-notices-{tag}-{}", crate::release_consent::random_hex().unwrap()));
+        let base = crate::testing::temp_dir().join(format!("relay-notices-{tag}-{}", crate::release_consent::random_hex().unwrap()));
         std::fs::create_dir_all(&base).unwrap();
         let canon = std::fs::canonicalize(&base).unwrap();
         std::fs::remove_dir_all(&base).unwrap();

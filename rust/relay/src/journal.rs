@@ -727,7 +727,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     fn dir() -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!(
+        let p = crate::testing::temp_dir().join(format!(
             "relay-journal-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)

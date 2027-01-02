@@ -306,7 +306,7 @@ mod tests {
     use serde_json::json;
 
     fn scratch() -> PathBuf {
-        let base = std::env::temp_dir().join(format!("sandbox-{}", uuid::Uuid::new_v4()));
+        let base = crate::testing::temp_dir().join(format!("sandbox-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&base).unwrap();
         std::fs::canonicalize(base).unwrap()
     }

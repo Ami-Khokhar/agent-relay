@@ -106,7 +106,7 @@ mod approval_adapter_tests {
         }
     }
     fn state_dir(tag: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!("approval-{tag}-{}", uuid::Uuid::new_v4()));
+        let base = crate::testing::temp_dir().join(format!("approval-{tag}-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&base).unwrap();
         let canon = fs::canonicalize(&base).unwrap();
         fs::remove_dir_all(&base).unwrap();

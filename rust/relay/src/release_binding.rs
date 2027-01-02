@@ -396,7 +396,7 @@ mod tests {
     }
     fn new_fixture() -> Fixture { fixture_with(true) }
     fn fixture_with(artifactd: bool) -> Fixture {
-        let base = std::env::temp_dir().canonicalize().unwrap()
+        let base = crate::testing::temp_dir().canonicalize().unwrap()
             .join(format!("native-binding-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&base).unwrap();
         fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
@@ -589,7 +589,7 @@ mod tests {
     }
     #[test]
     fn checksums_stay_accurate_after_success_and_rollback() {
-        let base = std::env::temp_dir().canonicalize().unwrap()
+        let base = crate::testing::temp_dir().canonicalize().unwrap()
             .join(format!("native-binding-sums-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&base).unwrap();
         fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();

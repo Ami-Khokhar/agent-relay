@@ -314,7 +314,7 @@ pub(crate) fn owner_submitter(state_dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn tmp() -> PathBuf { let p = std::env::temp_dir().join(format!("relay-intake-{}", uuid::Uuid::new_v4())); std::fs::create_dir_all(&p).unwrap(); p }
+    fn tmp() -> PathBuf { let p = crate::testing::temp_dir().join(format!("relay-intake-{}", uuid::Uuid::new_v4())); std::fs::create_dir_all(&p).unwrap(); p }
     fn req(input: &str) -> Value { json!({"agentId":"a","input":input,"sessionId":"s1"}) }
     #[test]
     fn enqueue_commits_and_survives_reopen() {

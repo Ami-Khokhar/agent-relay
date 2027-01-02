@@ -432,7 +432,7 @@ mod tests {
     use super::*;
     #[test]
     fn revoked_or_unconfirmed_peer_cannot_authenticate() {
-        let dir = std::env::temp_dir().join(format!("relay-peers-{}", std::process::id()));
+        let dir = crate::testing::temp_dir().join(format!("relay-peers-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         ensure_device(&dir).unwrap();
@@ -457,7 +457,7 @@ mod tests {
     }
     #[test]
     fn offer_is_consumed_and_confirmed_peer_cannot_be_replaced() {
-        let dir = std::env::temp_dir().join(format!("relay-peers-offer-{}", std::process::id()));
+        let dir = crate::testing::temp_dir().join(format!("relay-peers-offer-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         ensure_device(&dir).unwrap();

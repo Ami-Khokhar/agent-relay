@@ -2576,7 +2576,7 @@ mod tests {
     #[test]
     fn a_host_without_sandbox_exec_refuses_a_sandboxed_read_only_task() {
         crate::sandbox::EXEC.set("/nonexistent/sandbox-exec");
-        let dir = std::env::temp_dir().join(format!("relay-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let agent = json!({"id":"boxed","type":"command","command":"/bin/echo","cwd":"/","readOnly":{"sandbox":true}});
         let journal = crate::journal::Journal::open(&dir).unwrap();
@@ -2604,7 +2604,7 @@ mod tests {
     // Public submissions refuse readOnly here, so only a team task can wait with it.
     #[test]
     fn a_queued_read_only_task_is_not_run_once_a_reload_drops_the_profile() {
-        let dir = std::env::temp_dir().join(format!("relay-reload-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-reload-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let guarded = json!({"id":"echo","type":"command","command":"/bin/echo","readOnly":{"args":["-n"]}});
         let engine = Engine::new(vec![guarded], journal, &dir).unwrap();
@@ -2624,7 +2624,7 @@ mod tests {
     fn team_writer_isolates_attempt_failures_and_flushes_in_order() {
         use rusqlite::Connection;
         let dir =
-            std::env::temp_dir().join(format!("relay-team-isolation-{}", uuid::Uuid::new_v4()));
+            crate::testing::temp_dir().join(format!("relay-team-isolation-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let db = Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(include_str!("team_schema.sql")).unwrap();
@@ -2679,7 +2679,7 @@ mod tests {
     #[test]
     fn team_writer_retries_contention_and_preserves_terminal_transition() {
         use rusqlite::{params, Connection};
-        let dir = std::env::temp_dir().join(format!("relay-team-writer-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-team-writer-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let db = Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(include_str!("team_schema.sql")).unwrap();
@@ -2720,7 +2720,7 @@ mod tests {
     }
     #[test]
     fn closing_team_revokes_running_and_queued_task_credentials_permanently() {
-        let dir = std::env::temp_dir().join(format!("relay-revoke-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-revoke-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![], journal, &dir).unwrap();
         {
@@ -2776,7 +2776,7 @@ mod tests {
     }
     #[test]
     fn a_queued_child_of_a_cancelled_parent_ends_like_any_other_task() {
-        let dir = std::env::temp_dir().join(format!("relay-drain-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-drain-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![], journal, &dir).unwrap();
         let fields = json!({"parentTaskId":"parent","agentId":"missing"});
@@ -2819,7 +2819,7 @@ mod tests {
     }
     #[test]
     fn a_cancelled_parent_takes_its_stored_children_with_it() {
-        let dir = std::env::temp_dir().join(format!("relay-stored-child-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-stored-child-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let agents = json!([{"id":"lead","type":"command","command":"/bin/true","delegateTo":["echo"]}, {"id":"echo","type":"command","command":"/bin/true"}]);
         let engine = Engine::new(agents.as_array().unwrap().clone(), journal, &dir).unwrap();
@@ -2861,7 +2861,7 @@ mod tests {
     }
     #[test]
     fn a_task_that_ended_has_no_credential_and_cannot_change_again() {
-        let dir = std::env::temp_dir().join(format!("relay-ended-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-ended-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![], journal, &dir).unwrap();
         for ended in ["completed", "failed", "timed_out", "cancelled"] {
@@ -2883,7 +2883,7 @@ mod tests {
     }
     #[test]
     fn barrier_submission_is_durable_queued_and_cancellable() {
-        let dir = std::env::temp_dir().join(format!("relay-barrier-queue-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-barrier-queue-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
         engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
@@ -2912,7 +2912,7 @@ mod tests {
     }
     #[test]
     fn a_waiter_hears_how_a_held_task_ended() {
-        let dir = std::env::temp_dir().join(format!("relay-held-wait-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-held-wait-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let agents = ["echo", "gone"].map(|id| json!({"id":id,"type":"command","command":"/bin/cat"}));
         let engine = Engine::new(agents.to_vec(), journal, &dir).unwrap();
@@ -2976,7 +2976,7 @@ mod tests {
     }
     #[test]
     fn normal_retry_crosses_restart_through_durable_dedupe() {
-        let dir = std::env::temp_dir().join(format!("relay-dedupe-restart-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-dedupe-restart-{}", uuid::Uuid::new_v4()));
         let agents = || vec![json!({"id":"echo","type":"command","command":"/usr/bin/true"})];
         let id;
         {
@@ -3014,7 +3014,7 @@ mod tests {
     }
     #[test]
     fn a_crash_settles_reserved_keys_from_the_journal() {
-        let dir = std::env::temp_dir().join(format!("relay-dedupe-crash-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-dedupe-crash-{}", uuid::Uuid::new_v4()));
         let agents = || vec![json!({"id":"echo","type":"command","command":"/usr/bin/true"})];
         let at = &now();
         let request = |key: &str| json!({"agentId":"echo","input":"hi","requestId":key});
@@ -3052,7 +3052,7 @@ mod tests {
     }
     #[test]
     fn committed_transfer_recovery_reapplies_authorization_checks() {
-        let dir = std::env::temp_dir().join(format!("relay-transfer-auth-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-transfer-auth-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
         let req = json!({"agentId":"echo","input":"child","parentTaskId":"missing-parent"});
@@ -3074,7 +3074,7 @@ mod tests {
     }
     #[test]
     fn drain_adopts_queued_entry_once_with_same_id() {
-        let dir = std::env::temp_dir().join(format!("relay-drain-intake-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-drain-intake-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
         engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
@@ -3095,7 +3095,7 @@ mod tests {
     }
     #[test]
     fn drain_never_launches_cancelled_or_unauthorized_entries() {
-        let dir = std::env::temp_dir().join(format!("relay-drain-reject-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-drain-reject-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
         engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
@@ -3119,7 +3119,7 @@ mod tests {
     }
     #[test]
     fn an_upgrade_refuses_the_tasks_a_removed_doorway_left_open() {
-        let dir = std::env::temp_dir().join(format!("relay-doorway-upgrade-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-doorway-upgrade-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("device-id"), "d00d".repeat(8)).unwrap();
         for (name, rows) in [
@@ -3151,7 +3151,7 @@ mod tests {
     }
     #[test]
     fn a_queued_child_does_not_take_a_policy_scope_from_its_cwd() {
-        let dir = std::env::temp_dir().join(format!("relay-drain-scope-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-drain-scope-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let cwd = std::fs::canonicalize(&dir).unwrap().to_str().unwrap().to_owned();
         let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true","allowedRoots":[cwd],"delegateTo":["echo"]})], journal, &dir).unwrap();
@@ -3194,7 +3194,7 @@ mod tests {
     }
     #[test]
     fn crash_after_transfer_commit_recovers_exactly_once() {
-        let dir = std::env::temp_dir().join(format!("relay-drain-crash-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-drain-crash-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
         engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
@@ -3212,7 +3212,7 @@ mod tests {
     }
     #[test]
     fn cancelling_a_transfer_the_engine_has_not_adopted_stops_it() {
-        let dir = std::env::temp_dir().join(format!("relay-cancel-transfer-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-cancel-transfer-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
         let request = json!({"agentId":"echo","input":"hi"});
@@ -3237,7 +3237,7 @@ mod tests {
     }
     #[test]
     fn a_failed_journal_write_leaves_the_transfer_for_the_next_drain() {
-        let dir = std::env::temp_dir().join(format!("relay-adopt-journal-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-adopt-journal-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
         let request = json!({"agentId":"echo","input":"hi"});
@@ -3255,7 +3255,7 @@ mod tests {
     }
     #[test]
     fn drain_rejects_revoked_and_unknown_submitters_and_marks_ambiguous_transfers() {
-        let dir = std::env::temp_dir().join(format!("relay-intake-reject-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-intake-reject-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![json!({"id":"echo","type":"bogus-test-agent"})], journal, &dir).unwrap();
@@ -3347,7 +3347,7 @@ mod tests {
     #[test]
     fn a_waiter_is_not_told_that_a_held_task_is_unknown_when_its_entry_cannot_be_read() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("relay-unreadable-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-unreadable-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/cat"})], journal, &dir).unwrap();
         engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
@@ -3391,7 +3391,7 @@ mod tests {
     #[test]
     fn team_local_task_records_real_spawned_process_group() {
         use rusqlite::Connection;
-        let dir = std::env::temp_dir()
+        let dir = crate::testing::temp_dir()
             .join(format!("relay-team-exec-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         {
@@ -3454,7 +3454,7 @@ mod tests {
     #[test]
     fn non_team_task_records_no_process_evidence() {
         use rusqlite::Connection;
-        let dir = std::env::temp_dir()
+        let dir = crate::testing::temp_dir()
             .join(format!("relay-non-team-exec-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         {
@@ -3504,7 +3504,7 @@ mod tests {
     }
     #[test]
     fn a_link_without_a_target_resolves_to_the_name_it_gives() {
-        let dir = std::env::temp_dir().join(format!("relay-links-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-links-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let dir = std::fs::canonicalize(dir).unwrap();
         let [dangling, looping] = [("dangling", "nowhere"), ("a", "a/../a")].map(|(name, target)| {

@@ -1099,7 +1099,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn tmp(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("relay-out-{tag}-{}", uuid::Uuid::new_v4()));
+        let p = crate::testing::temp_dir().join(format!("relay-out-{tag}-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&p).unwrap();
         p
     }

@@ -205,7 +205,7 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let root =
-                std::env::temp_dir().join(format!("relay-transition-{}", uuid::Uuid::new_v4()));
+                crate::testing::temp_dir().join(format!("relay-transition-{}", uuid::Uuid::new_v4()));
             let state = root.join("state");
             let update = state.join("update");
             fs::create_dir_all(&update).unwrap();
