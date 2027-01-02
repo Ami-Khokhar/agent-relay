@@ -16,8 +16,7 @@ from earlier_installers import definition
 
 FORWARD = '''#!{python}
 import json, os, socket, sys
-s = socket.socket(socket.AF_UNIX)
-s.connect({control!r})
+s = socket.create_connection({address!r})
 s.sendall(json.dumps({{'args': sys.argv[1:], 'caller': os.getppid()}}).encode() + b'\\n')
 status, output = json.loads(s.makefile('rb').readline())
 sys.stdout.write(output)
@@ -37,7 +36,6 @@ class Services:
         self.folder = root / 'fake-bin'
         self.folder.mkdir(mode=0o700)
         self.folder.chmod(0o700)
-        control = root / 's'
         services = self
 
         class Handler(socketserver.StreamRequestHandler):
@@ -45,13 +43,13 @@ class Services:
                 asked = json.loads(self.rfile.readline())
                 self.wfile.write(json.dumps(services.answer(asked['args'], asked['caller'])).encode() + b'\n')
 
-        server = socketserver.UnixStreamServer(str(control), Handler)
+        server = socketserver.TCPServer(('127.0.0.1', 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         test.addCleanup(server.server_close)
         test.addCleanup(server.shutdown)
         test.addCleanup(lambda: [self.stop(name) for name in list(self.running)])
         for name in ('launchctl', 'systemctl'):
-            self.command(name, FORWARD.format(python=sys.executable, control=str(control)))
+            self.command(name, FORWARD.format(python=sys.executable, address=server.server_address))
         self.command('uname', f'#!/bin/sh\necho {"Darwin" if self.mac else "Linux"}\n')
         (self.folder / 'python3').symlink_to(sys.executable)
 

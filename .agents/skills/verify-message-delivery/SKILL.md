@@ -62,10 +62,10 @@ expires).
 
 ## Coverage record
 
-Last confirmed at commit `09c3a55d` (2027-01-02).
+Last confirmed on 2 January 2027. This shows what changed since then:
 
 ```sh
-git diff 09c3a55d -- rust/src/store.rs rust/relay/src/{artifact_delivery,delivery,team_messages}.rs
+git log -p --since='2027-01-02 12:00 +0530' -- rust/src/store.rs rust/relay/src/{artifact_delivery,delivery,team_messages}.rs
 ```
 
 Covered functions:
@@ -75,9 +75,9 @@ Covered functions:
 - `rust/relay/src/delivery.rs`: `team_items`, `claim_at`, `finish`, `claim_items_in_tx`, `release_leases_that_outlive_the_rollback`
 - `rust/relay/src/team_messages.rs`: `acknowledge`, `route_as`
 
-`python3 scripts/verify.py fast` fails when a listed function is gone. If the diff is empty, the model still describes the code. If it is not, read each
-changed function against the table above. Move the sync commit forward only after
-you confirm the model still describes the new code.
+`python3 scripts/verify.py fast` fails when a listed function is gone. If nothing changed since the
+date, the model still describes the code. If something did, read each changed function against the
+table above. Move the date forward only after you confirm that the model describes the new code.
 
 ## Tell a real bug from a modeling error
 

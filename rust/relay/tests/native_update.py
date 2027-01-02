@@ -91,7 +91,6 @@ class NativeUpdate(unittest.TestCase):
                 fake_bin = root / 'fake-bin'
                 fake_bin.mkdir()
                 fake_bin.chmod(0o700)
-                control = root / 'manager.sock'
                 manager_log, failed_starts, failed_binaries, children = [], [], [], []
                 active, fail_next, interrupt = [None], [False], [False]
                 trigger = root / 'interrupt-apply'
@@ -159,14 +158,14 @@ class NativeUpdate(unittest.TestCase):
                             output = shown(home, SERVICE)
                         self.wfile.write(json.dumps({'status': status, 'output': output}).encode() + b'\n')
 
-                server = socketserver.UnixStreamServer(str(control), Manager)
+                server = socketserver.TCPServer(('127.0.0.1', 0), Manager)
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 manager = fake_bin / ('systemctl' if platform == 'linux' else 'launchctl')
                 manager.write_text(
                     f'#!{sys.executable}\n'
                     'import json, os, signal, socket, sys\n'
-                    f's = socket.socket(socket.AF_UNIX)\ns.connect({str(control)!r})\n'
+                    f's = socket.create_connection({server.server_address!r})\n'
                     "s.sendall(json.dumps({'args': sys.argv[1:]}).encode() + b'\\n')\n"
                     "r = json.loads(s.makefile('rb').readline())\n"
                     f'trigger = {str(trigger)!r}\n'
@@ -453,7 +452,6 @@ class NativeFixture:
         self.fake_bin = root / 'fake-bin'
         self.fake_bin.mkdir()
         self.fake_bin.chmod(0o700)
-        self.control = root / 'manager.sock'
         self.manager_log, self.children = [], []
         self.active = [None]
         self.on_restart = None
@@ -486,14 +484,14 @@ class NativeFixture:
                 else:
                     output = shown(outer.home, SERVICE)
                 self.wfile.write(json.dumps({'status': status, 'output': output}).encode() + b'\n')
-        self.server = socketserver.UnixStreamServer(str(self.control), Manager)
+        self.server = socketserver.TCPServer(('127.0.0.1', 0), Manager)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.manager = self.fake_bin / ('systemctl' if self.platform == 'linux' else 'launchctl')
         self.manager.write_text(
             f'#!{sys.executable}\n'
             'import json, os, signal, socket, sys\n'
-            f's = socket.socket(socket.AF_UNIX)\ns.connect({str(self.control)!r})\n'
+            f's = socket.create_connection({self.server.server_address!r})\n'
             "s.sendall(json.dumps({'args': sys.argv[1:]}).encode() + b'\\n')\n"
             "r = json.loads(s.makefile('rb').readline())\n"
             f'trigger = {str(self.trigger)!r}\n'
