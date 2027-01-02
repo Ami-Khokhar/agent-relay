@@ -12,6 +12,7 @@ to do.
 | Part | Code | Tests in `rust/relay/tests/` |
 |---|---|---|
 | Tasks: queue, states, limits, results | `rust/relay/src/tasks/` | `lifecycle`, `service` |
+| Preferences: how much agents may delegate | `rust/relay/src/preferences/` | `access`, `service` |
 | Agents: adapters, sandbox, pressure of the computer | `rust/relay/src/agents/` | `sandbox`, `device_pressure`, `lifecycle` |
 | Projects and who takes part | `rust/relay/src/projects/` | `projects`, `project_participants` |
 | Questions to the owner, status and page | `rust/relay/src/decisions/`, `rust/relay/src/status.rs`, `rust/relay/src/page.rs`, `rust/relay/src/web/page/` | `decisions`, `status`, `page` |
@@ -23,7 +24,7 @@ to do.
 | Install, rollback, uninstall | `rust/relay/src/install/` | `service_install`. CI runs `real_install` on a throwaway machine |
 | Releases and updates | `rust/relay/src/releases/` | `native_update`, `release_updates`, `update_flow` |
 | Artifacts | `rust/src/`, `rust/relay/src/artifacts/` | `artifact_cli`, and `cargo test --locked --manifest-path rust/Cargo.toml` |
-| Console, doorway, other devices | `rust/relay/src/console/`, `rust/relay/src/doorway/`, `rust/relay/src/devices/` | `console`, `doorway_mcp`, `remote_tasks` |
+| Console, doorway, other devices | `rust/relay/src/console/`, `rust/relay/src/web/console/`, `rust/relay/src/doorway/`, `rust/relay/src/devices/` | `console`, `doorway_mcp`, `remote_tasks` |
 
 The HTTP service itself is `rust/relay/src/service.rs`. `rust/relay/src/stores.rs` names every file
 that holds data.
@@ -57,7 +58,8 @@ the details.
 When something goes wrong here, for you or for another agent, change the code so that it cannot
 happen again. If you cannot, add a check. Write a rule only when neither works.
 
-The block below is shared with other repositories. Do not change it here.
+The block below is shared with other repositories. Do not change it here. Where it says
+`docs/decisions.md`, add a file to `docs/decisions/` instead, as [this page](docs/decisions.md) describes.
 
 <!-- factory-standard:begin -->
 ## The factory standard
