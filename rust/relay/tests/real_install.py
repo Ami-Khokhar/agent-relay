@@ -17,7 +17,7 @@ HOME = Path(REAL['HOME'])
 COMMAND = HOME / '.local/bin/agent-relay'
 SERVICE = 'com.agent-relay.native' if sys.platform == 'darwin' else 'agent-relay-native.service'
 KEPT = [HOME / '.config/agent-relay/token', HOME / '.config/agent-relay/agents.json',
-        HOME / '.local/state/agent-relay-native-service']
+        HOME / '.local/state/agent-relay']
 
 
 def install():
@@ -36,11 +36,20 @@ def service_pid():
     return int(values.get('pid') or values.get('MainPID') or 0)
 
 
+def git(*args):
+    return subprocess.check_output(['git', '-C', str(ROOT), *args], text=True).strip()
+
+
 class RealInstall(unittest.TestCase):
-    def test_install_crash_repeat_and_uninstall(self):
+    def runs(self, commit):
+        shown = ask('diagnose').stdout
+        self.assertIn(f'commit {commit} runs on', shown)
+        self.assertEqual(ask('status').returncode, 0)
+
+    def test_install_crash_update_rollback_and_uninstall(self):
         done = install()
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr[-3000:])
-        commit = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', '--short=12', 'HEAD'], text=True).strip()
+        commit = git('rev-parse', '--short=12', 'HEAD')
         self.assertIn(commit, done.stdout)
         first = service_pid()
         self.assertTrue(first)
@@ -57,6 +66,16 @@ class RealInstall(unittest.TestCase):
         again = install()
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr[-3000:])
         self.assertIn('Nothing was changed', again.stdout)
+
+        git('-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'The next version')
+        updated = in_terminal([ROOT / 'scripts/install-service.sh'], REAL, timeout=900)
+        self.assertEqual(updated.returncode, 0, updated.stdout[-3000:])
+        following = git('rev-parse', '--short=12', 'HEAD')
+        self.runs(following)
+        for expected in (commit, following):
+            returned = in_terminal([COMMAND, 'rollback'], REAL)
+            self.assertEqual(returned.returncode, 0, returned.stdout)
+            self.runs(expected)
 
         removed = in_terminal([COMMAND, 'uninstall'], REAL)
         self.assertEqual(removed.returncode, 0, removed.stdout)

@@ -3173,9 +3173,12 @@ mod tests {
         let write = |tasks: &Path, v: &str| { rusqlite::Connection::open(tasks).unwrap().execute("INSERT INTO w VALUES (?1)", [v]).unwrap(); };
         let migrated = tasks.clone();
         let mut context = typed_yes(&f, fake.clone(), &next, move |_, replaced| if replaced { write(&migrated, "migrated") });
-        let (mut orders, last) = (context.manager, tasks.clone());
+        let (mut orders, last, mut runs) = (context.manager, tasks.clone(), true);
         context.manager = Box::new(move |args| {
-            if fake.borrow().rev == PRIOR && args.iter().any(|arg| arg == "bootout" || arg == "stop") { write(&last, "written until the stop") }
+            if runs && fake.borrow().rev == PRIOR && args.iter().any(|arg| arg == "bootout" || arg == "stop") {
+                write(&last, "written until the stop");
+                runs = false;
+            }
             orders(args)
         });
         let Outcome::RolledBack(reason) = activate_with(context, &id, &f.binding).unwrap() else { panic!("a relay of another shape was accepted") };
