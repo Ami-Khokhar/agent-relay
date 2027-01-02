@@ -164,7 +164,7 @@ fn validate_agent_metadata(
                 .is_ok_and(|ip| ip.to_canonical().is_loopback());
         if url.scheme() == "http" && !loopback {
             return Err(format!(
-                "HTTP agent {id} would send prompts in cleartext to a non-loopback host; use https or set \"allowInsecureHttp\": true"
+                "HTTP agent {id} is not on this computer; use a loopback address such as http://127.0.0.1:9000/run"
             ));
         }
     }
@@ -178,7 +178,7 @@ fn validate_agent_metadata(
     }
     if obj.get("allowInsecureHttp") == Some(&json!(true)) {
         return Err(format!(
-            "agent {id}: allowInsecureHttp is not supported by the native relay, which calls only loopback HTTP adapters"
+            "agent {id}: allowInsecureHttp is not supported, because Relay calls only HTTP adapters on this computer"
         ));
     }
     for field in ["harness", "provider", "model"] {

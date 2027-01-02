@@ -385,8 +385,7 @@ class RegistryParity(unittest.TestCase):
                  {'capabilities': {'a': 1}}, {'capabilities': {'streaming': True}}, {'timeoutMs': 0},
                  {'timeoutMs': True}, {'timeoutMs': '1'}, {'inheritEnv': ['not-a-name']},
                  {'allowedRoots': ['']}, {'cwd': 1}, {'env': {'A': 1}}, {'args': 'x'}, {'delegateTo': [1]},
-                 {'command': 1}, {'id': 'bad id'}, {'url': 'ftp://127.0.0.1', 'command': None},
-                 {'url': 'http://example.invalid', 'command': None}]
+                 {'command': 1}, {'id': 'bad id'}, {'url': 'ftp://127.0.0.1', 'command': None}]
         documents = [{'roles': {'r': role}, 'agents': [{'id': 'a', 'command': 'x', **case}]} for case in cases]
         documents += [{'roles': spec, 'agents': []} for spec in (
             [], {'r': 1}, {'bad id': role}, {'r': {**role, 'extra': 1}}, {'r': {'prompt': 'p'}},
@@ -410,7 +409,10 @@ class RegistryParity(unittest.TestCase):
         self.assertIn(' exited with ', str(refused.exception))
         return str(refused.exception)
 
-    def test_fields_the_native_relay_cannot_honor_are_named(self):
+    def test_an_http_agent_on_another_computer_is_refused(self):
+        self.assertIn('HTTP agent a is not on this computer', self.refusal({'id': 'a', 'url': 'http://example.invalid'}))
+
+    def test_fields_the_relay_cannot_honor_are_named(self):
         for field, value in (('allowInsecureHttp', True), ('surprise', 1)):
             self.assertIn(field, self.refusal({'id': 'a', 'command': 'x', field: value}))
 
