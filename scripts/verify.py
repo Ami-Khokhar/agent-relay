@@ -28,6 +28,7 @@ FUNCTIONS_RE = re.compile(r"^\s*[-|] `([\w/]+\.rs)`\s*[:|](.*)$", re.M)
 ANSWER_RE = re.compile(r"`[45]\d\d (\w+_\w+)`")
 ANSWER_ROW_RE = re.compile(r"^\| [45]\d\d \|([^|]*)\|", re.M)
 SETTING_RE = re.compile(r"\b(?:AGENT_RELAY|A2A_RELAY|AGENT_ARTIFACTS)_[A-Z0-9_]*[A-Z0-9]\b")
+CODE_LINE_RE = re.compile(r"^- Code: (.*)$", re.MULTILINE)
 SKIP_LINK_PREFIXES = ("http://", "https://", "mailto:")
 
 
@@ -39,7 +40,7 @@ def guides(root):
 def documents(root):
     found = [path for place in ("*.md", "rust/*.md", "rust/relay/*.md", "rust/relay/tests/*.md", "docs/**/*.md",
                                 "skills/**/*.md", ".agents/**/*.md") for path in sorted(root.glob(place))]
-    return [path for path in found if path != root / "docs/decisions.md"]
+    return [path for path in found if not path.is_relative_to(root / "docs/decisions/superseded")]
 
 
 def path_exists(root, doc, ref):
@@ -82,6 +83,10 @@ def check_docs(root):
             if f'"{code}"' not in program:
                 errors.append(f"{relative}: no program answers {code}")
         errors += [f"{relative}: no program reads {name}" for name in sorted(set(SETTING_RE.findall(text))) if name not in program]
+    for doc in sorted((root / "docs/decisions").glob("*.md")):
+        for code in TICK_RE.findall("".join(CODE_LINE_RE.findall(doc.read_text(encoding="utf-8")))):
+            if not path_exists(root, root / "AGENTS.md", code):
+                errors.append(f"{doc.relative_to(root).as_posix()}: missing path {code}")
     for doc in guides(root):
         relative = doc.relative_to(root).as_posix()
         text = doc.read_text(encoding="utf-8")

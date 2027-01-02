@@ -1,6 +1,6 @@
 # Remote MCP access for cloud agents
 
-Status: historical design, not deployment instructions. Relay has no public entrance ([D148](decisions.md#relay-has-no-public-entrance)). #544 keeps the goal. The communication question in #446 is separate.
+Status: historical design, not deployment instructions. Relay has no public entrance ([D148](decisions/relay-has-no-public-entrance.md)). #544 keeps the goal. The communication question in #446 is separate.
 
 ## Goal
 

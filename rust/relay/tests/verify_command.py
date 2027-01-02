@@ -119,16 +119,19 @@ class Documents(unittest.TestCase):
     def problems(self, **documents):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            (root / 'rust/relay/src').mkdir(parents=True)
+            (root / 'rust/relay/src/messages').mkdir(parents=True)
+            (root / 'rust/relay/src/service.rs').touch()
             (root / 'rust/relay/src/messages/delivery.rs').write_text('pub(crate) fn claim(id: &str) -> [&str; 2] { ["queue_full", "unknown_task"] }\n')
+            places = {'AGENTS': 'AGENTS.md', 'skill': '.agents/skills/check-it/SKILL.md', 'decision': 'docs/decisions/keep-it.md',
+                      'replaced': 'docs/decisions/superseded/keep-it.md'}
             for name, text in {'AGENTS': 'ok\n', **documents}.items():
-                path = root / {'AGENTS': 'AGENTS.md', 'skill': '.agents/skills/check-it/SKILL.md'}[name]
+                path = root / places[name]
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text)
             return load_verify().check_docs(root)
 
     def test_a_missing_file_a_missing_link_and_a_missing_function_are_named_with_their_document(self):
-        self.assertEqual(self.problems(skill='Read `rust/relay/src/messages/delivery.rs` and `delivery.rs`.\n'
+        self.assertEqual(self.problems(skill='Read `rust/relay/src/messages/delivery.rs` and `service.rs`.\n'
                                              '- `rust/relay/src/messages/delivery.rs`: `claim`, `a value`\n'), [])
         self.assertEqual(self.problems(AGENTS='See [gone](docs/gone.md), [out](../out.md) and `rust/relay/src/gone.rs`.\n'), [
             'AGENTS.md: missing link target docs/gone.md', 'AGENTS.md: link escapes the repository: ../out.md',
@@ -136,6 +139,11 @@ class Documents(unittest.TestCase):
         for listed in ('- `rust/relay/src/messages/delivery.rs`: `claim`, `renamed`\n', '| `rust/relay/src/messages/delivery.rs` | `renamed` |\n'):
             self.assertEqual(self.problems(skill=listed), [
                 '.agents/skills/check-it/SKILL.md: no function renamed in rust/relay/src/messages/delivery.rs'])
+
+    def test_a_decision_names_code_that_exists_until_another_one_replaces_it(self):
+        named = '# Keep it\n\n- Status: accepted\n- Code: `rust/relay/src/%s`\n'
+        self.assertEqual(self.problems(decision=named % 'messages/', replaced=named % 'gone.rs'), [])
+        self.assertEqual(self.problems(decision=named % 'gone.rs'), ['docs/decisions/keep-it.md: missing path rust/relay/src/gone.rs'])
 
     def test_an_error_code_or_a_setting_that_no_program_knows_is_named(self):
         text = 'A full store answers `429 queue_full`.\n\n| Status | `error` |\n| --- | --- |\n| 404 | `unknown_task`, `{}` |\n'

@@ -552,7 +552,7 @@ Workflows: `queued`, `running`, `completed`, `failed`, `cancelled`. Workflow ste
 | 413 | `command_input_too_large`, `role_input_too_large` (and body-too-large) | Input plus a role's instructions, or the body, exceeds a limit. |
 | 429 | `delegation_budget_exhausted` | The root task's tree already created `AGENT_RELAY_MAX_DELEGATED_TASKS` tasks. |
 | 500 | `request_failed` | Unexpected server error (includes `message`). |
-| 503 | `agent_not_launchable` | A new direct task targeted the still-current local worker entry with a known blocked command or effective cwd. Includes a blocked `launchability` object. No task is created; an otherwise valid idempotent replay takes precedence. Admission checks run outside the shared lock and may become stale; dispatch repeats the check before actual process startup. |
+| 503 | `agent_not_launchable` | A new direct task targeted the still-current local worker entry with a known blocked command or effective cwd. Includes a blocked `launchability` object. No task is created; an otherwise valid idempotent replay takes precedence. Admission checks run outside the shared lock and may become stale. The start of the process is the final check: when it fails, the task ends as `failed` and names the reason. |
 | 429 | `queue_full` | The store is full of tasks that are not finished. |
 | 503 | `workflow_capacity_reached`, `device_pressure` | 100 runs are unfinished (submissions and resumes alike); or a workflow submission while the host verdict is at or above the relay's admitBelow line, with the reading attached. |
 

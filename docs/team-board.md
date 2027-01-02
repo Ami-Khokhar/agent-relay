@@ -2,7 +2,7 @@
 
 The team board is a local coordination surface for a lead and configured Relay workers. The lead stays in the existing Claude Code, Codex, or other harness conversation. The board records the run, assignments, discussions, execution attempts, questions, and artifacts; it does not replace that conversation or provide a live agent transcript.
 
-Run `agent-relay open` and follow the link Team board. The page is served by the Relay process and uses the session of that tab ([D160](decisions.md)). The board is a read-only view; use MCP or the HTTP API to change run records and dispatch work.
+Run `agent-relay open` and follow the link Team board. The page is served by the Relay process and uses the session of that tab ([D160](decisions/a-page-session-reads-the-status-and-the-teams-answers-questions-and-does-nothing.md)). The board is a read-only view; use MCP or the HTTP API to change run records and dispatch work.
 
 ## Form a team
 
@@ -62,7 +62,7 @@ the registry or owner token configuration, then submit a new request ID if neede
 
 **Trusted local workers only:** A sibling process sharing the same OS user is not isolated from other task configs by `0600`, and the current sandbox has no per-task config read boundary. Team tokens are scoped API authorities, not a substitute for OS isolation. Before running mutually untrusted or cloud-triggered workers in this channel, isolate their identities/credential storage, prove on the target OS that one worker can read only its own credential while retaining the existing write denies, and verify the two-worker exchange under that boundary.
 
-Questions for the owner are routed through the lead. The lead asks with the MCP tool `request_decision` and its `teamId`, and records an answer that the owner gives in the chat with `settle_decision`. Relay delivers the answer in its exact words to the lead's inbox and starts nobody. Relay brings it to a worker only when the lead replies to that worker's request. A closed run still takes the answer. These questions are in the same list as those of workers without a team, so the owner can also answer with `agent-relay answer` ([D156](decisions.md)). Independent work can continue while a decision is pending if it does not depend on that decision.
+Questions for the owner are routed through the lead. The lead asks with the MCP tool `request_decision` and its `teamId`, and records an answer that the owner gives in the chat with `settle_decision`. Relay delivers the answer in its exact words to the lead's inbox and starts nobody. Relay brings it to a worker only when the lead replies to that worker's request. A closed run still takes the answer. These questions are in the same list as those of workers without a team, so the owner can also answer with `agent-relay answer` ([D156](decisions/one-list-holds-every-question-to-the-owner-and-the-first-answer-counts.md)). Independent work can continue while a decision is pending if it does not depend on that decision.
 
 ## Board and HTTP reference
 

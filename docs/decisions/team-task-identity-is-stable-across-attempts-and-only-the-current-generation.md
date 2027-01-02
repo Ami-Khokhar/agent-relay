@@ -1,0 +1,11 @@
+# Team task identity is stable across attempts, and only the current generation commits
+
+- Status: accepted
+- Code: `docs/team-recovery.md`
+- Number until January 2027: D120
+
+**Context:** Work order 02B (#855) needs recovery, checkpoints, snapshots and lead-replacement notices (#879–#882) built on one foundation. Before #878 the native relay had no durable way to say which attempt was authorized after a retry or handoff, outcome was conflated with lifecycle status, and a late result from an old attempt could overwrite a successor because commit paths were bare updates. A lost connection also looked indistinguishable from a confirmed failure.
+
+**Decision:** The assignment id stays the task id across retry, handoff, resume and lead replacement; subscriptions, dependencies and lineage are never renamed or copied. Each attempt gets a distinct id, its worker, an `authorization_generation` (prior + 1 per successor), a `replaces_attempt_id` link protected by a unique partial index, and an `outcome` separate from `status`: `pending`, `succeeded`, `confirmed_failure` (explicit refusal or confirmed failure only), `uncertain` (`submission_unknown`, interrupted or timed out with no confirmed exit), and `cancelled`. Creating a successor (`team_recovery::create_successor`, and the resume path in `prepare_inner`) marks the prior attempt superseded in the same IMMEDIATE transaction, so exactly one attempt is authorized. Every commit of an attempt outcome goes through the atomic compare-and-set in `team_dispatch::persist_with_generation` (and the matching guard in `team_recovery::recover`), which rejects superseded or stale-generation attempts with zero rows changed and no event. Attempt history is never copied into new prompt/result records. Old rows migrate additively in `team_db::open_write`: worker from the assignment participant where possible, generation 1, outcome derived from status.
+
+**Consequence:** Downstream 02B work supersedes uncertain attempts through `create_successor` instead of inventing new tasks or dispatching duplicates, and must route any new outcome commit through the same CAS. An uncertain outcome never proves a remote process stopped, and local authorization revocation is never reported as remote termination. The full state machine, schema and migration are in `docs/team-recovery.md`.
