@@ -775,8 +775,7 @@ pub fn route(
                 .parse::<u64>()
                 .is_ok_and(|n| (1..=max_wait).contains(&n))
             {
-                let message = format!("waitMs must be an integer from 1 to {max_wait}; GET /v1/tasks/:id?waitMs= waits on an existing task");
-                return (400, err("invalid_wait", &message));
+                return crate::engine::invalid_wait();
             }
         }
         if let Some(id) = query.get("step") {

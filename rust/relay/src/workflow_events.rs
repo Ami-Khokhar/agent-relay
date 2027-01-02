@@ -147,12 +147,7 @@ pub(crate) fn route(query: &BTreeMap<String, String>) -> (u16, Value) {
     let wait = match get("waitMs").map(str::parse::<u64>) {
         None => 0,
         Some(Ok(ms)) if (1..=max_wait).contains(&ms) => ms,
-        Some(_) => {
-            return (
-                400,
-                json!({"error":"invalid_wait","message":format!("waitMs must be an integer from 1 to {max_wait}; GET /v1/tasks/:id?waitMs= waits on an existing task")}),
-            )
-        }
+        Some(_) => return crate::engine::invalid_wait(),
     };
     let events = wait_events(session, after, Duration::from_millis(wait));
     (200, json!({"events":events}))

@@ -204,6 +204,10 @@ pub(crate) fn max_wait_setting() -> Result<u64, String> {
 pub(crate) fn max_wait_ms() -> u64 {
     max_wait_setting().unwrap_or(600_000)
 }
+pub(crate) fn invalid_wait() -> (u16, Value) {
+    let message = format!("waitMs must be an integer from 1 to {}; GET /v1/tasks/:id?waitMs= waits on an existing task", max_wait_ms());
+    (400, json!({"error":"invalid_wait","message":message}))
+}
 pub(crate) fn max_command_input() -> u64 {
     limit(
         "AGENT_RELAY_MAX_COMMAND_INPUT_BYTES",
@@ -2012,7 +2016,7 @@ impl Engine {
             request.as_object_mut().unwrap().remove("waitMs");
             if let Some(v) = body.get("waitMs") {
                 if v.as_u64().filter(|n| (1..=max_wait_ms()).contains(n)).is_none() {
-                    return (400, json!({"error":"invalid_wait"}));
+                    return invalid_wait();
                 }
             }
             let takes_parent_project = worker_id.is_some() && cwd.is_none();
@@ -2419,7 +2423,7 @@ impl Engine {
                         .filter(|n| (1..=max_wait_ms()).contains(n))
                         .is_none()
                 }) {
-                    return (400, json!({"error":"invalid_wait"}));
+                    return invalid_wait();
                 }
                 if let Some(ms) = query.get("waitMs").and_then(|v| v.parse::<u64>().ok()) {
                     s = self.wait_for_end(s, id, ms);

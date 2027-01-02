@@ -287,7 +287,13 @@ class Submitting(RelayCase):
             with self.subTest(body=body):
                 status, answer = relay.request('POST', '/v1/tasks', body)
                 self.assertEqual((status, answer['error']), (400, code))
+                if code == 'invalid_wait':
+                    self.assertIn('from 1 to 2000', answer['message'])
         self.assertEqual(relay.request('GET', '/v1/tasks')[1]['tasks'], [])
+        task = relay.submit(agentId='echo', input='x')[1]['id']
+        status, answer = relay.request('GET', f'/v1/tasks/{task}?waitMs=2001')
+        self.assertEqual((status, answer['error']), (400, 'invalid_wait'))
+        self.assertIn('from 1 to 2000', answer['message'])
 
     def test_a_wait_says_when_it_ended_before_the_task(self):
         gate = self.folder / 'gate'
