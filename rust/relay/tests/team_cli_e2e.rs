@@ -1,11 +1,11 @@
 //! A dispatched shell worker without MCP uses the freshly built team CLI.
 mod ending;
+mod ports;
 
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
-    net::TcpListener,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -131,11 +131,7 @@ impl Relay {
         agents.push(json!({"id":"quick","type":"command","command":"/bin/echo","cwd":root,
             "readOnly":{"args":["--read-only"]}}));
         fs::write(root.join("agents.json"), json!({"agents":agents}).to_string()).unwrap();
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = ports::free_port();
         let mut relay = Self {
             child: Self::serve(&root, port),
             root,

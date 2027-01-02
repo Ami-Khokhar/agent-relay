@@ -1,7 +1,8 @@
 mod ending;
+mod ports;
 
 use serde_json::{json, Value};
-use std::{fs, io::{Read, Write}, net::TcpListener, os::unix::fs::PermissionsExt, path::{Path, PathBuf}, process::{Child, Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use std::{fs, io::{Read, Write}, os::unix::fs::PermissionsExt, path::{Path, PathBuf}, process::{Child, Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 const TOKEN: &str = "readiness-test-token-860";
 struct Server { child: Child, dir: PathBuf, port: u16 }
 impl Drop for Server {
@@ -45,7 +46,7 @@ fn make_dir() -> PathBuf {
     fs::canonicalize(&dir).unwrap()
 }
 fn start(dir: PathBuf, agents_body: &Value) -> Server {
-    let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let port = ports::free_port();
     fs::create_dir_all(dir.join("state")).unwrap();
     let agents = dir.join("agents.json");
     fs::write(&agents, agents_body.to_string()).unwrap();

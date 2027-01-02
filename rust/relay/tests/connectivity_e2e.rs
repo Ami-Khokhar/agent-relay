@@ -3,6 +3,7 @@
 //! continuations and C6 diagnostics against a single daemon, generated
 //! registry, fake harnesses, fake stdio workers and a delayed HTTP fixture.
 mod ending;
+mod ports;
 
 use serde_json::{json, Value};
 use std::{
@@ -154,7 +155,7 @@ impl Drop for Server {
     }
 }
 fn start_server(root: &Path, registry: &Path) -> Server {
-    let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let port = ports::free_port();
     fs::create_dir_all(root.join("state")).unwrap();
     let log = root.join("server.log");
     let log_file = fs::OpenOptions::new().create(true).write(true).truncate(true).open(&log).unwrap();

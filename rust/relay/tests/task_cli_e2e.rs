@@ -2,12 +2,13 @@
 //! (preview, submit with --wait-ms 0, immediate status with --wait-ms 0,
 //! bounded wait with --save-output, and explicit truncation reporting).
 mod ending;
+mod ports;
 
 use serde_json::{json, Value};
 use std::{
     fs,
     io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -35,7 +36,7 @@ impl Drop for Server {
 }
 
 fn start_server(root: &Path, registry: &Path) -> Server {
-    let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let port = ports::free_port();
     fs::create_dir_all(root.join("state")).unwrap();
     let log = root.join("server.log");
     let log_file = fs::OpenOptions::new().create(true).write(true).truncate(true).open(&log).unwrap();

@@ -1,10 +1,10 @@
 mod ending;
+mod ports;
 
 use serde_json::{json, Value};
 use std::{
     fs,
     io::{Read, Write},
-    net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -85,7 +85,7 @@ fn http_json(port: u16, method: &str, path: &str, token: Option<&str>, body: &st
 }
 
 fn start() -> Server {
-    let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let port = ports::free_port();
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().subsec_nanos();
     let dir = std::env::temp_dir().join(format!("relay-agent-identity-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
