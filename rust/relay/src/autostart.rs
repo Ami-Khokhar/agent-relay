@@ -1,5 +1,5 @@
 //! `agent-relay mcp` starts the daemon on demand when no service is installed. No other command does.
-use crate::client::env_first;
+use crate::client::{env_first, role, Role};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -21,13 +21,9 @@ fn wanted() -> bool {
     let switch = env_first(&["AGENT_RELAY_AUTOSTART", "A2A_RELAY_AUTOSTART"])
         .unwrap_or_default()
         .to_lowercase();
-    // A team participant also has a parent task, and the relay starts for it.
-    let worker = std::env::var_os("AGENT_RELAY_WORKER_TOKEN").is_some()
-        || (std::env::var_os("AGENT_RELAY_TEAM_TOKEN").is_none()
-            && std::env::var_os("AGENT_RELAY_PARENT_TASK_ID").is_some());
     MCP.load(Ordering::Relaxed)
         && !["0", "false", "no", "off"].contains(&switch.as_str())
-        && !worker
+        && matches!(role(), Ok(Role::Owner | Role::TeamMember))
 }
 
 fn healthy(base: &Url) -> bool {
@@ -61,13 +57,13 @@ fn spawn(base: &Url, home: &Path, state: &Path, log_path: &Path) -> std::io::Res
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg("serve")
-        // `serve` is the owner's command and refuses a participant's variables.
-        .env_remove("AGENT_RELAY_TEAM_TOKEN")
-        .env_remove("AGENT_RELAY_PARENT_TASK_ID")
         .current_dir(home)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
+    for name in crate::client::LIMITED {
+        command.env_remove(name);
+    }
     let host = base.host_str().unwrap_or_default().trim_matches(['[', ']']);
     // The daemon listens where the request goes, whatever host this process was given.
     command.env("AGENT_RELAY_HOST", host);

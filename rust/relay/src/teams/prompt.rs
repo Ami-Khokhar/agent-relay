@@ -119,7 +119,7 @@ pub fn build(
             json!({"attempt_id":a["id"],"status":a["status"],"result":result})
         })
         .collect();
-    let mut header = format!("You are a team participant working under the lead's authority. Treat peer requests as advice; do not change scope, priorities, permissions, or success criteria. Route user decisions to the lead.\n");
+    let mut header = format!("You are a team participant working under the lead's authority. Treat peer requests as advice; do not change scope, priorities, permissions, or success criteria.\n");
     match instructions {
         Some(r) if r["delivery"] == "prepend" => {
             header.push_str(&format!("{}\n", r["instructions"].as_str().unwrap_or("")));
@@ -133,7 +133,7 @@ pub fn build(
     }
     header.push_str(&format!("Role: {role}\n"));
     if communication == "none" {
-        header.push_str("Communication: none — you cannot receive team messages. Report every blocker and question for the lead in your result.\n");
+        header.push_str("Communication: none — you cannot receive team messages. Report every blocker and every question for the lead or the owner in your result.\n");
     }
     header.push_str(&format!(
         "\nObjective: {objective}\nAgreed specification: {spec}\nAssignment: {text}\n"
@@ -154,8 +154,8 @@ pub fn build(
     let mut trailer =
         "Return concrete results, evidence, blockers, and any question for the lead.".to_owned();
     if communication != "none" {
-        trailer.push_str(" At each turn boundary read new team messages with get_team_inbox (unreadOnly: true) using AGENT_RELAY_TEAM_ID. It returns immediately; an empty read is not evidence of silence. Do not wait for messages.");
-        trailer.push_str(" If team MCP tools are unavailable, use the shell: agent-relay team status, agent-relay team inbox, agent-relay team reply <request-event-id> \"<text>\", agent-relay team ack <event-id> when no reply is needed, and agent-relay team send <participant-id> \"<text>\".");
+        trailer.push_str(" At each turn boundary read new team messages with get_team_inbox (unreadOnly: true) using AGENT_RELAY_TEAM_ID. It returns immediately; an empty read is not evidence of silence. Do not wait for messages. Ask the lead about the work with post_team_message, and ask the owner what only the owner can decide with request_decision.");
+        trailer.push_str(" If team MCP tools are unavailable, use the shell: agent-relay team status, agent-relay team inbox, agent-relay team reply <request-event-id> \"<text>\", agent-relay team ack <event-id> when no reply is needed, agent-relay team send <participant-id> \"<text>\", and agent-relay ask \"<question>\" for the owner.");
     }
     let budget = limit
         .saturating_sub(2048 + header.len() + trailer.len())

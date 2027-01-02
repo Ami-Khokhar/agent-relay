@@ -164,11 +164,13 @@ exit code 1. Workers and team participants do not receive this answer.
 
 An agent that needs you to decide something asks with the MCP tool `request_decision`, or with
 `agent-relay ask "Question?" -o yes -o no` in a shell, where `--wait` waits for the answer and
-prints it. In a team, a worker asks its lead, and the lead asks you. You answer with
-`agent-relay answer ID "your answer"`, also when the agent, its team or Relay has stopped in
-the meantime. The choices are only an offer: your words count, and the first answer stays.
-When you answer in a chat instead, the agent there records your exact words with
-`settle_decision`, and Relay shows them as reported by that agent. A worker cannot do this. In
+prints it. In a team, each member can do this too, and its lead gets a copy of the answer. You
+answer with `agent-relay answer ID "your answer"`, also when the agent, its team or Relay has
+stopped in the meantime. The choices are only an offer: your words count, and the first answer
+stays. When you answer in a chat instead, the agent there records your exact words with
+`settle_decision`, and Relay shows them as reported by that agent. An agent that you added to
+the [project](#add-an-agent-to-a-project) can do this for the questions of its project, with or
+without a lead. An agent that Relay started, for a task or in a team, cannot. In
 Codex, Relay knows a worker only by the `env_vars` line of the registration below. In a worker,
 `agent-relay status` shows the open questions and the 20 newest answers of its project, so the
 next worker knows what you decided.
@@ -204,11 +206,11 @@ claude mcp add --scope user agent-relay \
 [mcp_servers.agent-relay]
 command = "/absolute/home/.local/bin/agent-relay"
 args = ["mcp"]
-env_vars = ["AGENT_RELAY_URL", "AGENT_RELAY_WORKER_TOKEN", "AGENT_RELAY_PARENT_TASK_ID", "AGENT_RELAY_TEAM_TOKEN"]
+env_vars = ["AGENT_RELAY_URL", "AGENT_RELAY_WORKER_TOKEN", "AGENT_RELAY_PARENT_TASK_ID", "AGENT_RELAY_TEAM_TOKEN", "AGENT_RELAY_PROJECT_TOKEN"]
 env = { A2A_RELAY_URL = "http://127.0.0.1:43124" }
 ```
 
-Codex gives this server no variable of Relay that `env_vars` does not name. Without that line, a worker that Relay starts in Codex gets your tools and can answer your questions. An update does not change `~/.codex/config.toml`, so add the line to a registration from before.
+Codex gives this server no variable of Relay that `env_vars` does not name. Without that line, a worker that Relay starts in Codex gets your tools and can answer your questions. The same happens to an agent of a [project](#add-an-agent-to-a-project) when the line does not name `AGENT_RELAY_PROJECT_TOKEN`. An update does not change `~/.codex/config.toml`, so compare the line of a registration from before with this one: it needs all five names.
 
 ```json
 // omp: ~/.omp/agent/mcp.json
@@ -229,6 +231,22 @@ Codex gives this server no variable of Relay that `env_vars` does not name. With
 The local stdio MCP server also serves the bundled Relay playbook to compatible clients by default. Set `AGENT_RELAY_MCP_SKILLS=0` to disable skill methods. Existing MCP tools and the local `--install-skill` workflow still work. See [Skills over MCP](docs/mcp-skills.md).
 
 The [installed services](#install-on-macos-or-linux) start again at login. The relay and the artifact service (API on 43126, artifact content on 43127) write their logs to `relay.log` and `artifacts.log` in the state folder. If `~/.local/bin` is not on your `PATH` (the macOS default), the installer prints the `export PATH="$HOME/.local/bin:$PATH"` line to add. In one call, `agent-relay info` prints the relay URL, the artifact release page and the token path. Register the MCP server separately with the commands above.
+
+### Add an agent to a project
+
+An agent that you start yourself, without your token, can take part in one project. It asks you, records what you answer in its chat, and sees the questions and decisions of this project. The first command shows the IDs of your projects. The second one prints a credential once.
+
+```bash
+AUTH="authorization: Bearer $(cat ~/.config/agent-relay/token)"
+curl -sS -H "$AUTH" http://127.0.0.1:43124/v1/projects
+curl -sS -H "$AUTH" http://127.0.0.1:43124/v1/projects/PROJECT_ID/participants -d '{"participantId":"reviewer"}'
+```
+
+Start the agent with this credential in `AGENT_RELAY_PROJECT_TOKEN`, for example `AGENT_RELAY_PROJECT_TOKEN=project_... claude`. Relay then offers it two tools, `request_decision` and `settle_decision`, and your own commands refuse. This takes the credential away again:
+
+```bash
+curl -sS -H "$AUTH" -X DELETE http://127.0.0.1:43124/v1/projects/PROJECT_ID/participants/reviewer
+```
 
 ### Choose delegation preferences
 
@@ -449,7 +467,7 @@ The sandboxed agent runs as the relay's OS user, so a write block alone would no
 - The git lookup fails closed. The relay first looks for a sign of a repository at or above the real path of the `cwd`: a `.git` file or directory, or a directory that looks like a git directory the way git checks it, with a `HEAD` file and `objects` and `refs` directories (a bare repository has no `.git`). If there is none, the `cwd` is outside any repository: git is not run, and the task runs with the `cwd` protected. If there is one, git must answer. When git is missing or cannot start, takes longer than five seconds or the time the task has left, exits non-zero (for example because it does not trust the repository's owner), or prints something that is not a directory, the task does not run with less protection. A directory that only looks like a git directory, and that git does not accept, is refused the same way. The task ends `failed` at dispatch with an error that starts `read_only_git_unknown:` and names the place where git metadata was expected and git's message. It is a failed task and not a `400`, because the lookup runs when the sandbox is built, after the task was accepted, so it describes the repository at the moment the agent would start. Fix git for that directory, or submit without `readOnly`.
 - Renaming or deleting any directory above a protected tree, the `cwd`, each of the `allowedRoots` and each git directory. Without this rule an agent with the `cwd` `/tmp/review/tree` could rename `/tmp/review` and write through the new path, which no rule on `/tmp/review/tree` matches. Writes beside a protected tree, inside such a directory, stay allowed.
 - Reading, changing or deleting the relay's token file (the `AGENT_RELAY_TOKEN_FILE` path, default `~/.config/agent-relay/token`), and renaming it or any directory above it, so the file cannot be moved to a name the read block does not cover. The token's ancestors follow the same rule as the protected trees above.
-- Connecting to the relay's own TCP port, on `127.0.0.1`, `::1` or any other address, so an ordinary read-only task cannot call the relay API. A team task carrying a communicable participant capability is the one exception: it may reach the port to read its own filtered team view, use team messages, read its inbox, and acknowledge, while the read-only token scope keeps assignments, phase, dispatch, close/reopen, questions, summary, artifacts, history, other participants' records, and the legacy task and workflow APIs out of reach. All file and git write denials stay in force, including for that team task.
+- Connecting to the relay's own TCP port, on `127.0.0.1`, `::1` or any other address, so an ordinary read-only task cannot call the relay API. A team task carrying a communicable participant capability is the one exception: it may reach the port to read its own filtered team view, use team messages, read its inbox, acknowledge, ask the owner, and read the questions of its team and project, while the token scope keeps assignments, phase, dispatch, close/reopen, summary, artifacts, history, other participants' records, and the legacy task and workflow APIs out of reach. All file and git write denials stay in force, including for that team task.
 - The environment variables `AGENT_RELAY_TOKEN` and `A2A_RELAY_TOKEN`: a sandboxed task never receives them, even when `inheritEnv` or `env` lists them for the agent's ordinary runs.
 
 It does not block these:

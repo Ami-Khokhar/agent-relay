@@ -416,7 +416,7 @@ class StatusTest(unittest.TestCase):
                                                   'io.modelcontextprotocol/clientCapabilities': {}}})
         texts = {}
         for role, env in (('owner', {}), ('worker', {'AGENT_RELAY_WORKER_TOKEN': 'w', 'AGENT_RELAY_PARENT_TASK_ID': 't'}),
-                          ('team', {'AGENT_RELAY_TEAM_TOKEN': 't'})):
+                          ('team', {'AGENT_RELAY_TEAM_TOKEN': 't'}), ('project', {'AGENT_RELAY_PROJECT_TOKEN': 'p'})):
             first, modern = (reply['result']['instructions'] for reply in self.mcp(begin, discover, **env))
             self.assertEqual(first, modern)
             self.assertLessEqual(first.count('. ') + 1, 4)
@@ -430,7 +430,7 @@ class StatusTest(unittest.TestCase):
         self.assertIn('get_team_inbox', texts['team'])
         advice = {role: next(line for line in text.split('. ') if 'only the owner can decide' in line) for role, text in texts.items()}
         for role, how in (('owner', ('request_decision', 'teamId', 'settle_decision')), ('worker', ('request_decision', 'agent-relay status')),
-                          ('team', ('your lead', 'post_team_message', 'requestKind question'))):
+                          ('team', ('your lead', 'post_team_message', 'requestKind question', 'request_decision')), ('project', ('request_decision',))):
             for word in how:
                 self.assertIn(word, advice[role])
 

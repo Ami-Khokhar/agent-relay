@@ -445,8 +445,9 @@ fn an_answer_reaches_the_inbox_of_the_lead_that_asked_in_its_exact_words() {
     assert_eq!(relay.api("POST", &answer, OWNER, Some(json!({"answer":" \n"}))).0, 400);
     relay.ok("POST", &answer, Some(json!({"answer":EXACT})));
 
-    let (status, repeated) = relay.api("POST", &answer, OWNER, Some(json!({"answer":EXACT})));
-    assert_eq!((status, &repeated["error"]), (409, &json!("question_resolved")));
+    relay.ok("POST", &answer, Some(json!({"answer":EXACT})));
+    let (status, second) = relay.api("POST", &answer, OWNER, Some(json!({"answer":"Windows too"})));
+    assert_eq!((status, &second["error"]), (409, &json!("question_resolved")));
     let unread = relay.unread(&team, OWNER);
     assert_eq!(unread.len(), 1, "{unread:?}");
     assert_eq!(unread[0]["kind"], "user_answer");

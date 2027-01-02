@@ -216,14 +216,7 @@ pub fn tasks_sql(
 }
 
 pub fn query(kind: &str, filters: &BTreeMap<String, String>) -> Result<Value, String> {
-    if [
-        "AGENT_RELAY_WORKER_TOKEN",
-        "AGENT_RELAY_TEAM_TOKEN",
-        "AGENT_RELAY_PARENT_TASK_ID",
-    ]
-    .iter()
-    .any(|k| std::env::var_os(k).is_some())
-    {
+    if !crate::client::is_owner() {
         return Err("history unavailable in worker or team context".into());
     }
     if kind != "tasks" && kind != "usage" {

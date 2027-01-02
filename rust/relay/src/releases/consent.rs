@@ -169,20 +169,6 @@ fn check_answers(
     }
     Ok(())
 }
-/// Pure worker-context gate for verified approval: any worker, team or
-/// parent-task environment refuses. Pure so tests need no env mutation.
-pub(crate) fn approval_context_allowed(has_worker: bool, has_team: bool, has_parent: bool) -> bool {
-    !has_worker && !has_team && !has_parent
-}
-
-fn worker_context_present() -> bool {
-    !approval_context_allowed(
-        std::env::var_os("AGENT_RELAY_WORKER_TOKEN").is_some(),
-        std::env::var_os("AGENT_RELAY_TEAM_TOKEN").is_some(),
-        std::env::var_os("AGENT_RELAY_PARENT_TASK_ID").is_some(),
-    )
-}
-
 /// Typed-answer core for verified-release approval (CLI surface). Reuses
 /// the strict `check_answers` semantics: exact version, exact 40-hex
 /// commit, exact `approve`; no extra whitespace is trimmed.
@@ -195,7 +181,7 @@ pub(crate) fn approve_verified_typed(
     typed_confirm: &str,
     now: i64,
 ) -> Result<crate::releases::notices::Approval, String> {
-    if worker_context_present() {
+    if !crate::client::is_owner() {
         return Err("approval is available only to the relay owner".into());
     }
     check_answers(&cand.version, &cand.commit, typed_version, typed_commit, typed_confirm)?;
@@ -208,7 +194,7 @@ pub(crate) fn approve_verified_typed(
 /// identity, reads the three typed answers, records consent. Nothing is
 /// downloaded or installed here.
 pub(crate) fn approve_release(state: &Path, installation: &str, cand: &crate::releases::notices::Candidate, now: i64) -> Result<crate::releases::notices::Approval, String> {
-    if worker_context_present() {
+    if !crate::client::is_owner() {
         return Err("approval is available only to the relay owner".into());
     }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -254,12 +240,8 @@ mod tests {
     }
 
     #[test]
-    fn typed_approval_requires_exact_answers_and_owner_context() {
+    fn typed_approval_requires_exact_answers() {
         use crate::releases::notices::{store_candidate, Candidate};
-        assert!(approval_context_allowed(false, false, false));
-        assert!(!approval_context_allowed(true, false, false));
-        assert!(!approval_context_allowed(false, true, false));
-        assert!(!approval_context_allowed(false, false, true));
         let state = crate::testing::temp_dir().join(format!("relay-notices-consent-{}", random_hex().unwrap()));
         let state = fs::canonicalize(state.parent().unwrap()).unwrap().join(state.file_name().unwrap());
         let cand = Candidate {

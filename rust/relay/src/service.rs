@@ -1255,10 +1255,7 @@ fn route_api(
     } else if path.starts_with("/v1/page/") {
         crate::page::route(method, path, &body, is_owner)
     } else if path == "/v1/decisions" || path.starts_with("/v1/decisions/") {
-        match decision_caller(auth, is_owner, context) {
-            Some(caller) => crate::decisions::route(engine, method, path, query, &body, &caller),
-            None => (401, json!({"error":"unauthorized"})),
-        }
+        crate::decisions::route(engine, method, path, query, &body, &|| decision_caller(auth, is_owner, context))
     } else if path == "/v1/output-references" || path.starts_with("/v1/output-references/") {
         route_output_references(method, path, query, &body, auth, is_owner, engine)
     } else if path == "/v1/teams" || path.starts_with("/v1/teams/") {
@@ -1384,7 +1381,11 @@ fn decision_caller(auth: Option<&str>, is_owner: bool, context: &TeamContext<'_>
     });
     worker.or_else(|| {
         let (run, participant) = context.team_auth.lock().unwrap().authenticate(token).or_else(|| engine.team_scope(token))?;
-        Some(Caller::Member { run, participant })
+        Some(Caller::TeamMember { run, participant })
+    })
+    .or_else(|| {
+        let (project, participant) = crate::projects::participants::member(&engine.state_dir, token)?;
+        Some(Caller::ProjectMember { project, participant })
     })
 }
 

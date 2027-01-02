@@ -47,6 +47,7 @@ fn in_tx(db: &Connection, body: impl FnOnce() -> Result<(u16, Value), (u16, Valu
 fn project_exists(state: &Path, id: &str) -> bool {
     valid_segment(id) && crate::projects::route("GET", &format!("/v1/projects/{id}"), &json!({}), true, state).0 == 200
 }
+pub(crate) fn member(state: &Path, token: &str) -> Option<(String, String)> { token_scope(&open_read(state)?, token) }
 fn token_scope(db: &Connection, token: &str) -> Option<(String, String)> {
     if !table_exists(db, "project_credentials") || !table_exists(db, "project_participants") { return None; }
     db.query_row("SELECT c.project_id,c.participant_id FROM project_credentials c JOIN project_participants p ON p.project_id=c.project_id AND p.participant_id=c.participant_id WHERE c.token_hash=?1", [token_hash(token)], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten()
@@ -56,7 +57,7 @@ fn add_participant(state: &Path, project_id: &str, body: &Value) -> (u16, Value)
     if !project_exists(state, project_id) { return crate::projects::not_found(project_id); }
     let Some(obj) = body.as_object() else { return err(400, "invalid_request"); };
     if obj.keys().any(|k| !["participantId", "kind"].contains(&k.as_str())) { return err(400, "invalid_request"); }
-    let Some(participant_id) = obj.get("participantId").and_then(Value::as_str).filter(|s| valid_identity(s)) else {
+    let Some(participant_id) = obj.get("participantId").and_then(Value::as_str).filter(|s| valid_identity(s) && *s != "lead") else {
         return err(400, "invalid_participant");
     };
     if obj.get("kind").is_some_and(|k| !k.is_null() && k.as_str() != Some("agent")) { return err(400, "invalid_request"); }

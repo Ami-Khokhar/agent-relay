@@ -306,6 +306,7 @@ pub fn run_observed<F: FnOnce(u32)>(
         "A2A_RELAY_TOKEN_FILE",
         "AGENT_RELAY_WORKER_TOKEN",
         "AGENT_RELAY_TEAM_TOKEN",
+        crate::client::PROJECT_TOKEN,
         "AGENT_RELAY_TEAM_ID",
         "AGENT_RELAY_TEAM_PARTICIPANT_ID",
         "AGENT_RELAY_URL",

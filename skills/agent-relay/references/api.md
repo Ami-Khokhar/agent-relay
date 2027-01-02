@@ -131,7 +131,7 @@ then) says whether the relay also runs it under a sandbox that blocks writes und
 `cwd`, the agent's `allowedRoots` and the git metadata of the `cwd` (a worktree's too), renaming or
 deleting any directory above those trees, reading the relay token, and — for an ordinary task —
 connecting to the relay port. A team task with a communicable participant capability may reach only
-its own filtered team view, team messages, inbox, and acknowledgment on that port; if the relay
+its own filtered team view, team messages, inbox, acknowledgment, and the questions to the owner on that port; if the relay
 process carries an owner token in `AGENT_RELAY_TOKEN`/`A2A_RELAY_TOKEN`, that dispatch is refused
 with `409 team_owner_token_exposed` instead. The sandbox does not block reads, other network access, or
 writes made for the agent by other local services; see the README section "What the sandbox blocks,
@@ -257,22 +257,24 @@ store could not be read, and names it.
 
 ### Decisions
 
-One list of the questions to the owner, from workers, team leads and the owner's own agents.
+One list of the questions to the owner, from workers, teams, agents of a project and the owner's
+own agents.
 The MCP tools `request_decision` and `settle_decision` and the commands `agent-relay ask` and
 `agent-relay answer` use these routes.
 
 | Route | Who | What |
 |---|---|---|
-| `POST /v1/decisions` | owner, worker | Ask: `question`, and optionally `choices` (at most 10) and `requestId`. The owner also sends `cwd`, the folder whose project it belongs to, and `by`, or only `teamId` to ask as the lead of that team, whose inbox then gets the answer. Returns `201`, or `200` with the same question for the same `requestId` or the same open question of the same asker. For a worker that also holds after the answer, which is then in the reply. |
-| `GET /v1/decisions` | owner, worker | `count` and `decisions`, open ones first and then the 100 settled last. `state=open` or `settled` narrows it, and so does `project=ID` for the owner. |
-| `GET /v1/decisions/:id` | owner, worker | One question. `waitMs` waits for its answer, with the limits of `GET /v1/tasks/:id`. |
-| `POST /v1/decisions/:id/answer` | owner | `answer`, and `by`: your name when you pass an answer on, also when the owner typed it in a chat. Only the page and `agent-relay answer` in a terminal send `owner`, and Relay believes it. Returns the `decision` and a `message` that says who hears it. |
+| `POST /v1/decisions` | everyone | Ask: `question`, and optionally `choices` (at most 10) and `requestId`. The owner also sends `cwd`, the folder whose project it belongs to, and `by`, or only `teamId` to ask as the lead of that team, whose inbox then gets the answer. Returns `201`, or `200` with the same question for the same `requestId`. Without a `requestId`, the same words and choices of the same asker are the same question while it is open. For a worker that also holds after the answer, which is then in the reply. |
+| `GET /v1/decisions` | everyone | `count` and `decisions`, open ones first and then the 100 settled last. `state=open` or `settled` narrows it, and so does `project=ID` for the owner. |
+| `GET /v1/decisions/:id` | everyone | One question. `waitMs` waits for its answer, with the limits of `GET /v1/tasks/:id`. |
+| `POST /v1/decisions/:id/answer` | owner, agent of the project | `answer`. An agent of the project is recorded by its own name. The owner also sends `by`: your name when you pass an answer on, also when the owner typed it in a chat. Only the page and `agent-relay answer` in a terminal send `owner`, and Relay believes it. Returns the `decision` and a `message` that says who hears it. |
 
-A worker sees the questions of its task's project. A team participant gets
-`403 lead_required`, and the message says how to ask its lead. A question and an answer have
-at most 2000 characters. `409 question_resolved` carries the first answer,
+A worker sees the questions of its task's project, a team participant those of its team and its
+project, and an agent of a project those of this project. An answer to a team participant goes to
+its inbox and to the lead's. A worker and a team participant get `403 owner_required` when they
+answer. A question and an answer have at most 2000 characters. `409 question_resolved` carries the first answer, and the same words from the same recorder are a repeat with `200`,
 `409 request_id_conflict` means that the `requestId` belongs to another question, and
-`429 too_many_open_questions` that five questions of this worker are open. The former
+`429 too_many_open_questions` that five questions of this agent are open. The former
 `/v1/teams/{teamId}/questions` answers `410` and names the tool that took its place.
 
 A decision has `id`, `project`, `teamId`, `taskId`, `askedBy`, `askedAt`, `question`,
@@ -620,7 +622,7 @@ the underlying Relay task.
 | `get_usage` | `{ workspace?, sessionId?, taskId? }` | Current concurrency and optional task-tree usage. |
 | `propose_policy_change` | `{ changes, reason, workspace?, sessionId?, taskId? }` | Creates a pending suggestion for an owner; it does not apply the change. |
 | `request_decision` | `{ question, choices?, teamId? }` or `{ id, waitMs? }` | Asks the owner, or reads one question. Returns the [decision](#decisions). `answer` is null until the owner answered, also when `waitMs` ended first. A `waitMs` above the relay limit is clamped to it. A lead gives `teamId`; otherwise the question belongs to the project of the folder that the MCP server runs in, and for a worker to that of its task. |
-| `settle_decision` | `{ id, answer }` | Records the exact words that the owner gave in the chat. Only with the owner's credential. The name of the MCP client is recorded with them, and every reader sees the answer as reported by it. |
+| `settle_decision` | `{ id, answer }` | Records the exact words that the owner gave in the chat. Only with the owner's credential, or as an agent of the project. The name of the MCP client, or of that agent, is recorded with them, and every reader sees the answer as reported by it. |
 | `list_policy_changes` | `{}` | Global delegation preference change history. |
 
 Each result is returned as `content: [{ type: "text", text: "<json>" }]` plus

@@ -25,10 +25,6 @@ pub struct Answer {
     answer: String,
 }
 
-pub(crate) fn in_a_worker() -> bool {
-    ["AGENT_RELAY_WORKER_TOKEN", "AGENT_RELAY_TEAM_TOKEN", "AGENT_RELAY_PARENT_TASK_ID"].iter().any(|name| std::env::var_os(name).is_some())
-}
-
 fn typed_by_a_person() -> bool {
     std::io::stdin().is_terminal()
 }
@@ -43,8 +39,9 @@ pub(crate) fn explained(error: client::RequestError) -> String {
     }
     match &error.reply {
         Some(reply) if reply["error"] == "not_found" => OLDER_RELAY.into(),
+        Some(reply) if reply["error"] == "unauthorized" && !client::is_owner() => "Relay does not know this credential. The one of a task ends with the task, and the one of a project ends when the owner removes the agent or adds it again.".into(),
         Some(reply) => reply["message"].as_str().unwrap_or(&error.message).to_owned(),
-        None if in_a_worker() => "This task has no access to Relay, as every read-only task without a team. Write your question into your result.".into(),
+        None if std::env::var_os(client::PARENT_TASK).is_some() => "This task has no access to Relay, as every read-only task without a team. Write your question into your result.".into(),
         None => error.message,
     }
 }
@@ -66,7 +63,7 @@ fn send(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String>
 impl Ask {
     pub fn run(self) -> Result<(), String> {
         let mut body = json!({"question": self.question, "choices": self.choices});
-        if !in_a_worker() {
+        if client::is_owner() {
             body["cwd"] = json!(std::env::current_dir().map_err(|e| e.to_string())?);
             if typed_by_a_person() {
                 body["by"] = json!("owner");
@@ -85,8 +82,9 @@ impl Ask {
             return Ok(());
         }
         println!("The question waits for the owner{}:{}", place(&asked), quoted("", &self.question, 2));
-        if in_a_worker() {
-            println!("Go on with work that does not depend on the answer (question {id}).\nagent-relay status shows the answer. The same command with --wait waits for it.");
+        if !client::is_owner() {
+            let wait = if client::role() == Ok(client::Role::Worker) { " The same command with --wait waits for it." } else { "" };
+            println!("Go on with work that does not depend on the answer (question {id}).\nagent-relay status shows the answer.{wait}");
         } else {
             println!("Answer it with: agent-relay answer {id} \"...\"");
         }
@@ -128,14 +126,18 @@ impl Answer {
     pub fn run(self) -> Result<(), String> {
         let path = path_of(&self.id)?;
         let mut body = json!({"answer": self.answer});
-        let typed = typed_by_a_person();
+        let typed = typed_by_a_person() && client::is_owner();
         if typed {
             body["by"] = json!("owner");
         }
         let settled = send("POST", &format!("{path}/answer"), Some(&body))?;
         let decision = &settled["decision"];
-        let told = if typed { "in your exact words" } else { "as reported by an agent, because nobody typed it in a terminal" };
         let text = |field: &str| decision[field].as_str().unwrap_or("");
+        let told = match typed {
+            true => "in your exact words".to_owned(),
+            false if client::is_owner() => "as reported by an agent, because nobody typed it in a terminal".to_owned(),
+            false => format!("as reported by {}", text("recordedBy")),
+        };
         println!("Recorded{} {told}:{}{}", place(decision), quoted("", text("question"), 2), quoted("answer: ", text("answer"), 4));
         println!("{}", settled["message"].as_str().unwrap_or(""));
         Ok(())
@@ -144,7 +146,7 @@ impl Answer {
 
 pub(crate) fn status(narrowed: bool, as_json: bool) -> Result<(), String> {
     if narrowed {
-        return Err("a worker sees every decision in the project of its task; run agent-relay status without --project and --since".into());
+        return Err("you see every decision of your project; run agent-relay status without --project and --since".into());
     }
     let found = send("GET", "/v1/decisions", None)?;
     if as_json {

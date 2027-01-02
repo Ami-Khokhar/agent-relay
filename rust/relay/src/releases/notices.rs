@@ -38,9 +38,7 @@ pub(crate) const FEED_DELAY_ENV: &str = "AGENT_RELAY_RELEASE_FEED_DELAY_MS";
 
 fn controlled_context() -> bool {
     std::env::var_os(crate::releases::metadata::TRUST_FILE_ENV).is_some()
-        && std::env::var_os("AGENT_RELAY_WORKER_TOKEN").is_none()
-        && std::env::var_os("AGENT_RELAY_TEAM_TOKEN").is_none()
-        && std::env::var_os("AGENT_RELAY_PARENT_TASK_ID").is_none()
+        && crate::client::is_owner()
 }
 
 /// Injected clock for owner CLI/console processes, else the system clock.

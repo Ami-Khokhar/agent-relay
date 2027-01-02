@@ -3,6 +3,7 @@ pub(crate) mod owner_tools;
 pub(crate) mod skills;
 pub(crate) mod task_resources;
 
+use crate::client::Role;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{self, BufRead};
@@ -126,31 +127,30 @@ fn tool(name: &str) -> Value {
     };
     json!({"name":name,"description":description,"inputSchema":{"type":"object","additionalProperties":false,"properties":props,"required":required}})
 }
-fn instructions(owner: bool, participant: bool) -> &'static str {
-    if participant {
-        "You work in a team that Agent Relay runs. Read your assignment with get_team, and look in get_team_inbox between steps. Acknowledge each message with ack_team_delivery, and answer with post_team_message. When only the owner can decide something, ask your lead with post_team_message, recipientId lead, requestKind question and your assignmentId."
-    } else if owner {
-        "Agent Relay is a shared environment where people and agents work together on projects. Call get_relay_status first: it shows what needs the owner, what is stuck, what runs, what is done and what the owner decided. To hand over work, call list_agents and then delegate, and read the result with get_task; do not start agent CLIs in a shell. When only the owner can decide something, ask with request_decision, with teamId when you lead a team, and when the owner answers a question in your chat, pass its id from get_relay_status and the exact words to settle_decision."
-    } else {
-        "Agent Relay started you to do one task. Hand over a part of it with list_agents and delegate, and read the result with get_task; your limits are in get_delegation_policy. When only the owner can decide something, ask with request_decision; run agent-relay status in a shell to see what was decided before."
+fn instructions(role: Role) -> &'static str {
+    match role {
+        Role::TeamMember => "You work in a team that Agent Relay runs. Read your assignment with get_team, and look in get_team_inbox between steps. Acknowledge each message with ack_team_delivery, and answer with post_team_message. Ask your lead with post_team_message, recipientId lead, requestKind question and your assignmentId, and ask what only the owner can decide with request_decision.",
+        Role::ProjectMember => "You take part in a project of Agent Relay. When only the owner can decide something, ask with request_decision. When the owner answers a question in your chat, pass its id and the exact words to settle_decision. Run agent-relay status in a shell to see the open questions of the project and what was decided.",
+        Role::Owner => "Agent Relay is a shared environment where people and agents work together on projects. Call get_relay_status first: it shows what needs the owner, what is stuck, what runs, what is done and what the owner decided. To hand over work, call list_agents and then delegate, and read the result with get_task; do not start agent CLIs in a shell. When only the owner can decide something, ask with request_decision, with teamId when you lead a team, and when the owner answers a question in your chat, pass its id from get_relay_status and the exact words to settle_decision.",
+        Role::Worker => "Agent Relay started you to do one task. Hand over a part of it with list_agents and delegate, and read the result with get_task; your limits are in get_delegation_policy. When only the owner can decide something, ask with request_decision; run agent-relay status in a shell to see what was decided before.",
     }
 }
 #[cfg(test)]
 fn handle(r: &Value, owner: bool) -> Result<Value, (i32, String)> {
-    handle_context(r, owner, false)
+    handle_context(r, if owner { Role::Owner } else { Role::Worker })
 }
-fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i32, String)> {
+fn handle_context(r: &Value, role: Role) -> Result<Value, (i32, String)> {
     let invalid = |s: &str| (-32602, s.to_string());
     match r["method"].as_str().unwrap_or("") {
         "initialize" => {
             crate::decisions::tools::remember_client(&r["params"]);
             Ok(
-                json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":true,"listChanged":false}},"serverInfo":crate::mcp::skills::server_info(),"instructions":instructions(owner, participant)}),
+                json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":true,"listChanged":false}},"serverInfo":crate::mcp::skills::server_info(),"instructions":instructions(role)}),
             )
         }
         "ping" => Ok(json!({})),
         "tools/list" => {
-            let mut tools: Vec<_> = if owner {
+            let mut tools: Vec<_> = if role == Role::Owner {
                 [
                     "run_workflow",
                     "get_workflow",
@@ -174,31 +174,27 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
             } else {
                 Vec::new()
             };
-            if owner {
+            if role == Role::Owner {
                 tools.extend(crate::teams::tools::tools());
                 tools.extend(crate::mcp::owner_tools::tools());
                 tools.extend(crate::artifacts::tools::tools());
             }
-            if participant {
+            if role == Role::TeamMember {
                 tools.extend(
                     crate::teams::tools::tools()
                         .into_iter()
                         .filter(|t| participant_tool(t["name"].as_str().unwrap_or(""))),
                 );
-            } else {
-                tools.extend(crate::tasks::cli::tools());
-                tools.extend(crate::decisions::tools::tools(owner));
             }
+            tools.extend(task_tools(role));
+            tools.extend(crate::decisions::tools::tools(role));
             Ok(json!({"tools": tools}))
         }
         "tools/call" => {
             let name = r["params"]["name"]
                 .as_str()
                 .ok_or_else(|| invalid("Tool name must be a string"))?;
-            if participant {
-                if !participant_tool(name) {
-                    return Err(invalid("Unknown tool"));
-                }
+            if role == Role::TeamMember && participant_tool(name) {
                 let schema = crate::teams::tools::tools()
                     .into_iter()
                     .find(|t| t["name"] == name)
@@ -211,8 +207,7 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
                     .ok_or_else(|| invalid("arguments must be an object"))?;
                 return crate::teams::tools::call(name, args, &schema, true);
             }
-            let task_tools = crate::tasks::cli::tools();
-            if let Some(schema) = task_tools.iter().find(|t| t["name"] == name) {
+            if let Some(schema) = task_tools(role).iter().find(|t| t["name"] == name) {
                 let empty = json!({});
                 let args = r["params"]
                     .get("arguments")
@@ -221,7 +216,7 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
                     .ok_or_else(|| invalid("arguments must be an object"))?;
                 return crate::tasks::cli::call(name, args, schema);
             }
-            let decision_tools = crate::decisions::tools::tools(owner);
+            let decision_tools = crate::decisions::tools::tools(role);
             if let Some(schema) = decision_tools.iter().find(|t| t["name"] == name) {
                 let empty = json!({});
                 let args = r["params"]
@@ -229,9 +224,9 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
                     .unwrap_or(&empty)
                     .as_object()
                     .ok_or_else(|| invalid("arguments must be an object"))?;
-                return crate::decisions::tools::call(name, &r["params"], args, schema, owner);
+                return crate::decisions::tools::call(name, &r["params"], args, schema, role);
             }
-            if !owner {
+            if role != Role::Owner {
                 return Err(invalid("Unknown tool"));
             }
             if let Some(advice) = crate::decisions::tools::successor(name) {
@@ -512,6 +507,9 @@ fn workflow_call(
 fn valid_id(id: &Value) -> bool {
     id.is_null() || id.is_string() || id.is_number()
 }
+fn task_tools(role: Role) -> Vec<Value> {
+    if matches!(role, Role::Owner | Role::Worker) { crate::tasks::cli::tools() } else { Vec::new() }
+}
 fn participant_tool(name: &str) -> bool {
     matches!(
         name,
@@ -526,8 +524,7 @@ fn participant_tool(name: &str) -> bool {
 fn respond(
     conn: &Arc<crate::mcp::task_resources::Connection>,
     r: &Value,
-    owner: bool,
-    participant: bool,
+    role: Role,
 ) -> (Value, crate::mcp::task_resources::Action) {
     let mut action = crate::mcp::task_resources::Action::None;
     let id = &r["id"];
@@ -552,11 +549,11 @@ fn respond(
     {
         crate::mcp::task_resources::read(r)
     } else {
-        let listed = handle_context(&json!({"method":"tools/list"}), owner, participant).unwrap();
+        let listed = handle_context(&json!({"method":"tools/list"}), role).unwrap();
         let tools = listed["tools"].as_array().unwrap();
-        match crate::mcp::skills::handle(r, tools, instructions(owner, participant)) {
+        match crate::mcp::skills::handle(r, tools, instructions(role)) {
             Some(result) => result,
-            None => handle_context(r, owner, participant).map(|mut value| {
+            None => handle_context(r, role).map(|mut value| {
                 if modern_enabled && crate::mcp::skills::modern(r) {
                     value["resultType"] = json!("complete");
                     value["_meta"] =
@@ -603,7 +600,7 @@ const MAX_LINE: usize = 1024 * 1024;
 /// are listed: a cancelled legacy call is still answered.
 type Cancellable = Arc<Mutex<HashMap<String, bool>>>;
 
-pub fn run(owner: bool, participant: bool) -> Result<(), String> {
+pub fn run(role: Role) -> Result<(), String> {
     let conn = Arc::new(crate::mcp::task_resources::Connection::new());
     let cancellable = Cancellable::default();
     let (calls, queue) = mpsc::channel::<(Value, Option<String>)>();
@@ -626,7 +623,7 @@ pub fn run(owner: bool, participant: bool) -> Result<(), String> {
                         continue;
                     }
                 }
-                let (reply, _) = respond(&conn, &r, owner, participant);
+                let (reply, _) = respond(&conn, &r, role);
                 // Held over the write, so a cancellation is either seen here or came too late.
                 let mut listed = key.as_ref().map(|_| listed());
                 let cancelled = match (&mut listed, &key) {
@@ -706,7 +703,7 @@ pub fn run(owner: bool, participant: bool) -> Result<(), String> {
         if r["method"] == "tools/call" {
             calls.send((r, key)).map_err(|e| e.to_string())?;
         } else {
-            let (reply, action) = respond(&conn, &r, owner, participant);
+            let (reply, action) = respond(&conn, &r, role);
             conn.write(&reply)?;
             crate::mcp::task_resources::emit(&conn, action);
         }
@@ -813,30 +810,30 @@ mod tests {
         assert_eq!(handle(&json!({"method":"tools/call","params":{"name":"get_inbox","arguments":{"recipient":"x","bad":1}}}), true).unwrap_err().0,-32602)
     }
     #[test]
-    fn participants_only_see_and_call_five_team_tools() {
-        let listed = handle_context(&json!({"method":"tools/list"}), false, true).unwrap();
+    fn participants_only_see_and_call_five_team_tools_and_ask_the_owner() {
+        let listed = handle_context(&json!({"method":"tools/list"}), Role::TeamMember).unwrap();
         let names: Vec<_> = listed["tools"]
             .as_array()
             .unwrap()
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 5);
+        assert_eq!(names.len(), 6);
         for name in [
             "get_team",
             "get_team_inbox",
             "get_team_requests",
             "post_team_message",
             "ack_team_delivery",
+            "request_decision",
         ] {
             assert!(names.contains(&name));
         }
-        for name in ["delegate", "list_agents", "create_team", "get_team_summary"] {
+        for name in ["delegate", "list_agents", "create_team", "get_team_summary", "settle_decision"] {
             assert_eq!(
                 handle_context(
                     &json!({"method":"tools/call","params":{"name":name}}),
-                    false,
-                    true
+                    Role::TeamMember
                 )
                 .unwrap_err()
                 .0,
@@ -859,20 +856,18 @@ mod tests {
     }
 
     /// Expected MCP catalog and dispatch access by caller role:
-    /// - Owner (owner=true, participant=false): core owner tools, all team tools,
-    ///   owner_tools, artifact_tools, task tools and decision tools.
-    /// - Participant (owner=false, participant=true): only the 5 participant team tools
-    ///   (get_team, get_team_inbox, get_team_requests, post_team_message, ack_team_delivery);
-    ///   every other owner tool is hidden from tools/list and rejected on direct tools/call
-    ///   with -32602 ("Unknown tool").
-    /// - Task-scoped worker (owner=false, participant=false): only crate::tasks::cli::tools()
-    ///   and request_decision;
-    ///   every other owner tool is hidden from tools/list and rejected on direct tools/call
-    ///   with -32602 ("Unknown tool").
+    /// - Owner: core owner tools, all team tools, owner_tools, artifact_tools, task tools and
+    ///   decision tools.
+    /// - Team member: only the 5 participant team tools and request_decision.
+    /// - Worker: only crate::tasks::cli::tools() and request_decision.
+    /// - Project member: only request_decision and settle_decision.
+    ///
+    /// Every other owner tool is hidden from tools/list and rejected on direct tools/call
+    /// with -32602 ("Unknown tool").
     #[test]
     fn role_matrix_catalog_and_dispatch_stay_in_sync() {
-        let names_of = |owner: bool, participant: bool| -> std::collections::BTreeSet<String> {
-            handle_context(&json!({"method":"tools/list"}), owner, participant)
+        let names_of = |role: Role| -> std::collections::BTreeSet<String> {
+            handle_context(&json!({"method":"tools/list"}), role)
                 .unwrap()["tools"]
                 .as_array()
                 .unwrap()
@@ -881,9 +876,10 @@ mod tests {
                 .collect()
         };
 
-        let owner_names = names_of(true, false);
-        let participant_names = names_of(false, true);
-        let worker_names = names_of(false, false);
+        let owner_names = names_of(Role::Owner);
+        let participant_names = names_of(Role::TeamMember);
+        let worker_names = names_of(Role::Worker);
+        let member_names = names_of(Role::ProjectMember);
 
         let expected_participant: std::collections::BTreeSet<String> = [
             "get_team",
@@ -891,6 +887,7 @@ mod tests {
             "get_team_requests",
             "post_team_message",
             "ack_team_delivery",
+            "request_decision",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -905,7 +902,7 @@ mod tests {
         assert_eq!(worker_names, expected_worker);
         assert!(expected_participant.is_subset(&owner_names));
         assert!(expected_worker.is_subset(&owner_names));
-        assert!(participant_names.is_disjoint(&worker_names));
+        assert_eq!(member_names, ["request_decision", "settle_decision"].map(str::to_owned).into());
 
         // Representative owner-only tools across every category must be present for owner.
         for name in [
@@ -923,25 +920,13 @@ mod tests {
             assert!(owner_names.contains(name), "owner missing {name}");
         }
 
-        // Every tool hidden from a participant or task-scoped worker must fail direct dispatch
+        // Every tool hidden from a role must fail direct dispatch
         // with -32602 ("Unknown tool").
-        for name in owner_names.difference(&participant_names) {
-            let err = handle_context(
-                &json!({"method":"tools/call","params":{"name":name,"arguments":{}}}),
-                false,
-                true,
-            )
-            .unwrap_err();
-            assert_eq!(err, (-32602, "Unknown tool".into()), "participant direct call {name}");
-        }
-        for name in owner_names.difference(&worker_names) {
-            let err = handle_context(
-                &json!({"method":"tools/call","params":{"name":name,"arguments":{}}}),
-                false,
-                false,
-            )
-            .unwrap_err();
-            assert_eq!(err, (-32602, "Unknown tool".into()), "worker direct call {name}");
+        for (role, names) in [(Role::TeamMember, &participant_names), (Role::Worker, &worker_names), (Role::ProjectMember, &member_names)] {
+            for name in owner_names.difference(names) {
+                let call = json!({"method":"tools/call","params":{"name":name,"arguments":{}}});
+                assert_eq!(handle_context(&call, role).unwrap_err(), (-32602, "Unknown tool".into()), "{role:?} calls {name}");
+            }
         }
     }
 }

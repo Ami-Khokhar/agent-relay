@@ -5,7 +5,7 @@ use crate::{tasks::engine::Engine, projects::folders as project_folders, project
 use rusqlite::{params, Connection, OptionalExtension, Params, TransactionBehavior};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
     sync::{Condvar, Mutex},
     time::Duration,
@@ -17,16 +17,19 @@ const CHOICES: usize = 10;
 const OPEN_LIMIT: usize = 5;
 pub(crate) const SETTLED_LISTED: usize = 100;
 const OWNER: &str = "owner";
+const LEAD: &str = "lead";
 const UNNAMED: &str = "an agent";
 const SAME_ASKER: &str = "e.run_id=?1 AND q.task_id IS ?2 AND q.project_id IS ?3 AND e.actor=?4";
 static ANSWERED: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 type Refusal = (u16, Value);
+type Who<'a> = &'a dyn Fn() -> Option<Caller>;
 
 pub(crate) enum Caller {
     Owner,
     Worker { task: String, agent: String, project: Option<String> },
-    Member { run: String, participant: String },
+    TeamMember { run: String, participant: String },
+    ProjectMember { project: String, participant: String },
 }
 
 pub(crate) struct Decision {
@@ -62,7 +65,7 @@ struct Asker {
 }
 
 struct Reach {
-    asker: String,
+    asker: Option<String>,
     project: Option<String>,
 }
 
@@ -72,6 +75,10 @@ fn refuse(status: u16, code: &str, message: impl Into<String>) -> Refusal {
 
 fn unavailable(_: rusqlite::Error) -> Refusal {
     refuse(500, "project_store_unavailable", "The store of Relay is busy or unreadable. Try again.")
+}
+
+fn unknown_caller() -> Refusal {
+    (401, json!({"error": "unauthorized"}))
 }
 
 fn not_found() -> Refusal {
@@ -134,7 +141,7 @@ impl Decision {
         let Some(Reach { asker, project }) = reach else {
             return true;
         };
-        [&self.task, &self.run].contains(&&Some(asker.clone())) || (project.is_some() && self.project == *project)
+        (asker.is_some() && [&self.task, &self.run].contains(&asker)) || (project.is_some() && self.project == *project)
     }
 
     fn named(&self, db: &Connection) -> Result<Value, Refusal> {
@@ -191,27 +198,9 @@ fn request_id(body: &Value) -> Result<Option<String>, Refusal> {
         .ok_or_else(|| refuse(400, "invalid_request_id", "requestId must be 1 to 128 letters, digits or any of _.~-"))
 }
 
-fn ask_your_lead(lead: &str) -> Refusal {
-    refuse(
-        403,
-        "lead_required",
-        format!("In a team only the lead asks the owner and sees the decisions. Ask your lead with the tool post_team_message: recipientId {lead}, requestKind question and your assignmentId. Relay then shows the question until somebody answers. Without the tool, run agent-relay team send {lead} \"...\", which Relay does not follow up."),
-    )
-}
-
-fn lead_only(db: &Connection, run: &str, participant: &str) -> Result<(), Refusal> {
-    let lead: Option<String> =
-        db.query_row("SELECT lead FROM runs WHERE id=?1", [run], |r| r.get(0)).optional().map_err(unavailable)?;
-    match lead {
-        None => Err(refuse(404, "run_not_found", "Team run was not found")),
-        Some(lead) if lead != participant => Err(ask_your_lead(&lead)),
-        Some(_) => Ok(()),
-    }
-}
-
 fn open_to_new_work(db: &Connection, run: &str) -> Result<(), Refusal> {
-    let closed: bool = db.query_row("SELECT closed FROM runs WHERE id=?1", [run], |r| r.get(0)).map_err(unavailable)?;
-    if closed {
+    let closed = db.query_row("SELECT closed FROM runs WHERE id=?1", [run], |r| r.get(0)).optional().map_err(unavailable)?;
+    if closed.ok_or_else(|| refuse(404, "run_not_found", "Team run was not found"))? {
         return Err(refuse(409, "run_closed", "Closed team runs cannot be changed"));
     }
     if crate::teams::lead_loss::parent_expired(db, run, projects::now()?).unwrap_or(true) {
@@ -234,7 +223,6 @@ impl Ask {
         let mut db = projects::open_for_write(state, Duration::from_secs(10))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(unavailable)?;
         if !asker.run.is_empty() {
-            lead_only(&tx, &asker.run, &asker.name)?;
             open_to_new_work(&tx, &asker.run)?;
         }
         let Asker { run, task, project, name, open_limit } = asker;
@@ -242,13 +230,14 @@ impl Ask {
             Some(id) => read(&tx, &format!("{SAME_ASKER} AND q.request_id=?5"), params![run, task, project, name, id]).map_err(unavailable)?.pop(),
             None => None,
         };
-        if repeated.as_ref().is_some_and(|found| found.question != self.question || found.choices != self.choices) {
+        let same = |found: &Decision| found.question == self.question && found.choices == self.choices;
+        if repeated.as_ref().is_some_and(|found| !same(found)) {
             return Err(refuse(409, "request_id_conflict", "This requestId belongs to another question"));
         }
         let mine = read(&tx, &format!("{SAME_ASKER} AND (q.answer_event_id IS NULL OR q.task_id IS NOT NULL)"), params![run, task, project, name])
             .map_err(unavailable)?;
         let count = mine.iter().filter(|found| found.answer.is_none()).count();
-        if let Some(found) = repeated.or_else(|| mine.into_iter().find(|found| found.question == self.question)) {
+        if let Some(found) = repeated.or_else(|| mine.into_iter().find(|found| self.request.is_none() && same(found))) {
             return Ok((200, found.named(&tx)?));
         }
         if count >= *open_limit {
@@ -283,7 +272,7 @@ fn ask(engine: &Engine, caller: &Caller, body: &Value) -> Result<(u16, Value), R
             known_fields(body, &["question", "choices", "requestId", "teamId"])?;
             let run = body["teamId"].as_str().filter(|run| !run.is_empty());
             let run = run.ok_or_else(|| refuse(400, "invalid_team_id", "teamId must be the ID of a team"))?;
-            Asker { run: run.to_owned(), task: None, project: None, name: "lead".into(), open_limit: usize::MAX }
+            Asker { run: run.to_owned(), task: None, project: None, name: LEAD.into(), open_limit: usize::MAX }
         }
         Caller::Owner => {
             known_fields(body, &["question", "choices", "requestId", "cwd", "by"])?;
@@ -293,9 +282,13 @@ fn ask(engine: &Engine, caller: &Caller, body: &Value) -> Result<(u16, Value), R
             known_fields(body, &["question", "choices", "requestId"])?;
             Asker { run: String::new(), task: Some(task.clone()), project: project.clone(), name: agent.clone(), open_limit: OPEN_LIMIT }
         }
-        Caller::Member { run, participant } => {
+        Caller::TeamMember { run, participant } => {
             known_fields(body, &["question", "choices", "requestId"])?;
             Asker { run: run.clone(), task: None, project: None, name: participant.clone(), open_limit: OPEN_LIMIT }
+        }
+        Caller::ProjectMember { project, participant } => {
+            known_fields(body, &["question", "choices", "requestId"])?;
+            Asker { run: String::new(), task: None, project: Some(project.clone()), name: participant.clone(), open_limit: OPEN_LIMIT }
         }
     };
     let (status, asked) = Ask::parse(body)?.record(&engine.state_dir, &asker)?;
@@ -315,7 +308,7 @@ fn project_of(engine: &Engine, body: &Value) -> Result<Option<String>, Refusal> 
     }))
 }
 
-fn settle(state: &Path, id: &str, by: &str, body: &Value) -> Result<Value, Refusal> {
+fn settle(state: &Path, id: &str, by: &str, within: &Option<Reach>, body: &Value) -> Result<Value, Refusal> {
     let words = exact_words(body, "answer")?;
     if words.trim() == "..." {
         return Err(refuse(400, "invalid_answer", "Put your answer in place of the dots: agent-relay answer ID \"your answer\""));
@@ -327,7 +320,13 @@ fn settle(state: &Path, id: &str, by: &str, body: &Value) -> Result<Value, Refus
     let mut db = team_db::open_write(store).map_err(unavailable)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(unavailable)?;
     let asked = find(&tx, id)?;
+    if !asked.within(within) {
+        return Err(not_found());
+    }
     if let Some(first) = &asked.answer {
+        if first.recorded_by == by && first.words == words {
+            return asked.named(&tx);
+        }
         let recorded = if first.recorded_by == OWNER { String::new() } else { format!(", as reported by {}", first.recorded_by) };
         let (status, mut refusal) = refuse(
             409,
@@ -345,10 +344,12 @@ fn settle(state: &Path, id: &str, by: &str, body: &Value) -> Result<Value, Refus
     let record = || -> rusqlite::Result<()> {
         tx.execute(
             "INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,body,created) VALUES(?1,?2,'user_answer',?3,?4,?5,?6,?7)",
-            params![answer, asked.run.as_deref().unwrap_or(""), by, lead, id, words, at],
+            params![answer, asked.run.as_deref().unwrap_or(""), by, asked.run.as_ref().map(|_| &asked.asked_by), id, words, at],
         )?;
-        if lead.is_some() {
-            tx.execute("INSERT INTO deliveries(event_id,recipient) VALUES(?1,?2)", params![answer, lead])?;
+        if let Some(lead) = &lead {
+            for reader in BTreeSet::from([lead, &asked.asked_by]) {
+                tx.execute("INSERT INTO deliveries(event_id,recipient) VALUES(?1,?2)", params![answer, reader])?;
+            }
             tx.execute("UPDATE runs SET updated=?1 WHERE id=?2", params![at, asked.run])?;
         }
         tx.execute("UPDATE user_questions SET answer_event_id=?1 WHERE event_id=?2", params![answer, id])?;
@@ -368,7 +369,8 @@ fn who_hears(engine: &Engine, settled: &Value) -> String {
         None => "The question belongs to no project, so later workers do not see the answer.",
     };
     match (settled["teamId"].is_string(), settled["taskId"].as_str()) {
-        (true, _) => "The answer is in the inbox of the lead that asked.".into(),
+        (true, _) if settled["askedBy"] == LEAD => "The answer is in the inbox of the lead that asked.".into(),
+        (true, _) => format!("The answer is in the inbox of {} and of its lead.", settled["askedBy"].as_str().unwrap_or("")),
         (_, Some(task)) if engine.runs(task) => "The worker that asked still runs. It hears the answer now if it waits for it, or sees it with agent-relay status.".into(),
         (_, Some(_)) => format!("The worker that asked has ended, and Relay does not start it again. {later}"),
         _ => later.into(),
@@ -376,11 +378,20 @@ fn who_hears(engine: &Engine, settled: &Value) -> String {
 }
 
 fn answer(engine: &Engine, caller: &Caller, id: &str, body: &Value) -> Result<(u16, Value), Refusal> {
-    if !matches!(caller, Caller::Owner) {
-        return Err(refuse(403, "owner_required", "Only the owner answers a question. Go on with work that does not depend on the answer."));
-    }
-    known_fields(body, &["answer", "by"])?;
-    let settled = settle(&engine.state_dir, id, &sender(body)?, body)?;
+    let (by, within) = match caller {
+        Caller::Owner => {
+            known_fields(body, &["answer", "by"])?;
+            (sender(body)?, None)
+        }
+        Caller::ProjectMember { project, participant } => {
+            known_fields(body, &["answer"])?;
+            (participant.clone(), Some(Reach { asker: None, project: Some(project.clone()) }))
+        }
+        Caller::Worker { .. } | Caller::TeamMember { .. } => {
+            return Err(refuse(403, "owner_required", "Only the owner answers a question, or an agent that the owner added to the project passes the owner's words on. Go on with work that does not depend on the answer."));
+        }
+    };
+    let settled = settle(&engine.state_dir, id, &by, &within, body)?;
     let heard = who_hears(engine, &settled);
     Ok((200, json!({"decision": settled, "message": heard})))
 }
@@ -388,12 +399,12 @@ fn answer(engine: &Engine, caller: &Caller, id: &str, body: &Value) -> Result<(u
 fn reach(db: &Connection, caller: &Caller) -> Result<Option<Reach>, Refusal> {
     Ok(match caller {
         Caller::Owner => None,
-        Caller::Worker { task, project, .. } => Some(Reach { asker: task.clone(), project: project.clone() }),
-        Caller::Member { run, participant } => {
-            lead_only(db, run, participant)?;
+        Caller::Worker { task, project, .. } => Some(Reach { asker: Some(task.clone()), project: project.clone() }),
+        Caller::TeamMember { run, .. } => {
             let project = project_folders::run_project(db, run).map_err(unavailable)?;
-            Some(Reach { asker: run.clone(), project: project.map(|(project, _)| project) })
+            Some(Reach { asker: Some(run.clone()), project: project.map(|(project, _)| project) })
         }
+        Caller::ProjectMember { project, .. } => Some(Reach { asker: None, project: Some(project.clone()) }),
     })
 }
 
@@ -429,7 +440,7 @@ fn list(engine: &Engine, caller: &Caller, query: &BTreeMap<String, String>) -> R
     Ok((200, json!({"count": count, "decisions": listed.iter().map(|found| found.view(&names)).collect::<Vec<_>>()})))
 }
 
-fn one(engine: &Engine, caller: &Caller, id: &str, query: &BTreeMap<String, String>) -> Result<(u16, Value), Refusal> {
+fn one(engine: &Engine, who: Who, id: &str, query: &BTreeMap<String, String>) -> Result<(u16, Value), Refusal> {
     let wait = match query.get("waitMs").map(|wait| wait.parse()) {
         _ if query.keys().any(|key| key != "waitMs") => return Err(refuse(400, "invalid_request", "a question takes waitMs")),
         None => 0,
@@ -437,34 +448,39 @@ fn one(engine: &Engine, caller: &Caller, id: &str, query: &BTreeMap<String, Stri
         Some(_) => return Err((400, json!({"error": "invalid_wait"}))),
     };
     let look = || -> Result<(bool, Value), Refusal> {
+        let caller = who().ok_or_else(unknown_caller)?;
         let db = projects::open_database(&engine.state_dir, false)?.ok_or_else(not_found)?;
-        let reach = reach(&db, caller)?;
+        let reach = reach(&db, &caller)?;
         let found = find(&db, id)?;
         if !found.within(&reach) {
             return Err(not_found());
         }
         Ok((found.answer.is_some(), found.named(&db)?))
     };
-    let mut seen = look()?;
-    if wait > 0 && !seen.0 {
+    let mut seen = look();
+    if wait > 0 && matches!(seen, Ok((false, _))) {
         let between_answers = ANSWERED.0.lock().unwrap_or_else(|e| e.into_inner());
         let still_open = |_: &mut ()| {
-            if let Ok(now) = look() {
-                seen = now;
+            match look() {
+                Err((500, _)) => {}
+                now => seen = now,
             }
-            !seen.0
+            matches!(seen, Ok((false, _)))
         };
         drop(ANSWERED.1.wait_timeout_while(between_answers, Duration::from_millis(wait), still_open));
     }
-    Ok((200, json!({"decision": seen.1})))
+    Ok((200, json!({"decision": seen?.1})))
 }
 
-pub(crate) fn route(engine: &Engine, method: &str, path: &str, query: &BTreeMap<String, String>, body: &Value, caller: &Caller) -> (u16, Value) {
+pub(crate) fn route(engine: &Engine, method: &str, path: &str, query: &BTreeMap<String, String>, body: &Value, who: Who) -> (u16, Value) {
+    let Some(caller) = &who() else {
+        return unknown_caller();
+    };
     let parts: Vec<&str> = path.strip_prefix("/v1/decisions").unwrap_or("").split('/').skip(1).collect();
     let answered = match (method, parts.as_slice()) {
         ("GET", []) => list(engine, caller, query),
         ("POST", []) => ask(engine, caller, body),
-        ("GET", [id]) => one(engine, caller, id, query),
+        ("GET", [id]) => one(engine, who, id, query),
         ("POST", [id, "answer"]) => answer(engine, caller, id, body),
         (_, [] | [_] | [_, "answer"]) => Err((405, json!({"error": "method_not_allowed"}))),
         _ => Err((404, json!({"error": "not_found"}))),

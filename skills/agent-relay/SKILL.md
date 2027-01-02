@@ -45,10 +45,13 @@ Use it when the user wants to:
 - see what needs the owner, what is stuck, what runs, what is done and what was decided with
   `agent-relay status` or owner MCP `get_relay_status { project?, since? }`; look there first.
   `agent-relay open` shows the owner the same in a browser, where the owner also answers.
-- ask the owner for a decision with MCP `request_decision { question, choices? }`, also as a worker.
+- ask the owner for a decision with MCP `request_decision { question, choices? }`, also as a worker
+  or a member of a team.
   As the lead of a team, add `teamId`. Call it again with only the `id` to read the answer, and add
   `waitMs` only when nothing else can go on. In the owner's chat, record the owner's exact words with
-  `settle_decision { id, answer }`, and never your own view. In a team, a worker asks its lead with
+  `settle_decision { id, answer }`, and never your own view. Clear up what is unclear in normal
+  conversation first, and settle only what the owner really answered. An agent that the owner added
+  to a project can do that too, an agent that Relay started cannot. In a team, ask your lead about the work with
   `post_team_message`. Without MCP, `agent-relay ask "Question?" -o yes -o no` in a shell does the
   same. In a worker, `agent-relay status` shows what was decided in its project.
 

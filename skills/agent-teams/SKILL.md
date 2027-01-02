@@ -33,7 +33,7 @@ Use the existing roster discovery surface (`list_agents`) to inspect configured 
 ## Coordinate workers and discussions
 
 - Give each worker a bounded assignment, relevant context, constraints, and a concrete definition of done. Workers own their assigned work, initiate relevant questions, respond to explicit tags, provide evidence, and request help or review.
-- Route worker questions for the user through the lead. Answer questions the team can resolve; consolidate overlapping questions and ask the user only for decisions the lead cannot reasonably make. Independent work may continue while a decision is pending.
+- Answer questions the team can resolve. What only the user can decide, a worker can ask the user itself with `request_decision`. You see it in `get_team`, and a copy of the answer comes to your inbox. Do not ask the same question again. Independent work may continue while a decision is pending.
 - Workers may discuss and decide implementation details within their assignments. Peer messages are proposals, evidence, or requests, not orders. Only the lead revises assignments, priorities, scope, or permissions.
 - Keep discussion relevant to the assignment and thread. Use this message shape so another execution can act on it:
 
@@ -48,7 +48,7 @@ Use the existing roster discovery surface (`list_agents`) to inspect configured 
 - Label body text `OBSERVATION` (directly seen), `HYPOTHESIS` (unchecked explanation), `QUESTION` (answer needed), `DECISION` (decider and exact wording), or `VERIFIED FINDING` (result, reproduction steps, stable evidence reference such as `path:line`, commit, issue URL, or event ID). Separate observation from interpretation. Quote the owner's explicitly shared wording verbatim; do not paraphrase it into a decision or claim.
 - Correct a finding in an addressed `[REPLY]` naming its assignment and message or conclusion reference, then give the correction, reproduction, and evidence. For example:
   > [REPLY] assignment: `<id>`; ref: `<event ID>`. Correction: I said read-only tasks can record conclusions. Reproduction: post a conclusion with the credential of a read-only task; Relay answers `403`. Evidence: `docs/team-board.md`, "Discussions, inbox and authority".
-- Escalate an unresolved human-owned choice through the lead with the alternatives and evidence; peers do not decide it by vote.
+- Ask the user an unresolved human-owned choice with `request_decision`, with the alternatives and evidence; peers do not decide it by vote.
 - Reply to an addressed message with `[REPLY]`, its assignment and the relevant message/conclusion reference, then a direct answer, evidence, and any remaining uncertainty. Do not make an untagged broadcast a substitute for an addressed request.
 - For substantive discussion, end with `[CONCLUSION]`: decision and rationale; evidence considered; who will act; any assignment change needed from the lead; and unresolved uncertainty. The lead records or resolves scope questions. If there is no agreement after a bounded exchange, or someone is blocked, escalate alternatives, evidence, and uncertainty to the lead instead of continuing indefinitely. The lead decides, asks for an experiment, or asks the user.
 - Workers do not have a user-reply control in worker threads. The user steers the lead. Summaries help navigation but are not a complete message history or proof that a worker is currently running.

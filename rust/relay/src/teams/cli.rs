@@ -74,7 +74,7 @@ impl WorkerContext {
         if !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(invalid("AGENT_RELAY_TEAM_TOKEN"));
         }
-        if ["AGENT_RELAY_WORKER_TOKEN", "AGENT_RELAY_PARENT_TASK_ID"]
+        if ["AGENT_RELAY_WORKER_TOKEN", "AGENT_RELAY_PARENT_TASK_ID", crate::client::PROJECT_TOKEN]
             .iter()
             .any(|name| std::env::var_os(name).is_some())
         {

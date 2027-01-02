@@ -188,19 +188,59 @@ pub(crate) fn validate_base_url(raw: &str) -> Result<Url, String> {
         .ok_or_else(|| "relay URL must be a loopback HTTP origin".into())
 }
 
-pub fn worker_context() -> Result<bool, String> {
-    let worker = std::env::var_os("AGENT_RELAY_WORKER_TOKEN");
-    if std::env::var_os("AGENT_RELAY_TEAM_TOKEN").is_some() {
-        return Err("owner or worker API unavailable in team context".into());
+const TEAM_TOKEN: &str = "AGENT_RELAY_TEAM_TOKEN";
+const WORKER_TOKEN: &str = "AGENT_RELAY_WORKER_TOKEN";
+pub(crate) const PARENT_TASK: &str = "AGENT_RELAY_PARENT_TASK_ID";
+pub(crate) const PROJECT_TOKEN: &str = "AGENT_RELAY_PROJECT_TOKEN";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Role {
+    Owner,
+    Worker,
+    TeamMember,
+    ProjectMember,
+}
+
+pub(crate) const LIMITED: [&str; 4] = [TEAM_TOKEN, WORKER_TOKEN, PARENT_TASK, PROJECT_TOKEN];
+
+fn limited_by() -> Option<&'static str> {
+    LIMITED.into_iter().find(|name| std::env::var_os(name).is_some())
+}
+
+pub(crate) fn is_owner() -> bool {
+    limited_by().is_none()
+}
+
+pub(crate) fn owner_only() -> Result<(), String> {
+    limited_by().map_or(Ok(()), |name| Err(format!("command is available only to the relay owner, and {name} is set here")))
+}
+
+pub(crate) fn role() -> Result<Role, String> {
+    if let Some(other) = limited_by().filter(|name| *name != PROJECT_TOKEN && std::env::var_os(PROJECT_TOKEN).is_some()) {
+        return Err(format!("{PROJECT_TOKEN} and {other} are both set; unset the one that does not belong here"));
     }
-    match worker {
-        Some(v) if !v.to_string_lossy().trim().is_empty() => Ok(true),
-        Some(_) => Err("empty worker token".into()),
-        None if std::env::var_os("AGENT_RELAY_PARENT_TASK_ID").is_some() => {
-            Err("worker token unavailable".into())
+    for (name, role, missing) in [
+        (TEAM_TOKEN, Role::TeamMember, "empty team token"),
+        (WORKER_TOKEN, Role::Worker, "empty worker token"),
+        (PARENT_TASK, Role::Worker, "worker token unavailable"),
+        (PROJECT_TOKEN, Role::ProjectMember, "empty project token"),
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            let usable = name != PARENT_TASK && !value.to_string_lossy().trim().is_empty();
+            return if usable { Ok(role) } else { Err(missing.into()) };
         }
-        None => Ok(false),
     }
+    Ok(Role::Owner)
+}
+
+fn own_credential() -> Result<String, RequestError> {
+    let name = match role()? {
+        Role::Owner => return owner_token(),
+        Role::Worker => WORKER_TOKEN,
+        Role::TeamMember => TEAM_TOKEN,
+        Role::ProjectMember => PROJECT_TOKEN,
+    };
+    Ok(std::env::var(name).map_err(|_| format!("{name} is not a text"))?.trim().to_owned())
 }
 
 fn task_path_allowed(method: &str, path: &str) -> bool {
@@ -352,19 +392,7 @@ pub(crate) fn decision_request(
     body: Option<&serde_json::Value>,
     wait_ms: u64,
 ) -> Result<serde_json::Value, RequestError> {
-    let credential = match std::env::var("AGENT_RELAY_TEAM_TOKEN") {
-        Ok(token) => token.trim().to_owned(),
-        Err(_) => own_credential()?,
-    };
-    send_request(&base_url()?, method, path, body, credential, answer_time(wait_ms))
-}
-
-fn own_credential() -> Result<String, RequestError> {
-    if !worker_context()? {
-        return owner_token();
-    }
-    let token = std::env::var("AGENT_RELAY_WORKER_TOKEN").map_err(|_| "worker token unavailable")?;
-    Ok(token.trim().to_owned())
+    send_request(&base_url()?, method, path, body, own_credential()?, answer_time(wait_ms))
 }
 
 fn answer_time(wait_ms: u64) -> Duration {
@@ -379,6 +407,9 @@ pub fn task_request(
 ) -> Result<serde_json::Value, RequestError> {
     if !task_path_allowed(method, path) {
         return Err("invalid task path".into());
+    }
+    if matches!(role()?, Role::TeamMember | Role::ProjectMember) {
+        return Err("owner or worker API unavailable to a member of a team or a project".into());
     }
     send_request(&base_url()?, method, path, body, own_credential()?, answer_time(wait_ms))
 }
@@ -415,14 +446,7 @@ pub(crate) fn owner_request_to(
 }
 
 fn check_owner_path(path: &str) -> Result<(), RequestError> {
-    if [
-        "AGENT_RELAY_WORKER_TOKEN",
-        "AGENT_RELAY_TEAM_TOKEN",
-        "AGENT_RELAY_PARENT_TASK_ID",
-    ]
-    .iter()
-    .any(|n| std::env::var_os(n).is_some())
-    {
+    if !is_owner() {
         return Err("owner API unavailable in worker or team context".into());
     }
     if !path.starts_with('/')
@@ -455,7 +479,7 @@ fn start_relay(base: &Url) -> Result<bool, RequestError> {
 
 pub(crate) fn not_running(base: &Url) -> String {
     let address = base.origin().ascii_serialization();
-    if crate::decisions::cli::in_a_worker() {
+    if !is_owner() {
         return format!("Relay is not running at {address}. Only its owner can start it, so say this in your result.");
     }
     if let Some(step) = crate::diagnostics::service_on_another_port(base) {

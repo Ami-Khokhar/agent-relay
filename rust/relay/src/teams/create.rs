@@ -119,10 +119,10 @@ pub fn create(body: &Value, registry: &[Value], state: &Path) -> (u16, Value) {
                 json!({"error":"duplicate_participant","participantId":id}),
             );
         }
-        if id.trim().is_empty() {
+        if id.trim().is_empty() || id == "owner" {
             return error(
                 "invalid_roster",
-                "Participants need unique IDs distinct from the lead",
+                "Participants need unique IDs distinct from the lead and the owner",
             );
         }
         let declared = agent["roles"].as_array();

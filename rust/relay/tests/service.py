@@ -5002,7 +5002,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         tools = responses[1]['result']['tools']
         self.assertEqual({tool['name'] for tool in tools}, {
             'get_team', 'get_team_inbox', 'get_team_requests', 'post_team_message',
-            'ack_team_delivery',
+            'ack_team_delivery', 'request_decision',
         })
         self.assertNotIn('error', responses[2], responses[2])
         self.assertIn(own['id'], json.dumps(responses[2]))
@@ -5019,7 +5019,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             and decision tools.
             Permitted calls succeed across all categories.
         - Team participant (AGENT_RELAY_TEAM_TOKEN set):
-            Advertises ONLY the 5 participant team tools:
+            Advertises ONLY request_decision and the 5 participant team tools:
             get_team, get_team_inbox, get_team_requests, post_team_message, ack_team_delivery.
             Permitted calls work on own team; cross-team calls fail.
             Hidden tools (task tools, owner team tools, core owner tools, owner_tools,
@@ -5112,7 +5112,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         ])
         expected_participant = {
             'get_team', 'get_team_inbox', 'get_team_requests',
-            'post_team_message', 'ack_team_delivery',
+            'post_team_message', 'ack_team_delivery', 'request_decision',
         }
         self.assertEqual({t['name'] for t in p_ok[1]['result']['tools']}, expected_participant)
         for rid in (2, 3, 4):

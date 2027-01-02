@@ -1,10 +1,10 @@
-use crate::{client::decision_request, decisions::cli as decision_cli, decisions, tasks::cli as tasks, teams::tools as team_tools};
+use crate::{client::{decision_request, Role}, decisions::cli as decision_cli, decisions, tasks::cli as tasks, teams::tools as team_tools};
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
 static CONNECTED_CLIENT: OnceLock<String> = OnceLock::new();
 
-pub fn tools(owner: bool) -> Vec<Value> {
+pub fn tools(role: Role) -> Vec<Value> {
     let annotations = json!({"destructiveHint":false,"openWorldHint":false});
     let mut ask = json!({
         "name": "request_decision",
@@ -17,13 +17,15 @@ pub fn tools(owner: bool) -> Vec<Value> {
         }},
         "annotations": annotations,
     });
-    if !owner {
+    if matches!(role, Role::Worker | Role::TeamMember) {
         return vec![ask];
     }
-    ask["inputSchema"]["properties"]["teamId"] = json!({"type":"string","description":"If you ask as its lead"});
+    if role == Role::Owner {
+        ask["inputSchema"]["properties"]["teamId"] = json!({"type":"string","description":"If you ask as its lead"});
+    }
     let settle = json!({
         "name": "settle_decision",
-        "description": "Record what the owner answered in your chat to any question under needsYou. Never your own view, a guess or a summary. It is final and shown as your report.",
+        "description": "Record what the owner answered in your chat to any open question. Never your own view, a guess or a summary. It is final and shown as your report.",
         "inputSchema": {"type":"object","required":["id","answer"],"additionalProperties":false,"properties":{
             "id": {"type":"string"},
             "answer": {"type":"string","description":"The owner's exact words, not shortened"},
@@ -56,9 +58,9 @@ pub fn remember_client(initialize: &Value) {
     }
 }
 
-fn ask(args: &Map<String, Value>, owner: bool, by: Option<&str>) -> Result<Value, String> {
+fn ask(args: &Map<String, Value>, role: Role, by: Option<&str>) -> Result<Value, String> {
     let mut body = Value::Object(args.clone());
-    if owner && !args.contains_key("teamId") {
+    if role == Role::Owner && !args.contains_key("teamId") {
         let folder = std::env::current_dir().map_err(|e| format!("cannot tell which project this is: {e}"))?;
         body["cwd"] = json!(folder.to_string_lossy());
         if let Some(by) = by {
@@ -85,7 +87,7 @@ fn settle(id: &str, answer: &Value, by: Option<&str>) -> Result<Value, String> {
     decision_request("POST", &format!("{}/answer", decision_cli::path_of(id)?), Some(&body), 0).map_err(decision_cli::explained)
 }
 
-pub fn call(name: &str, params: &Value, args: &Map<String, Value>, schema: &Value, owner: bool) -> Result<Value, (i32, String)> {
+pub fn call(name: &str, params: &Value, args: &Map<String, Value>, schema: &Value, role: Role) -> Result<Value, (i32, String)> {
     team_tools::check_arguments(args, schema)?;
     let by = client_name(params).or(CONNECTED_CLIENT.get().map(String::as_str));
     let id = args.get("id").and_then(Value::as_str);
@@ -97,9 +99,9 @@ pub fn call(name: &str, params: &Value, args: &Map<String, Value>, schema: &Valu
         return Err((-32602, "Give either question, to ask it, or id, to read one, with waitMs to wait for its answer".into()));
     }
     let reply = match id {
-        Some(id) if name == "settle_decision" => settle(id, &args["answer"], by),
+        Some(id) if name == "settle_decision" => settle(id, &args["answer"], by.filter(|_| role == Role::Owner)),
         Some(id) => read(id, args.get("waitMs").and_then(Value::as_u64)),
-        None => ask(args, owner, by),
+        None => ask(args, role, by),
     };
     Ok(reply.map_or_else(tasks::error, |found| tasks::result(found, None)))
 }

@@ -58,7 +58,7 @@ enum Command {
     Open,
     #[command(about = "Ask the owner a question; it waits in agent-relay status until it has an answer")]
     Ask(decisions::cli::Ask),
-    #[command(about = "Answer a question in your own words; the first answer counts")]
+    #[command(about = "Answer a question; an agent gives the exact words of the owner; the first answer counts")]
     Answer(decisions::cli::Answer),
     /// Preview, submit, poll, wait on, and save task outputs without a shell wrapper
     Tasks(tasks::cli::TasksCli),
@@ -333,14 +333,7 @@ fn path(base: &str, m: &BTreeMap<String, String>) -> String {
     }
 }
 fn owner() -> Result<(), String> {
-    if std::env::var_os("AGENT_RELAY_TEAM_TOKEN").is_some()
-        || std::env::var_os("AGENT_RELAY_WORKER_TOKEN").is_some()
-        || std::env::var_os("AGENT_RELAY_PARENT_TASK_ID").is_some()
-    {
-        Err("command is available only to the relay owner".into())
-    } else {
-        Ok(())
-    }
+    client::owner_only()
 }
 
 fn ask_relay(method: &str, path: &str) -> Result<Value, String> {
@@ -431,9 +424,7 @@ fn print_updates(list: &Value) {
 /// to stdout, never fires for JSON, pipes, MCP or worker contexts.
 fn maybe_hint() {
     let args: Vec<String> = std::env::args().collect();
-    let worker = std::env::var_os("AGENT_RELAY_TEAM_TOKEN").is_some()
-        || std::env::var_os("AGENT_RELAY_WORKER_TOKEN").is_some()
-        || std::env::var_os("AGENT_RELAY_PARENT_TASK_ID").is_some();
+    let worker = !client::is_owner();
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return;
     }
@@ -848,7 +839,7 @@ fn run_with(c: Cli) -> Result<(), String> {
             return page::open(issued["code"].as_str().ok_or(decisions::cli::OLDER_RELAY)?);
         }
         Command::Status { project, since, json } => {
-            if decisions::cli::in_a_worker() {
+            if !client::is_owner() {
                 return decisions::cli::status(project.is_some() || since != status::WINDOW, json);
             }
             owner()?;
@@ -904,20 +895,9 @@ fn run_with(c: Cli) -> Result<(), String> {
             return install::uninstall();
         }
         Command::Mcp => {
-            let participant = match std::env::var_os("AGENT_RELAY_TEAM_TOKEN") {
-                Some(v) if v.to_string_lossy().trim().is_empty() => {
-                    return Err("empty team token".into())
-                }
-                Some(_) => true,
-                None => false,
-            };
-            let owner = if participant {
-                false
-            } else {
-                !client::worker_context()?
-            };
+            let role = client::role()?;
             autostart::enable();
-            mcp::run(owner, participant)?;
+            mcp::run(role)?;
             return Ok(());
         }
         Command::Inspect(a) => {

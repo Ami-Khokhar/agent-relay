@@ -51,14 +51,7 @@ enum Action {
     Wizard,
 }
 fn owner() -> Result<(), String> {
-    if std::env::var_os("AGENT_RELAY_PARENT_TASK_ID").is_some()
-        || std::env::var_os("AGENT_RELAY_TEAM_TOKEN").is_some()
-        || std::env::var_os("AGENT_RELAY_WORKER_TOKEN").is_some()
-    {
-        Err("delegated agents cannot change owner preferences".into())
-    } else {
-        Ok(())
-    }
+    if crate::client::is_owner() { Ok(()) } else { Err("delegated agents cannot change owner preferences".into()) }
 }
 fn read(prompt: &str) -> Result<String, String> {
     print!("{prompt}");
@@ -161,12 +154,7 @@ fn wizard() -> Result<(), String> {
     Ok(())
 }
 fn confirm() -> Result<(), String> {
-    if std::env::var_os("AGENT_RELAY_PARENT_TASK_ID").is_some()
-        || std::env::var_os("AGENT_RELAY_TEAM_TOKEN").is_some()
-        || std::env::var_os("AGENT_RELAY_WORKER_TOKEN").is_some()
-    {
-        return Err("delegated agents cannot change owner preferences".into());
-    }
+    owner()?;
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("changes require an interactive owner terminal".into());
     }
