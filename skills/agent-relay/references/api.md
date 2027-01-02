@@ -240,7 +240,7 @@ ten `items`: the newest first, but in `needsYou` the ones that wait longest firs
 has `kind`, `id`, `project` (`{id, name}` or `null`), `agent` and `at`. Where they apply it
 also has `teamId`, `title`, `status` (`queued` or `running`), `why` (the reason that Relay recorded, without text from the worker) and
 `next` (a command, or words for the agent with the tool or route). A question to the owner
-can have `choices`, `references` and `revision` while it is open, and then `answer`, and `reportedBy`,
+can have `choices`, `revision`, and `references` while it is open. Then it has `answer`, and `reportedBy`,
 `source` and `interpretation` from the agent that recorded the answer, when it was not the owner. It and
 its answer are cut after 2000 characters, which only older ones exceed. Other
 text is cut after 200 characters.
@@ -267,7 +267,7 @@ The MCP tools `request_decision` and `settle_decision` and the commands `agent-r
 |---|---|---|
 | `POST /v1/decisions` | everyone | Ask: `question`, and optionally `choices` (at most 10), `references` (at most 10 links, files or task IDs that show the background), and `requestId` or `revises`. The owner also sends `cwd`, the folder whose project it belongs to, and `by`, or only `teamId` to ask as the lead of that team, whose inbox then gets the answer. Returns `201`, or `200` with the same question for the same `requestId`. Without a `requestId`, the same words, choices and references of the same asker are the same question while it is open. For a worker that also holds after the answer, which is then in the reply. |
 | `GET /v1/decisions` | everyone | `count` and `decisions`, open ones first and then the 100 settled last. `state=open` or `settled` narrows it, and so does `project=ID` for the owner. |
-| `GET /v1/decisions/:id` | everyone | One question, also by the ID of its earlier words. `waitMs` waits for its answer, with the limits of `GET /v1/tasks/:id`. |
+| `GET /v1/decisions/:id` | everyone | One question. `waitMs` waits for its answer or its change, with the limits of `GET /v1/tasks/:id`. |
 | `POST /v1/decisions/:id/answer` | owner, agent of the project | `answer`. An agent that passes it on can add `source`, where the owner said it, and `interpretation`, what it takes the words to mean. An agent of the project is recorded by its own name. The owner also sends `by`: your name when you pass an answer on, also when the owner typed it in a chat. Only the page and `agent-relay answer` in a terminal send `owner`, and Relay believes it. Returns the `decision` and a `message` that says who hears it. |
 
 A worker sees the questions of its task's project, a team participant those of its team and its
@@ -281,10 +281,10 @@ answer. A question, an answer and an `interpretation` have at most 2000 characte
 `/v1/teams/{teamId}/questions` answers `410` and names the tool that took its place.
 
 An ID names exact words. `revises` with the ID of your own open question puts new words, choices and
-references in its place, under a new ID. Give all of them again. An answer to the earlier ID then gets
-`409 question_changed` with the new words, and records nothing. Reading or waiting with the earlier ID
-gives the changed question, so look at its `id` before you use the answer. `agent-relay ask --wait` ends
-with an error then. A question can change ten times, and then it is `429 too_many_changes`.
+references in its place, under a new ID. Give all of them again. Whoever answers, reads or waits with the
+earlier ID then gets `409 question_changed`, or `409 question_resolved` once there is an answer, with the
+changed question in `decision`. Nothing is recorded, and a wait ends at once. A question can change ten
+times, and then it is `429 too_many_changes`.
 
 A decision has `id`, `project`, `teamId`, `taskId`, `askedBy`, `askedAt`, `question`,
 `choices`, `answer`, `recordedBy` and `answeredAt`. Only when there is one, it also has `references`,

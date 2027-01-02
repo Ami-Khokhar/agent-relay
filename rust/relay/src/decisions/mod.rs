@@ -26,7 +26,7 @@ const ASKED: [&str; 5] = ["question", "choices", "references", "requestId", "rev
 const ANSWERED_WITH: [&str; 3] = ["answer", "source", "interpretation"];
 const SAME_ASKER: &str = "e.run_id=?1 AND q.task_id IS ?2 AND q.project_id IS ?3 AND e.actor=?4";
 const NAMED: &str = "(q.event_id=?1 OR EXISTS(SELECT 1 FROM json_each(q.earlier) WHERE json_extract(value,'$.id')=?1))";
-static ANSWERED: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+static NEWS: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 type Refusal = (u16, Value);
 type Who<'a> = &'a dyn Fn() -> Result<Caller, Refusal>;
@@ -171,17 +171,16 @@ impl Decision {
         json!({"id": self.id, "askedAt": crate::status::epoch(self.asked), "question": self.question, "choices": self.choices, "references": self.references})
     }
 
-    fn resolved(&self, db: &Connection, first: &Answer) -> Refusal {
-        let recorded = if first.recorded_by == OWNER { String::new() } else { format!(", as reported by {}", first.recorded_by) };
-        self.in_the_way(db, "question_resolved", format!("There is an answer to {}{recorded}: \"{}\". The first answer counts. To decide again, ask a new question.", in_words(&self.wording()), first.words))
-    }
-
-    fn changed(&self, db: &Connection) -> Refusal {
-        self.in_the_way(db, "question_changed", format!("This question was changed. It is now: {}. Nothing was recorded, because an answer counts only for what the owner saw. The changed question waits for the owner with the ID {}.", in_words(&self.wording()), self.id))
-    }
-
-    fn in_the_way(&self, db: &Connection, code: &str, message: String) -> Refusal {
-        let (status, mut refusal) = refuse(409, code, message);
+    fn refusal(&self, db: &Connection) -> Refusal {
+        let changed = if self.earlier.is_empty() { "" } else { "This question was changed. " };
+        let words = in_words(&self.wording());
+        let (status, mut refusal) = match &self.answer {
+            Some(first) => {
+                let recorded = if first.recorded_by == OWNER { String::new() } else { format!(", as reported by {}", first.recorded_by) };
+                refuse(409, "question_resolved", format!("{changed}There is an answer to {words}{recorded}: \"{}\". The first answer counts. To decide again, ask a new question.", first.words))
+            }
+            None => refuse(409, "question_changed", format!("{changed}An answer to the earlier words does not count. It is now: {words}, and waits for the owner with the ID {}.", self.id)),
+        };
         match self.named(db) {
             Ok(named) => refusal["decision"] = named,
             Err(unreadable) => return unreadable,
@@ -201,7 +200,7 @@ impl Decision {
     }
 }
 
-pub(crate) fn in_words(wording: &Value) -> String {
+fn in_words(wording: &Value) -> String {
     let quoted = |field: &str| wording[field].as_array().into_iter().flatten().filter_map(Value::as_str).map(|text| format!("\"{text}\"")).collect::<Vec<_>>().join(", ");
     let listed = [(", with the choices ", quoted("choices")), (", see ", quoted("references"))];
     let listed: String = listed.iter().filter(|(_, texts)| !texts.is_empty()).map(|(label, texts)| format!("{label}{texts}")).collect();
@@ -314,11 +313,8 @@ impl Ask {
         if self.is(&found.wording()) {
             return Ok((200, found.named(db)?));
         }
-        if let Some(first) = &found.answer {
-            return Err(found.resolved(db, first));
-        }
-        if found.id != id {
-            return Err(found.changed(db));
+        if found.id != id || found.answer.is_some() {
+            return Err(found.refusal(db));
         }
         if found.earlier.len() >= CHANGES {
             return Err(refuse(429, "too_many_changes", format!("This question was already changed {CHANGES} times. Leave it as it is, and go on with work that does not depend on it.")));
@@ -353,6 +349,7 @@ impl Ask {
         if let Some(id) = &self.revises {
             let changed = self.change(&tx, asker, id)?;
             tx.commit().map_err(unavailable)?;
+            wake_the_waiting();
             return Ok(changed);
         }
         let Asker { run, task, project, name, open_limit } = asker;
@@ -466,11 +463,11 @@ fn settle(state: &Path, id: &str, caller: &Caller, within: &Option<Reach>, repor
     if !asked.within(within) {
         return Err(not_found());
     }
-    if let Some(first) = &asked.answer {
-        return if asked.id == id && report.is(first) { asked.named(&tx) } else { Err(asked.resolved(&tx, first)) };
+    if asked.id == id && asked.answer.as_ref().is_some_and(|first| report.is(first)) {
+        return asked.named(&tx);
     }
-    if asked.id != id {
-        return Err(asked.changed(&tx));
+    if asked.id != id || asked.answer.is_some() {
+        return Err(asked.refusal(&tx));
     }
     let (answer, at) = (projects::new_id(), projects::now()?);
     let lead: Option<String> = match &asked.run {
@@ -497,9 +494,13 @@ fn settle(state: &Path, id: &str, caller: &Caller, within: &Option<Reach>, repor
     record().map_err(unavailable)?;
     let settled = find(&tx, id)?.named(&tx)?;
     tx.commit().map_err(unavailable)?;
-    drop(ANSWERED.0.lock());
-    ANSWERED.1.notify_all();
+    wake_the_waiting();
     Ok(settled)
+}
+
+fn wake_the_waiting() {
+    drop(NEWS.0.lock());
+    NEWS.1.notify_all();
 }
 
 fn who_hears(engine: &Engine, settled: &Value) -> String {
@@ -594,6 +595,9 @@ fn one(engine: &Engine, who: Who, id: &str, query: &BTreeMap<String, String>) ->
         if !found.within(&reach) {
             return Err(not_found());
         }
+        if found.id != id {
+            return Err(found.refusal(&db));
+        }
         let mut shown = found.named(&db)?;
         if !found.earlier.is_empty() {
             shown["earlier"] = json!(found.earlier);
@@ -602,7 +606,7 @@ fn one(engine: &Engine, who: Who, id: &str, query: &BTreeMap<String, String>) ->
     };
     let mut seen = look();
     if wait > 0 && matches!(seen, Ok((false, _))) {
-        let between_answers = ANSWERED.0.lock().unwrap_or_else(|e| e.into_inner());
+        let between_answers = NEWS.0.lock().unwrap_or_else(|e| e.into_inner());
         let still_open = |_: &mut ()| {
             match look() {
                 Err((500, _)) => {}
@@ -610,7 +614,7 @@ fn one(engine: &Engine, who: Who, id: &str, query: &BTreeMap<String, String>) ->
             }
             matches!(seen, Ok((false, _)))
         };
-        drop(ANSWERED.1.wait_timeout_while(between_answers, Duration::from_millis(wait), still_open));
+        drop(NEWS.1.wait_timeout_while(between_answers, Duration::from_millis(wait), still_open));
     }
     Ok((200, json!({"decision": seen?.1})))
 }

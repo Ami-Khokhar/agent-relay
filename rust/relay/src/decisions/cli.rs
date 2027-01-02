@@ -1,4 +1,4 @@
-use crate::{client, decisions, status::{quoted, render_decisions}};
+use crate::{client, status::{quoted, render_decisions}};
 use clap::Args;
 use serde_json::{json, Value};
 use std::{io::IsTerminal, thread, time::Duration};
@@ -93,12 +93,7 @@ impl Ask {
         }
         if self.wait {
             eprintln!("Question {id} waits for the owner. If this command is cut off, agent-relay status shows the answer.");
-            let settled = wait_for_answer(id)?;
-            if settled["id"] != id {
-                let now = decisions::in_words(&settled);
-                return Err(printable(&format!("This question was changed. It is now: {now}, and the answer to that is: \"{}\"", settled["answer"].as_str().unwrap_or(""))));
-            }
-            print_answer(&settled);
+            print_answer(&wait_for_answer(id)?);
             return Ok(());
         }
         println!("The question waits for the owner{}:{}", place(&asked), quoted("", &self.question, 2));
@@ -138,6 +133,7 @@ fn wait_for_answer(id: &str) -> Result<Value, String> {
                 }
                 thread::sleep(RETRY);
             }
+            Err(e) if matches!(e.code.as_deref(), Some("question_changed" | "question_resolved")) => return Err(printable(&explained(e))),
             Err(e) => return Err(format!("Cannot wait any longer: {}. The question stays with the owner.", explained(e).trim_end_matches('.'))),
         }
     }

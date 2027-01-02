@@ -288,9 +288,8 @@ pub fn query(filters: &BTreeMap<String, String>) -> Result<Value, String> {
                     {
                         continue;
                     }
-                    let thread = thread
-                        .filter(|x| !x.is_empty())
-                        .unwrap_or_else(|| id.clone());
+                    let before = thread.filter(|x| !x.is_empty() && *x != id);
+                    let thread = before.clone().filter(|_| kind != "user_question").unwrap_or_else(|| id.clone());
                     let status = questions
                         .get(&id)
                         .map(|a| {
@@ -311,7 +310,7 @@ pub fn query(filters: &BTreeMap<String, String>) -> Result<Value, String> {
                         });
                     let reply_to = reply_to_col
                         .filter(|s| !s.is_empty())
-                        .or_else(|| (thread != id).then(|| thread.clone()));
+                        .or(before);
                     messages.push(json!({"id":format!("team:{team}:{id}"),"threadId":thread,"replyTo":reply_to,"surface":"team","author":actor,"recipients":recipient.into_iter().filter(|s|!s.is_empty()).collect::<Vec<_>>(),"kind":kind,"requestKind":request_kind,"body":body,"created":created,"context":{"teamId":team,"assignmentId":assignment},"status":status,"delivery":deliveries.get(&id).cloned().unwrap_or_default()}));
                 }
             }

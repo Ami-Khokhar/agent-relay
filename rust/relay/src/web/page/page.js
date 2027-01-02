@@ -122,6 +122,7 @@
     node.append(element('p', 'title', item.title ?? item.agent ?? kind));
     if (item.references) node.append(places('See:', item.references));
     if (item.answer) node.append(element('p', 'words', item.answer));
+    if (item.answer && item.choices) node.append(element('p', 'places', `Choices: ${item.choices.join(', ')}`));
     if (item.interpretation) node.append(element('p', 'places', `${item.reportedBy} takes this to mean: ${item.interpretation}`));
     if (item.source) node.append(places('Said in:', [item.source]));
     if (item.why) node.append(element('p', 'why', item.why));

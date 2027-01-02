@@ -152,13 +152,14 @@ pub(crate) fn question(found: &Value) -> Value {
         for field in ["source", "interpretation"].into_iter().filter(|field| found[field].is_string()) {
             item[field] = found[field].clone();
         }
-    } else {
-        for field in ["choices", "references"].into_iter().filter(|field| found[field].as_array().is_some_and(|texts| !texts.is_empty())) {
-            item[field] = found[field].clone();
-        }
-        if found["revision"].is_u64() {
-            item["revision"] = found["revision"].clone();
-        }
+    } else if found["references"].is_array() {
+        item["references"] = found["references"].clone();
+    }
+    if found["choices"].as_array().is_some_and(|choices| !choices.is_empty()) {
+        item["choices"] = found["choices"].clone();
+    }
+    if found["revision"].is_u64() {
+        item["revision"] = found["revision"].clone();
     }
     item
 }

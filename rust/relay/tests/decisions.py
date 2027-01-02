@@ -568,65 +568,69 @@ class DecisionTest(unittest.TestCase):
         first = self.ask('Drop the table?', by='codex', choices=['yes', 'no'], references=['task-1'])
         path = '/v1/decisions/%s' % first['id']
         heard = []
-        waiter = threading.Thread(target=lambda: heard.append(self.request('GET', path + '?waitMs=15000')['decision']))
+        waiter = threading.Thread(target=lambda: heard.append(self.relay.request('GET', path + '?waitMs=9000')))
         waiter.start()
+        time.sleep(.3)
         new = {'question': 'Drop the table and its backup?', 'choices': ['both', 'none'], 'revises': first['id'], 'by': 'codex'}
         second = self.ask(**new)
         self.assertNotEqual(second['id'], first['id'])
         self.assertEqual((second['question'], second['choices'], second['revision'], second['askedAt'], 'references' in second),
                          ('Drop the table and its backup?', ['both', 'none'], 2, first['askedAt'], False))
-        read = self.request('GET', path)['decision']
+        waiter.join(5)
+        self.assertEqual([(status, reply['error'], reply['decision']) for status, reply in heard], [(409, 'question_changed', second)])
+        read = self.request('GET', '/v1/decisions/' + second['id'])['decision']
         self.assertEqual(read, {**second, 'earlier': [{field: first[field] for field in ('id', 'askedAt', 'question', 'choices', 'references')}]})
         self.assertEqual(self.ask(**new), second)
 
         late = self.from_a_terminal('answer', first['id'], 'yes')
         self.assertEqual((late.returncode, late.stdout), (2, ''))
-        for text in ('It is now: "Drop the table and its backup?", with the choices "both", "none".', 'Nothing was recorded', second['id']):
+        for text in ('It is now: "Drop the table and its backup?", with the choices "both", "none", and waits', 'earlier words does not count', second['id']):
             self.assertIn(text, late.stderr)
-        self.assertEqual(late.stderr, 'error: %s\n' % self.refusal('settle_decision', id=first['id'], answer='yes'))
+        for refusal in (self.refusal('settle_decision', id=first['id'], answer='yes'), self.refusal('request_decision', id=first['id'], waitMs=9000)):
+            self.assertEqual(late.stderr, 'error: %s\n' % refusal)
         refused = self.request('POST', path + '/answer', {'answer': 'yes', 'by': 'owner'}, 409)
         self.assertEqual((refused['error'], refused['decision']), ('question_changed', second))
         self.assertEqual(self.request('POST', '/v1/decisions', {**new, 'question': 'Else?', 'cwd': str(self.root / 'shop')}, 409)['error'], 'question_changed')
         waiting, = self.status()['needsYou']['items']
         self.assertEqual((waiting['id'], waiting['title'], waiting['revision']), (second['id'], second['question'], 2))
         self.assertIn('changed since it was first asked', ' '.join(self.from_a_terminal('status').stdout.split()))
-        for reply in (self.decisions()[0], self.use_tool('request_decision', id=first['id'])):
+        for reply in (self.decisions()[0], self.use_tool('request_decision', id=second['id'])):
             self.assertEqual(reply, second)
         with contextlib.closing(sqlite3.connect(self.relay.state / 'teams.sqlite3')) as db:
             rows = db.execute('SELECT e.id,e.body,q.choices FROM user_questions q JOIN events e ON e.id=q.event_id').fetchall()
         self.assertEqual(rows, [(second['id'], second['question'], '["both","none"]')])
 
-        self.assertEqual(heard, [])
         self.assertEqual(self.from_a_terminal('answer', second['id'], 'both').returncode, 0)
-        waiter.join(20)
-        self.assertEqual([(found['id'], found['answer']) for found in heard], [(second['id'], 'both')])
         self.relay.stop()
         self.relay.start()
-        self.assertEqual(self.request('GET', path)['decision'], heard[0])
+        refused = self.request('GET', path, expected=409)
+        self.assertEqual((refused['error'], refused['decision']['answer']), ('question_resolved', 'both'))
+        decided, = self.status()['decided']['items']
+        self.assertEqual((decided['choices'], decided['revision']), (['both', 'none'], 2))
         for earlier in ('both', 'yes'):
             refused = self.request('POST', path + '/answer', {'answer': earlier, 'by': 'owner'}, 409)
             self.assertEqual(refused['error'], 'question_resolved')
-            self.assertIn('There is an answer to "Drop the table and its backup?", with the choices "both", "none": "both"', refused['message'])
+            self.assertIn('This question was changed. There is an answer to "Drop the table and its backup?", with the choices "both", "none": "both"', refused['message'])
         again = self.request('POST', '/v1/decisions', {'question': 'Else?', 'revises': second['id'], 'by': 'codex', 'cwd': str(self.root / 'shop')}, 409)
         self.assertEqual((again['error'], again['decision']['answer']), ('question_resolved', 'both'))
         self.assertEqual(self.ask(**new)['answer'], 'both')
         self.assertEqual(len(self.decisions()), 1)
 
     def test_an_agent_never_gets_an_answer_to_other_words_as_its_own(self):
-        for changed in (['Keep the table?'], ['Drop the table?', '-o', 'drop all', '-o', 'keep all']):
+        self.team()
+        for changed in (['Keep the\x1b table?'], ['Drop the table?', '-o', 'drop all', '-o', 'keep all']):
             heard = []
             waiter = threading.Thread(target=lambda: heard.append(self.from_an_agent('ask', 'Drop the table?', '-o', 'keep all', '-o', 'drop all', '--wait')))
             waiter.start()
             first = self.open_question()
             self.assertEqual(self.from_an_agent('ask', *changed, '--revises', first['id']).returncode, 0)
+            waiter.join(5)
             second = self.open_question()
-            self.request('POST', '/v1/decisions/%s/answer' % second['id'], {'answer': 'yes\x1b[2J', 'by': 'owner'})
-            waiter.join(20)
             self.assertEqual((heard[0].returncode, heard[0].stdout), (2, ''))
-            self.assertIn('This question was changed', heard[0].stderr)
-            self.assertIn('It is now: "%s"' % changed[0], heard[0].stderr)
-            self.assertIn('the answer to that is: "yes', heard[0].stderr)
-            self.assertNotIn('\x1b', heard[0].stderr)
+            self.assertIn('error: This question was changed.', heard[0].stderr)
+            self.assertIn('It is now: "%s"' % changed[0].replace('\x1b', ' '), heard[0].stderr)
+            self.assertIn(second['id'], heard[0].stderr)
+            self.request('POST', '/v1/decisions/%s/answer' % second['id'], {'answer': 'yes', 'by': 'owner'})
 
         reword = 'agent-relay ask "Keep the branch?" --revises $(agent-relay ask "Drop the branch?" | grep -oE "[0-9a-f]{32}") && agent-relay ask "Keep the branch?" --wait'
         task = self.start('shopper', ['/bin/sh', '-c', reword], ['agent-relay', 'ask', 'Drop the branch?'], ['agent-relay', 'ask', 'Keep the branch?'])
@@ -641,9 +645,9 @@ class DecisionTest(unittest.TestCase):
     def test_a_change_of_the_choices_or_the_background_alone_is_shown_in_the_refusal(self):
         first = self.ask('Which one?', choices=['1 keep', '2 delete'], by='codex')
         second = self.ask('Which one?', choices=['1 delete', '2 keep'], by='codex', revises=first['id'])
-        self.assertIn('"Which one?", with the choices "1 delete", "2 keep".', self.from_a_terminal('answer', first['id'], '1').stderr)
+        self.assertIn('"Which one?", with the choices "1 delete", "2 keep", and waits', self.from_a_terminal('answer', first['id'], '1').stderr)
         self.ask('Which one?', choices=['1 delete', '2 keep'], references=['pull/8'], by='codex', revises=second['id'])
-        self.assertIn('"2 keep", see "pull/8".', self.from_a_terminal('answer', second['id'], '1').stderr)
+        self.assertIn('"2 keep", see "pull/8", and waits', self.from_a_terminal('answer', second['id'], '1').stderr)
         self.assertEqual(len(self.decisions('?state=open')), 1)
 
     def test_a_new_command_still_asks_an_earlier_relay(self):
@@ -683,7 +687,7 @@ class DecisionTest(unittest.TestCase):
                 thread.start()
             for thread in threads:
                 thread.join()
-            kept = self.request('GET', '/v1/decisions/' + first['id'])['decision']
+            kept, = (found for found in self.decisions() if found['question'].endswith(' %d?' % n))
             outcome = (replies['answer'][0], replies['words'][0], kept['question'], kept['answer'])
             self.assertIn(outcome, [(200, 409, 'Question %d?' % n, 'yes'), (409, 201, 'Other %d?' % n, None)])
 
@@ -706,7 +710,8 @@ class DecisionTest(unittest.TestCase):
         code, changed = sends(ann, question='Keep it for a year?', revises=asked['id'])
         self.assertEqual((code, changed['decision']['askedBy'], changed['decision']['revision']), (201, 'ann', 2))
         self.assertEqual(self.relay.request('GET', '/v1/decisions/' + asked['id'], token=blogger)[0], 404)
-        self.assertEqual(self.relay.request('GET', '/v1/decisions/' + asked['id'], token=bob)[1]['decision']['question'], 'Keep it for a year?')
+        code, seen = self.relay.request('GET', '/v1/decisions/' + asked['id'], token=bob)
+        self.assertEqual((code, seen['decision']['question']), (409, 'Keep it for a year?'))
         team = self.team()
         token = self.request('POST', '/v1/teams/%s/credentials' % team, {'participantId': 'writer'})['token']
         mine = sends(token, question='Port?')[1]['decision']
@@ -724,6 +729,9 @@ class DecisionTest(unittest.TestCase):
         states = {item['body']: item['status'] for item in self.request('GET', '/v1/history/conversations')['messages']}
         self.assertEqual(states, {'Port?': None, 'Which port?': None, 'Which port for the page?': 'pending'})
         self.use_tool('settle_decision', id=third['id'], answer=EXACT)
+        for asked, said in ((second, ['Which port?']), (third, ['Which port for the page?', EXACT])):
+            thread = self.request('GET', '/v1/history/conversations?threadId=' + asked['id'])['messages']
+            self.assertEqual(sorted(item['body'] for item in thread), sorted(said))
         event, = self.request('GET', '/v1/teams/%s/inbox?unreadOnly=true' % team)['events']
         self.assertEqual((event['body'], event['thread_id']), (EXACT, third['id']))
         self.assertEqual(self.request('GET', '/v1/teams/' + team)['team']['questions'], [])
@@ -976,9 +984,10 @@ class DecisionTest(unittest.TestCase):
             self.assertLessEqual(max(map(len, shown.splitlines())), 80)
             self.assertIn('      answer: one\n        two wide', shown)
         lines = ['w%d' % n for n in range(400)]
+        before = len(self.from_a_terminal('status').stdout.splitlines())
         self.ask('\n'.join(lines))
         shown = self.from_a_terminal('status').stdout.splitlines()
-        self.assertLess(len(shown), 80)
+        self.assertLess(len(shown) - before, 62)
         self.assertEqual([word for word in ' '.join(shown).split() if word in lines], lines)
         said = self.from_a_terminal('ask', 'Third\x1b[2J?').stdout
         self.assertNotIn('\x1b', said)
