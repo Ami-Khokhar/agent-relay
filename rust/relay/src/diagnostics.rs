@@ -389,6 +389,16 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_service_names_rollback_only_when_a_version_is_kept() {
+        let base = url::Url::parse("http://127.0.0.1:43999").unwrap();
+        let mut service = json!({"definition":"relay.plist","port":43999,"log":"/nonexistent/relay.log","rollback":null});
+        let without = service_that_does_not_answer(&service, Some(&base)).unwrap();
+        assert!(without.contains("`agent-relay install`") && !without.contains("rollback"), "{without}");
+        service["rollback"] = json!({"revision":{"version":"0.4.0"},"replacedAt":1});
+        assert!(service_that_does_not_answer(&service, Some(&base)).unwrap().contains("`agent-relay rollback`"));
+    }
+
+    #[test]
     fn layers_take_capabilities_from_effective_and_never_copy_secrets() {
         let effective = json!({"policy":{"readOnly":"supported"},"sessions":{"resume":true,"steer":false},"communication":{"teamMessaging":true}});
         assert_eq!(caps_of(&effective), Caps { read_only: true, resume: true, steer: false, team: true });
