@@ -22,6 +22,7 @@ pub(crate) enum Place {
 pub(crate) struct ProjectFolders {
     state: PathBuf,
     db: Mutex<Option<Connection>>,
+    creating: Mutex<()>,
     repositories: Mutex<HashMap<PathBuf, Repository>>,
 }
 
@@ -36,6 +37,7 @@ impl ProjectFolders {
         Self {
             state: state.to_owned(),
             db: Mutex::new(None),
+            creating: Mutex::new(()),
             repositories: Mutex::new(HashMap::new()),
         }
     }
@@ -128,6 +130,10 @@ impl ProjectFolders {
     }
 
     pub(crate) fn create(&self, repository: &Path, deadline: Instant) -> Joined {
+        let _turn = held(&self.creating);
+        if let Some(project) = self.known(repository)? {
+            return Ok(Some(project));
+        }
         let name = repository
             .to_str()
             .and_then(|path| path.rsplit('/').next())
@@ -342,6 +348,19 @@ pub(crate) mod tests {
             .unwrap();
         assert!(String::from_utf8_lossy(&other_process.stderr).contains("database is locked"), "{other_process:?}");
         std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn a_late_first_task_takes_the_project_that_was_made_meanwhile_from_a_busy_store() {
+        let root = scratch("git init -q shop");
+        let (folders, shop) = (ProjectFolders::new(&root.join("state")), root.join("shop"));
+        let made = folders.create(&shop, Instant::now() + TIME_LIMIT);
+        assert!(matches!(made, Ok(Some(_))));
+        let busy = projects::open_for_write(&root.join("state"), TIME_LIMIT).unwrap();
+        busy.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(folders.create(&shop, Instant::now()), made);
+        drop(busy);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
