@@ -156,6 +156,31 @@ class Owner(unittest.TestCase):
             self.assertEqual(run_on_terminal(change, env, b'yes\n')[0], 0)
             self.assertEqual(json.loads(path.read_text())['policies']['global']['changes'], {'concurrency': 7})
 
+    def test_the_owner_chooses_how_much_to_delegate_with_one_enter_or_field_by_field(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path, registry = Path(folder) / 'preferences.json', Path(folder) / 'agents.json'
+            registry.write_text('{"agents": [{"id": "worker", "command": "/bin/echo"}]}')
+            env = {**os.environ, 'AGENT_RELAY_PREFERENCES_FILE': str(path), 'AGENT_RELAY_AGENTS_FILE': str(registry)}
+            configure = [str(BINARY), 'preferences', 'configure']
+
+            def chosen():
+                return json.loads(path.read_text())['policies']['global']['changes']
+            for refused, extra in ((b'\nyes\n', {'AGENT_RELAY_PARENT_TASK_ID': 'task'}), (b'\nno\n', {}), (b'huge\nyes\n', {}),
+                                   (b'customize\n\nstranger\n', {})):
+                with self.subTest(typed=refused):
+                    self.assertNotEqual(run_on_terminal(configure, {**env, **extra}, refused)[0], 0)
+                    self.assertFalse(path.exists())
+            self.assertEqual(run_on_terminal(configure, env, b'\nyes\n')[0], 0)
+            medium = {'mode': 'balanced', 'concurrency': 3, 'maxTasks': 6, 'maxDepth': 1, 'timeoutMs': 900000,
+                      'retries': 1, 'reviewers': 1}
+            self.assertEqual(chosen(), {'profile': 'medium', **medium})
+            typed = b'customize\naggressive\nworker\n\n\n2\n\n\n10\n\n\nAsk first\nyes\n'
+            code, shown, _ = run_on_terminal(configure, env, typed)
+            self.assertEqual(code, 0, shown)
+            named = {'routing': {'light': 'worker'}, 'concurrency': 2, 'timeoutMs': 600000, 'guidance': 'Ask first'}
+            self.assertEqual(chosen(), {'profile': 'aggressive', 'mode': 'proactive', 'maxTasks': 15, 'maxDepth': 2,
+                                        'retries': 2, 'reviewers': 2, **named})
+
 
 if __name__ == '__main__':
     unittest.main()

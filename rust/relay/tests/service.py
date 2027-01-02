@@ -5222,6 +5222,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         from urllib.parse import quote
         second_page = self.request('GET', '/v1/history/conversations?limit=1&cursor=' + quote(first_page['nextCursor']))[1]
         self.assertNotEqual(first_page['messages'][0]['id'], second_page['messages'][0]['id'])
+        for query in ('cursor=a', 'surface=team&cursor=' + quote(first_page['nextCursor'])):
+            self.assertEqual(self.request('GET', '/v1/history/conversations?' + query)[0], 400, query)
 
     def test_modern_mcp_skills_embedded_bytes(self):
         prefix, version, root = 'io.modelcontextprotocol/', '2026-07-28', 'skill://agent-relay/'
