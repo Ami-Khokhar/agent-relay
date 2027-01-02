@@ -121,47 +121,50 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, io::{self, IsTerminal}};
 
 #[derive(Parser)]
-#[command(name = "agent-relay", about = "Local relay client")]
+#[command(name = "agent-relay", about = "A shared place where people and agents work together on projects")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
 }
 #[derive(Subcommand)]
 enum Command {
-    Console(console_server::Console),
-    Doorway(doorway_read::Doorway),
-    Serve,
-    Inbox(Inbox),
-    /// Send and read team messages as a worker launched by Relay
-    Team(team_cli::Team),
-    History(History),
-    Usage(Filters),
-    Sessions {
-        #[command(subcommand)]
-        action: Session,
-    },
     #[command(about = "Show what needs you, what is stuck, what runs and what is done")]
     Status {
         #[arg(long, help = "Only this project, by its ID or exact name")]
         project: Option<String>,
         #[arg(long, default_value = status::WINDOW, help = "How far back stuck and done reach, such as 45m, 12h or 3d")]
         since: String,
-        #[arg(long)]
+        #[arg(long, help = "Print the answer as JSON on one line")]
         json: bool,
     },
+    /// Preview, submit, poll, wait on, and save task outputs without a shell wrapper
+    Tasks(tasks::TasksCli),
+    #[command(about = "Read and handle the messages that wait for one agent or person")]
+    Inbox(Inbox),
+    #[command(about = "List past tasks or messages")]
+    History(History),
+    #[command(about = "Count tasks, time and tokens")]
+    Usage(Filters),
+    #[command(about = "Name a session, so that its tasks are easy to find again")]
+    Sessions {
+        #[command(subcommand)]
+        action: Session,
+    },
+    #[command(about = "Show or change how much your agents may delegate")]
+    Preferences(preferences_cli::Preferences),
     /// Report caller, daemon and worker readiness with a recovery action; never starts the relay
     Diagnose {
-        #[arg(long)]
+        #[arg(long, help = "Also check whether this agent can start")]
         agent: Option<String>,
-        #[arg(long, value_parser = ["readOnly", "resume", "steer", "teamMessaging"])]
+        #[arg(long, value_parser = ["readOnly", "resume", "steer", "teamMessaging"], help = "Also check that the agent can do this")]
         require: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Also ask the agent whether it is signed in, without running a model; only pi answers")]
         check: bool,
-        #[arg(long)]
+        #[arg(long, help = "Print the answer as JSON on one line")]
         json: bool,
     },
-    Inspect(Inspect),
-    Mcp,
+    /// Print the relay address, releases page, token file and checkout
+    Info,
     /// Create the registry and the `agent-relay` command, and print the MCP registrations
     Setup {
         /// Also copy the agent-relay skill into each client's skill folder
@@ -176,17 +179,25 @@ enum Command {
         #[arg(long, default_value_t = 120, help = "How long the new relay may take to answer")]
         wait_seconds: u64,
     },
-    #[command(about = "Stop and remove the relay, the artifact service, the command and the program; keep your data")]
-    Uninstall,
-    Preferences(preferences_cli::Preferences),
-    /// Preview, submit, poll, wait on, and save task outputs without a shell wrapper
-    Tasks(tasks::TasksCli),
+    #[command(about = "Check for, approve and install releases")]
     Release {
         #[command(subcommand)]
         action: Release,
     },
-    /// Print the relay address, releases page, token file and checkout
-    Info,
+    #[command(about = "Stop and remove the relay, the artifact service, the command and the program; keep your data")]
+    Uninstall,
+    #[command(about = "Run the relay in this terminal")]
+    Serve,
+    #[command(about = "Serve the Relay tools to a coding agent over standard input and output")]
+    Mcp,
+    /// Send and read team messages as a worker launched by Relay
+    Team(team_cli::Team),
+    #[command(about = "Serve the owner's console, a page on this computer that opens with a one-use code")]
+    Console(console_server::Console),
+    #[command(about = "Decide on tasks that connected apps ask for, and manage their keys")]
+    Doorway(doorway_read::Doorway),
+    #[command(about = "Read past tasks or usage from the files of the relay, also when it is not running")]
+    Inspect(Inspect),
 }
 #[derive(Subcommand)]
 enum Release {
@@ -195,149 +206,175 @@ enum Release {
     /// Download, prepare and apply the approved release
     Install {
         #[arg(long, default_value_t = 120)]
+        #[arg(help = "How long this step may take, 1 to 600 seconds")]
         wait_seconds: u64,
     },
+    #[command(about = "Check a downloaded package and make it ready to install")]
     PrepareNative {
-        #[arg(long)]
+        #[arg(long, help = "Tag of the approved release, such as v1.2.0")]
         tag: String,
-        #[arg(long)]
+        #[arg(long, help = "Downloaded package file")]
         package: std::path::PathBuf,
-        #[arg(long)]
+        #[arg(long, help = "Downloaded identity file; needs --manifest")]
         identity: Option<std::path::PathBuf>,
-        #[arg(long)]
+        #[arg(long, help = "Downloaded manifest file; needs --identity")]
         manifest: Option<std::path::PathBuf>,
-        #[arg(long, default_value_t = 120)]
+        #[arg(long, default_value_t = 120, help = "How long this step may take, 1 to 600 seconds")]
         wait_seconds: u64,
     },
+    #[command(about = "Install the prepared package; the earlier program comes back if it fails")]
     ApplyNative {
-        #[arg(long)]
+        #[arg(long, help = "ID that prepare-native printed")]
         transaction_id: String,
-        #[arg(long, default_value_t = 120)]
+        #[arg(long, default_value_t = 120, help = "How long this step may take, 1 to 600 seconds")]
         wait_seconds: u64,
     },
+    #[command(about = "Show an update that is under way")]
     StatusNative,
+    #[command(about = "Finish or undo an update that was cut off")]
     RecoverNative {
+        #[arg(help = "ID from status-native")]
         transaction_id: String,
-        #[arg(long, default_value_t = 120)]
+        #[arg(long, default_value_t = 120, help = "How long this step may take, 1 to 600 seconds")]
         wait_seconds: u64,
     },
+    #[command(about = "Ask GitHub for a newer version, without storing anything")]
     Check {
-        #[arg(long)]
+        #[arg(long, help = "Compare with this version instead of the installed one")]
         installed: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Also offer versions that are not final")]
         include_prereleases: bool,
     },
+    #[command(about = "Show the newest known release and what you decided about it")]
     Updates {
-        #[arg(long)]
+        #[arg(long, help = "Compare with this version instead of the installed one")]
         installed: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Folder of another installation; without it, the one this program runs from")]
         installation: Option<std::path::PathBuf>,
-        #[arg(long)]
+        #[arg(long, help = "Print the answer as JSON on one line")]
         json: bool,
-        #[arg(long)]
+        #[arg(long, help = "Look for a new release first")]
         check: bool,
     },
+    #[command(about = "Put off, skip or cancel a release")]
     Notice {
-        #[arg(long, value_parser = ["snooze", "skip", "cancel"])]
+        #[arg(long, value_parser = ["snooze", "skip", "cancel"], help = "snooze asks again after a day, skip never asks again for this version, cancel takes your yes back")]
         action: String,
-        #[arg(long)]
+        #[arg(long, help = "identityDigest of the release, from release updates --json")]
         identity_digest: String,
-        #[arg(long)]
+        #[arg(long, help = "Folder of another installation; without it, the one this program runs from")]
         installation: Option<std::path::PathBuf>,
     },
+    #[command(about = "Say yes to a release; installs nothing")]
     ApproveRelease {
-        #[arg(long)]
+        #[arg(long, help = "Folder of another installation; without it, the one this program runs from")]
         installation: Option<std::path::PathBuf>,
-        #[arg(long)]
+        #[arg(long, help = "identityDigest of the release; without it, the one that waits for your answer")]
         identity_digest: Option<String>,
     },
+    #[command(about = "Look for new releases from time to time")]
     UpdatesEnable {
-        #[arg(long)]
+        #[arg(long, help = "Folder of another installation; without it, the one this program runs from")]
         installation: Option<std::path::PathBuf>,
     },
+    #[command(about = "Stop looking for new releases")]
     UpdatesDisable {
-        #[arg(long)]
+        #[arg(long, help = "Folder of another installation; without it, the one this program runs from")]
         installation: Option<std::path::PathBuf>,
     },
 }
 #[derive(Args)]
 struct Inbox {
-    #[arg(value_parser=["peek","claim","ack","release"])]
+    #[arg(value_parser=["peek","claim","ack","release"], help = "peek only reads, claim takes messages for a while, ack marks one as handled, release gives one back")]
     action: String,
-    #[arg(long = "as")]
+    #[arg(long = "as", help = "Whose messages: the ID of an agent or person")]
     recipient: String,
-    #[arg(long)]
+    #[arg(long, help = "At most this many messages")]
     limit: Option<u32>,
-    #[arg(long)]
+    #[arg(long, help = "Seconds until an unhandled message can be claimed again, 2 to 300; only for claim")]
     lease: Option<u32>,
-    #[arg(long, value_parser=["team","artifact"])]
+    #[arg(long, value_parser=["team","artifact"], help = "Where the message is from; only for ack and release")]
     surface: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "sourceId of the message; only for ack and release")]
     source_id: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "ID of the message; only for ack and release")]
     id: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Receipt that claim gave; only for ack and release")]
     receipt: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Read the receipt from standard input")]
     receipt_stdin: bool,
-    #[arg(long)]
+    #[arg(long, help = "Print the answer as JSON on one line")]
     json: bool,
 }
 #[derive(Args)]
 struct Filters {
-    #[arg(long)]
+    #[arg(long, help = "Only this task")]
     task_id: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Only this task and the tasks that came from it")]
     root_task_id: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Only this session, by its ID")]
     session_id: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Only this agent")]
     agent_id: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Only this workflow")]
     workflow_id: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Only this team")]
     team_id: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Only tasks with this status, such as running or failed")]
     status: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Print the answer as JSON on one line")]
     json: bool,
 }
 #[derive(Args)]
 struct History {
-    #[arg(value_parser=["tasks","conversations"])]
+    #[arg(value_parser=["tasks","conversations"], help = "What to list")]
     kind: String,
     #[command(flatten)]
     filters: Filters,
-    #[arg(long)]
+    #[arg(long, help = "Only messages on this artifact")]
     slug: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Only this conversation")]
     thread_id: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Only messages from here: team or artifact")]
     surface: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Only messages to this agent or person")]
     recipient: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Only messages that nobody handled yet")]
     unread_only: bool,
-    #[arg(long)]
+    #[arg(long, help = "At most this many")]
     limit: Option<u32>,
-    #[arg(long)]
+    #[arg(long, help = "Continue after the last answer: its nextCursor")]
     cursor: Option<String>,
 }
 #[derive(Subcommand)]
 enum Session {
-    Create { name: String },
-    List { name: Option<String> },
-    Rename { id: String, name: String },
+    #[command(about = "Make a session with a name")]
+    Create {
+        #[arg(help = "Name for the session")]
+        name: String,
+    },
+    #[command(about = "List your named sessions")]
+    List {
+        #[arg(help = "Only sessions with this name")]
+        name: Option<String>,
+    },
+    #[command(about = "Change the name of a session")]
+    Rename {
+        #[arg(help = "ID of the session")]
+        id: String,
+        #[arg(help = "New name")]
+        name: String,
+    },
 }
 #[derive(Args)]
 struct Inspect {
-    #[arg(value_parser=["tasks","usage"])]
+    #[arg(value_parser=["tasks","usage"], help = "What to read")]
     kind: String,
     #[command(flatten)]
     filters: Filters,
-    #[arg(long)]
+    #[arg(long, help = "At most this many")]
     limit: Option<u32>,
-    #[arg(long)]
+    #[arg(long, help = "Continue after the last answer: its nextCursor")]
     cursor: Option<String>,
 }
 fn filters(f: &Filters) -> BTreeMap<String, String> {
@@ -960,6 +997,33 @@ fn main() {
     if let Err(e) = result {
         eprintln!("error: {e}");
         std::process::exit(2)
+    }
+}
+
+#[cfg(test)]
+mod help_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn missing(command: &clap::Command, path: &str, found: &mut Vec<String>) {
+        for argument in command.get_arguments().filter(|argument| argument.get_help().is_none()) {
+            found.push(format!("{path} {argument}"));
+        }
+        for command in command.get_subcommands().filter(|command| !command.is_hide_set()) {
+            let path = format!("{path} {}", command.get_name());
+            if command.get_about().is_none() {
+                found.push(path.clone());
+            }
+            missing(command, &path, found);
+        }
+    }
+
+    #[test]
+    fn help_says_what_each_command_and_option_does() {
+        let (mut command, mut found) = (Cli::command(), Vec::new());
+        command.build();
+        missing(&command, "agent-relay", &mut found);
+        assert!(found.is_empty(), "no help for:\n{}", found.join("\n"));
     }
 }
 

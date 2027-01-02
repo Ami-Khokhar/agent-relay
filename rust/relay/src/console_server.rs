@@ -11,23 +11,23 @@ use std::{
 const API: &str = "/api/console/v1";
 #[derive(Args)]
 pub(crate) struct Console {
-    #[arg(long)]
+    #[arg(long, help = "State folder of the doorway's inbox")]
     inbox_state: PathBuf,
-    #[arg(long)]
+    #[arg(long, help = "State folder of the doorway on this computer")]
     local_state: PathBuf,
-    #[arg(long, default_value_t = 43130)]
+    #[arg(long, default_value_t = 43130, help = "Port of the page")]
     port: u16,
-    #[arg(long)]
+    #[arg(long, help = "Team database to show; it is only read")]
     team_db: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, help = "Also show what messages say")]
     show_conversation_text: bool,
-    #[arg(long)]
+    #[arg(long, help = "Let the page make, replace and revoke keys of connected apps")]
     allow_key_management: bool,
-    #[arg(long)]
+    #[arg(long, help = "Let the page deny a job that waits for your yes")]
     allow_job_denial: bool,
-    #[arg(long)]
+    #[arg(long, help = "Folder of another installation; without it, the one this program runs from")]
     release_installation: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, help = "Compare with this version instead of the installed one")]
     release_installed: Option<String>,
 }
 struct Request {
