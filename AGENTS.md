@@ -33,7 +33,7 @@ that holds data.
 1. Read the code of the part, its closest test, and its decisions: `git grep -il <word> docs/decisions`.
 2. Write a test that fails. [How to write one](rust/relay/tests/AGENTS.md).
 3. Run the closest tests after each edit:
-   - `python3 scripts/ci_tests.py projects -k moved` builds Relay and runs tests of the running program.
+   - `python3 scripts/ci_tests.py projects -k moves` builds Relay and runs tests of the running program.
    - `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay teams::` runs the
      unit tests in the folder `teams`.
 4. See it as a person or an agent would: `python3 scripts/try_relay.py agent-relay status` starts a

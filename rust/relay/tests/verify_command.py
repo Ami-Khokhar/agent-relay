@@ -156,26 +156,39 @@ class Documents(unittest.TestCase):
 
 
 class Commands(unittest.TestCase):
-    def problems(self, **documents):
+    def problems(self, place, command):
+        files = {'rust/relay/src/releases/mod.rs': 'mod swap;\n', 'rust/relay/src/releases/swap.rs': '#[test]\nfn swaps() {}\n',
+                 'rust/relay/src/setup.rs': 'fn run() {}\n', 'rust/relay/tests/helper.py': 'def free_port(): pass\n',
+                 'rust/relay/tests/projects.py': 'class Projects:\n    def test_the_owner_moves_a_folder(self): pass\n',
+                 'rust/relay/tests/status.py': 'class Status:\n    def test_it_is_short(self): pass\n', place: command}
         with tempfile.TemporaryDirectory() as folder:
-            places = {'workflow': '.github/workflows/checks.yml', 'parent': 'rust/relay/src/releases/mod.rs',
-                      'tested': 'rust/relay/src/releases/swap.rs', 'untested': 'rust/relay/src/setup.rs'}
-            files = {'parent': 'mod swap;\n', 'tested': '#[test]\nfn swaps() {}\n', 'untested': 'fn run() {}\n', **documents}
             for name, text in files.items():
-                path = Path(folder) / places[name]
+                path = Path(folder) / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text)
             return load_verify().check_commands(Path(folder))
 
-    def test_a_workflow_that_runs_rust_tests_by_name_names_a_module_that_has_some(self):
-        step = '      - run: cargo test --locked --manifest-path rust/relay/Cargo.toml %s\n'
-        for name in ('', '--bin agent-relay', 'releases::swap', 'releases::', '--bin agent-relay \\\n          swap:: -- --list'):
-            with self.subTest(name=name):
-                self.assertEqual(self.problems(workflow=step % name), [])
-        for name in ('release_swap', 'releases::gone', 'setup::'):
-            with self.subTest(name=name):
-                self.assertEqual(self.problems(workflow=step % name), [
-                    f'.github/workflows/checks.yml: no module with a test is named {name}'])
+    def test_a_command_for_rust_tests_names_a_module_that_has_some(self):
+        for place, command in (('.github/workflows/checks.yml', '      - run: %s\n'), ('AGENTS.md', 'Run `%s`.\n'), ('docs/guide.md', '```sh\n%s\n```\n')):
+            command %= 'cargo test --locked --manifest-path rust/relay/Cargo.toml %s'
+            for name in ('', '--bin agent-relay', 'releases::swap', 'releases::', '<substring>', '--bin agent-relay \\\n  swap:: -- --list'):
+                with self.subTest(place=place, name=name):
+                    self.assertEqual(self.problems(place, command % name), [])
+            for name in ('release_swap', 'releases::gone', 'setup::'):
+                with self.subTest(place=place, name=name):
+                    self.assertEqual(self.problems(place, command % name), [f'{place}: no module with a test is named {name}'])
+
+    def test_a_command_for_python_tests_names_a_file_and_a_test_that_exist(self):
+        command = '```sh\npython3 scripts/ci_tests.py %s   # one file, one name\n```\n'
+        for args in ('', 'projects', '--jobs 2 projects status', 'projects -k moves', '-k moves', '<file> -k <substring>'):
+            with self.subTest(args=args):
+                self.assertEqual(self.problems('AGENTS.md', command % args), [])
+        for args, reason in (('projects -k moved', 'no test in projects has moved in its name'),
+                             ('status -k moves', 'no test in status has moves in its name'),
+                             ('-k moved', 'no test in any file has moved in its name'),
+                             ('projects gone', 'no test file is named gone'), ('helper projects', 'no test file is named helper')):
+            with self.subTest(args=args):
+                self.assertEqual(self.problems('AGENTS.md', command % args), [f'AGENTS.md: {reason}'])
 
 
 class RelayTests(unittest.TestCase):

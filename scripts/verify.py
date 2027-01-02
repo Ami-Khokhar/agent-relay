@@ -30,8 +30,8 @@ ANSWER_RE = re.compile(r"`[45]\d\d (\w+_\w+)`")
 ANSWER_ROW_RE = re.compile(r"^\| [45]\d\d \|([^|]*)\|", re.M)
 SETTING_RE = re.compile(r"\b(?:AGENT_RELAY|A2A_RELAY|AGENT_ARTIFACTS)_[A-Z0-9_]*[A-Z0-9]\b")
 CODE_LINE_RE = re.compile(r"^- Code: (.*)$", re.MULTILINE)
-CARGO_TEST_RE = re.compile(r"cargo test((?: +[^\s`|#;&]+)+)")
-OPTIONS_WITH_A_VALUE = ("--manifest-path", "--bin", "--test")
+TEST_COMMAND_RE = re.compile(r"(cargo test|scripts/ci_tests\.py)((?: +[^\s`|#;&]+)+)")
+OPTIONS_WITH_A_VALUE = ("--manifest-path", "--bin", "--test", "--jobs", "--binary", "-k")
 SKIP_LINK_PREFIXES = ("http://", "https://", "mailto:")
 
 
@@ -127,14 +127,32 @@ def tested_modules(source):
     return ["::".join(place[:-1] if place[-1] == "mod" else place) + "::" for place in places]
 
 
+def missing_python_tests(tests, names, text):
+    files = tuple(f"{Path(name).stem}." for name in names)
+    missing = [f"no test file is named {file[:-1]}" for file in files if not any(test.startswith(file) for test in tests)]
+    if not any(text in test and test.startswith(files or "") for test in tests):
+        missing.append(f"no test in {' '.join(names) or 'any file'} has {text} in its name")
+    return missing
+
+
 def check_commands(root):
+    modules = {f"{crate}/Cargo.toml": tested_modules(root / crate / "src") for crate in ("rust", "rust/relay")}
+    tests = [f"{path.stem}.{test}" for path in (root / "rust/relay/tests").glob("*.py")
+             for test in re.findall(r"^    def (test_\w+)", path.read_text(encoding="utf-8"), re.M)]
     errors = []
-    for doc in sorted((root / ".github/workflows").glob("*.yml")):
-        for line in CARGO_TEST_RE.findall(doc.read_text(encoding="utf-8").replace("\\\n", " ")):
+    for doc in sorted((root / ".github/workflows").glob("*.yml")) + documents(root):
+        text = doc.read_text(encoding="utf-8")
+        code = text if doc.suffix == ".yml" else "\n".join(code_in(text))
+        for program, line in TEST_COMMAND_RE.findall(code.replace("\\\n", " ")):
+            if "<" in line:
+                continue
             options, names = options_and_names(line)
-            source = (root / options.get("--manifest-path", "Cargo.toml")).parent / "src"
-            errors += [f"{doc.relative_to(root).as_posix()}: no module with a test is named {name}" for name in names
-                       if not any(name in module for module in tested_modules(source))]
+            if program == "cargo test":
+                tested = modules.get(options.get("--manifest-path"), [])
+                missing = [f"no module with a test is named {name}" for name in names if not any(name in module for module in tested)]
+            else:
+                missing = missing_python_tests(tests, names, options.get("-k", ""))
+            errors += [f"{doc.relative_to(root).as_posix()}: {reason}" for reason in missing]
     return errors
 
 
