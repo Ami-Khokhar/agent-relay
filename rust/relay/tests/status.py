@@ -444,8 +444,8 @@ class StatusTest(unittest.TestCase):
                          (False, {'code': refused['error'], 'message': refused['message']}))
         told = self.mcp(('tools/call', {'name': 'delegate', 'arguments': preview}))[0]['result']
         self.assertTrue(told['isError'])
-        self.assertIn('no task was created', told['content'][0]['text'])
-        self.assertIn('agent-relay diagnose --agent', told['content'][0]['text'])
+        self.assertIn('no task was created', told['structuredContent']['message'])
+        self.assertIn('agent-relay diagnose --agent', told['structuredContent']['message'])
         tool = self.root / 'tool'
         tool.write_text('#!/bin/sh\necho ran\n')
         tool.chmod(0o755)

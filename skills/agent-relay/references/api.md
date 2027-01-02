@@ -610,9 +610,9 @@ request once, POST included: nothing reached the relay, so the re-issued request
 request. When no autostart happens — a non-loopback URL, `A2A_RELAY_AUTOSTART=0`, or a start
 that never becomes healthy — the refusal surfaces as `{ "error": "relay_unreachable" }` and
 is not retried. Every other transport
-failure, a timeout included, comes back as `relay_request_failed` and is never sent again: a
-POST may already have been submitted, so check `list_tasks` by `sessionId` before you
-resubmit. One call is bounded by its wait plus 10 s. Set `A2A_RELAY_AUTOSTART=0`
+failure, a timeout included, comes back as `relay_request_failed` and is never sent again. The
+relay may already have accepted a submission whose answer was lost, so the message of
+`delegate` and `run_workflow` then says where to look before you submit again. One call is bounded by its wait plus 10 s. Set `A2A_RELAY_AUTOSTART=0`
 to disable.
 
 ## Task object fields

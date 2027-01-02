@@ -160,9 +160,6 @@ fn result(v: Value, task_id: Option<String>) -> Value {
     }
     json!({"content":content,"structuredContent":v})
 }
-fn error(e: String) -> Value {
-    json!({"content":[{"type":"text","text":e}],"isError":true})
-}
 pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Value, (i32, String)> {
     let props = schema["inputSchema"]["properties"].as_object().unwrap();
     for (k, v) in args {
@@ -387,7 +384,7 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
         _ => client::task_request(method, &path, None, 0),
     };
     match response {
-        Err(e) => Ok(error(e.to_string())),
+        Err(e) => Ok(e.tool_result()),
         Ok(mut v) => {
             if name == "delegate"
                 && wait > 0

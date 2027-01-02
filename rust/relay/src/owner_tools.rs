@@ -65,10 +65,8 @@ fn relay_within(
     body: Option<Value>,
     timeout: Duration,
 ) -> Result<Value, Value> {
-    crate::client::owner_request(method, path, body.as_ref(), timeout).map_err(|e| {
-        e.reply
-            .unwrap_or_else(|| json!({"error":"relay_request_failed","message":e.message}))
-    })
+    crate::client::owner_request(method, path, body.as_ref(), timeout)
+        .map_err(crate::client::RequestError::into_reply)
 }
 
 fn version_in_manifest(text: &str) -> Option<&str> {

@@ -315,6 +315,22 @@ impl std::fmt::Display for RequestError {
         f.write_str(&self.message)
     }
 }
+impl From<RequestError> for String {
+    fn from(error: RequestError) -> Self {
+        error.message
+    }
+}
+impl RequestError {
+    pub(crate) fn into_reply(self) -> serde_json::Value {
+        self.reply.unwrap_or_else(
+            || serde_json::json!({"error": "relay_request_failed", "message": self.message}),
+        )
+    }
+
+    pub(crate) fn tool_result(self) -> serde_json::Value {
+        crate::owner_tools::tool_result(Err(self.into_reply()))
+    }
+}
 
 /// What `/healthz` reports. It needs no credential, so none is sent and a worker may read it.
 pub(crate) fn health(base: &Url, timeout: Duration) -> Option<serde_json::Value> {
@@ -370,8 +386,8 @@ pub fn request(
     method: &str,
     path: &str,
     body: Option<&serde_json::Value>,
-) -> Result<serde_json::Value, String> {
-    owner_request(method, path, body, Duration::from_secs(10)).map_err(|e| e.message)
+) -> Result<serde_json::Value, RequestError> {
+    owner_request(method, path, body, Duration::from_secs(10))
 }
 
 pub(crate) fn owner_request(
@@ -430,18 +446,31 @@ fn owner_token() -> Result<String, RequestError> {
 
 /// `true` once a relay answers. An error names what kept one from being started.
 fn start_relay(base: &Url) -> Result<bool, RequestError> {
-    crate::autostart::maybe_start(base).map_err(|message| RequestError {
+    crate::autostart::maybe_start(base).map_err(unreachable)
+}
+
+fn unreachable(message: String) -> RequestError {
+    RequestError {
         code: None,
         transport: true,
         reply: Some(serde_json::json!({"error": "relay_unreachable", "message": message})),
         message,
-    })
+    }
 }
 
 fn refused(error: &ureq::Error) -> bool {
     std::iter::successors(Some(error as &dyn std::error::Error), |e| e.source())
         .filter_map(|e| e.downcast_ref::<std::io::Error>())
         .any(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+}
+
+fn unanswered(method: &str, path: &str) -> RequestError {
+    let list = match (method, path) {
+        ("POST", "/v1/tasks") => "list_tasks by requestId or sessionId",
+        ("POST", "/v1/workflows") => "list_workflows by sessionId",
+        _ => return "relay request failed".into(),
+    };
+    format!("relay request failed: no full answer came, but the relay may already have accepted this. Check {list} before you submit again").into()
 }
 
 fn send_request(
@@ -496,10 +525,13 @@ fn send_request(
                 })
                 .map(str::to_owned);
             // Only publish a known, actionable message. Arbitrary relay bodies can contain secrets.
-            let message = match relay_code.as_deref() {
-                Some("invalid_wait") => format!("relay returned HTTP {code}: invalid_wait - retry with a shorter wait and check /healthz limits.maxWaitMs where available"),
-                Some("agent_not_launchable") => format!("relay returned HTTP {code}: agent_not_launchable - the command or folder of this worker is missing, so no task was created. get_relay_status with its agentId, or `agent-relay diagnose --agent ID`, shows which"),
-                Some(c) => format!("relay returned HTTP {code}: {c}"),
+            let advice = match relay_code.as_deref() {
+                Some("invalid_wait") => " - retry with a shorter wait and check /healthz limits.maxWaitMs where available",
+                Some("agent_not_launchable") => " - the command or folder of this worker is missing, so no task was created. get_relay_status with its agentId, or `agent-relay diagnose --agent ID`, shows which",
+                _ => "",
+            };
+            let message = match &relay_code {
+                Some(c) => format!("relay returned HTTP {code}: {c}{advice}"),
                 None => format!("relay returned HTTP {code}"),
             };
             let text = |key: &str| {
@@ -512,7 +544,7 @@ fn send_request(
             let error = text("error").unwrap_or("relay_request_failed");
             let reply = serde_json::json!({
                 "error": error,
-                "message": text("message").unwrap_or(error),
+                "message": format!("{}{advice}", text("message").unwrap_or(error)),
                 "status": code,
             });
             return Err(RequestError {
@@ -522,19 +554,14 @@ fn send_request(
                 reply: Some(reply),
             });
         }
-        Err(e) => {
-            let error = match e.kind() {
-                ureq::ErrorKind::ConnectionFailed => "relay_unreachable",
-                _ => "relay_request_failed",
-            };
+        Err(e) if e.kind() == ureq::ErrorKind::ConnectionFailed => {
+            return Err(unreachable("relay request failed".into()))
+        }
+        Err(_) => {
             return Err(RequestError {
-                code: None,
                 transport: true,
-                message: "relay request failed".into(),
-                reply: Some(
-                    serde_json::json!({"error": error, "message": "relay request failed"}),
-                ),
-            });
+                ..unanswered(method, path)
+            })
         }
     };
     let mut data = Vec::new();
@@ -542,7 +569,7 @@ fn send_request(
         .into_reader()
         .take(8 * 1024 * 1024 + 1)
         .read_to_end(&mut data)
-        .map_err(|_| "failed to read relay response")?;
+        .map_err(|_| unanswered(method, path))?;
     if data.len() > 8 * 1024 * 1024 {
         return Err("relay response too large".into());
     }
@@ -712,7 +739,7 @@ pub fn team_request(
     method: &str,
     path: &str,
     body: Option<&serde_json::Value>,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, RequestError> {
     if !team_path_allowed(method, path) {
         return Err("invalid team path".into());
     }
@@ -729,7 +756,6 @@ pub fn team_request(
         token.to_owned(),
         Duration::from_secs(10),
     )
-    .map_err(|e| e.message)
 }
 
 #[cfg(test)]

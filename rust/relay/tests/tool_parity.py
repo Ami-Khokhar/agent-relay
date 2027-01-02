@@ -513,7 +513,7 @@ class Autostart(unittest.TestCase):
         # The relay it started answered, and refused the made-up credential.
         failed, text = self.finish(team)
         self.assertTrue(failed, text)
-        self.assertIn('HTTP 403', text)
+        self.assertIn('"status":403', text)
         self.assertEqual(len(self.daemons()), 1)
 
     def test_two_clients_start_one_relay(self):

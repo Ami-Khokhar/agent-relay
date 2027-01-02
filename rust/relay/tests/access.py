@@ -139,18 +139,42 @@ class Clients(AccessCase):
         self.assertTrue(self.ask(self.serve(redirect), 'list_agents', {}).get('isError'))
         self.assertEqual(seen, [])
 
-    def test_a_submission_that_may_have_arrived_is_not_sent_twice(self):
+    def test_a_submission_that_may_have_arrived_is_not_sent_twice_and_says_where_to_look(self):
         received = []
 
-        def drop(request):
-            received.append((request.command, request.path))
-            request.rfile.read(int(request.headers.get('Content-Length') or 0))
-            request.close_connection = True
-            request.connection.shutdown(socket.SHUT_RDWR)
-        answer = self.ask(self.serve(drop), 'delegate', {'agentId': 'probe', 'input': 'x'})
-        self.assertTrue(answer.get('isError'), answer)
-        time.sleep(.3)
-        self.assertEqual([call for call in received if call[0] == 'POST'], [('POST', '/v1/tasks')])
+        def cut_off(answer):
+            def handle(request):
+                received.append((request.command, request.path))
+                request.rfile.read(int(request.headers.get('Content-Length') or 0))
+                request.wfile.write(answer)
+                request.close_connection = True
+                request.connection.shutdown(socket.SHUT_RDWR)
+            return handle
+        submissions = (('delegate', {'agentId': 'probe', 'input': 'x'}, '/v1/tasks', 'list_tasks by requestId or sessionId'),
+                       ('run_workflow', {'spec': {'steps': []}}, '/v1/workflows', 'list_workflows by sessionId'))
+        for answer in (b'', b'HTTP/1.1 202 Accepted\r\nContent-Length: 90\r\n\r\n{"id": "a'):
+            url = self.serve(cut_off(answer))
+            for tool, arguments, path, advice in submissions:
+                with self.subTest(tool=tool, answer=answer):
+                    told = self.ask(url, tool, arguments)
+                    self.assertTrue(told.get('isError'), told)
+                    self.assertEqual(told['structuredContent']['error'], 'relay_request_failed')
+                    self.assertIn('may already have accepted', told['structuredContent']['message'])
+                    self.assertIn(advice, told['structuredContent']['message'])
+                    time.sleep(.3)
+                    self.assertEqual([call for call in received if call[0] == 'POST'], [('POST', path)])
+                    received.clear()
+
+    def test_every_tool_names_the_error_code_and_the_status_of_a_refusal(self):
+        relay = self.start()
+        for tool, arguments, code in (
+                ('get_task', {'taskId': 'x'}, 'unknown_task'), ('get_workflow', {'workflowId': 'x'}, 'not_found'),
+                ('get_team', {'teamId': 'x'}, 'run_not_found'), ('rename_session', {'sessionId': 'x', 'name': 'n'}, 'unknown_session')):
+            with self.subTest(tool=tool):
+                told = self.ask(relay.base, tool, arguments)
+                self.assertTrue(told['isError'])
+                self.assertEqual((told['structuredContent']['error'], told['structuredContent']['status']), (code, 404))
+                self.assertEqual(json.loads(told['content'][0]['text']), told['structuredContent'])
 
 
 class Owner(unittest.TestCase):

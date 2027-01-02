@@ -350,7 +350,7 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
                 if inbox || proposal { Some(&body) } else { None },
             ) {
                 Ok(v) => v,
-                Err(e) => return Ok(json!({"content":[{"type":"text","text":e}],"isError":true})),
+                Err(e) => return Ok(e.tool_result()),
             };
             Ok(
                 json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value}),
@@ -424,7 +424,7 @@ fn workflow_call(
     );
     let mut value = match result {
         Ok(v) => v,
-        Err(e) => return Ok(json!({"content":[{"type":"text","text":e}],"isError":true})),
+        Err(e) => return Ok(e.tool_result()),
     };
     let wait = args
         .get(
@@ -473,7 +473,7 @@ fn workflow_call(
                         }
                         break;
                     }
-                    return Ok(json!({"content":[{"type":"text","text":e}],"isError":true}));
+                    return Ok(e.tool_result());
                 }
             }
         }

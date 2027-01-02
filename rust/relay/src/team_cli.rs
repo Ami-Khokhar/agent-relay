@@ -152,7 +152,7 @@ impl Team {
             }
             Action::Ack { event_id } => {
                 let body = json!({"eventId": event_id});
-                return crate::client::team_request("POST", &format!("{path}/ack"), Some(&body));
+                return Ok(crate::client::team_request("POST", &format!("{path}/ack"), Some(&body))?);
             }
             Action::Send {
                 participant_id,
