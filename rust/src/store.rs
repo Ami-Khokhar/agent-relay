@@ -182,6 +182,7 @@ pub fn mentions(text: &str) -> Vec<String> {
 pub struct Version {
     pub n: u64, pub created: String, pub bytes: u64, pub sha256: String,
     #[serde(default)] pub note: Option<String>, #[serde(default)] pub by: Option<String>,
+    #[serde(default)] pub session: Option<String>,
 }
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Session {
@@ -302,12 +303,22 @@ pub fn load_artifact(slug: &str) -> Option<Artifact> {
             return None;
         }
     };
-    let artifact: Artifact = serde_json::from_value(value).ok()?;
+    let before_sessions = value.get("sessions").is_none();
+    let mut artifact: Artifact = serde_json::from_value(value).ok()?;
+    if before_sessions { artifact.sessions.extend(origin_session(&artifact)); }
     (artifact.slug == slug).then_some(artifact)
+}
+fn origin_session(artifact: &Artifact) -> Option<Session> {
+    let text = |key: &str| artifact.origin.as_ref()?.get(key)?.as_str().map(str::to_string);
+    let at = text("at").unwrap_or_else(|| artifact.created.clone());
+    Some(Session { id: text("session")?, handle: text("handle")?, cwd: text("cwd"), role: "origin".into(), attached_at: at.clone(), last_seen: at })
 }
 pub(crate) fn save_artifact(artifact: &mut Artifact) -> std::io::Result<()> {
     artifact.updated = now_iso();
-    let value = serde_json::to_value(&*artifact).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    save_presence(artifact)
+}
+pub(crate) fn save_presence(artifact: &Artifact) -> std::io::Result<()> {
+    let value = serde_json::to_value(artifact).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     write_json(&artifact_path(&artifact.slug), &value)
 }
 pub fn all_artifacts() -> Vec<Artifact> {
@@ -604,7 +615,7 @@ pub fn inbox(slug: &str, query: InboxQuery) -> Result<Value, String> {
             let renew_every = (seconds / 3).max(1);
             if renewed.map(|at| now.saturating_sub(at) >= renew_every).unwrap_or(true) {
                 heartbeat(&mut artifact, &handle, query.session.as_deref(), query.lease)?;
-                save_artifact(&mut artifact).map_err(|e| e.to_string())?;
+                save_presence(&artifact).map_err(|e| e.to_string())?;
                 renewed = Some(now);
             }
             session_id = find_session(&artifact, &handle, query.session.as_deref()).map(|s| s.id.clone());
@@ -765,7 +776,6 @@ pub fn publish(input: PublishInput) -> Result<Value, String> {
     let number = artifact.current_version() + 1;
     if let Some(title) = input.title.clone().filter(|t| !t.is_empty()) { artifact.title = title; }
     let sha256 = Sha256::digest(data).iter().map(|b| format!("{:02x}", b)).collect::<String>();
-    artifact.versions.push(Version { n: number, created: now_iso(), bytes: data.len() as u64, sha256: sha256.clone(), note: input.note.clone(), by: handle.clone() });
     let mut session_id = None;
     if let Some(handle) = handle.as_deref() {
         let record = attach(&mut artifact, handle, input.session.as_deref(), input.cwd.as_deref(), "origin")?;
@@ -774,6 +784,10 @@ pub fn publish(input: PublishInput) -> Result<Value, String> {
             artifact.origin = Some(json!({ "handle": record.handle, "session": record.id, "cwd": input.cwd, "at": now_iso() }));
         }
     }
+    artifact.versions.push(Version {
+        n: number, created: now_iso(), bytes: data.len() as u64, sha256: sha256.clone(),
+        note: input.note.clone(), by: handle, session: session_id.clone(),
+    });
     let path = version_file(&artifact.slug, number);
     if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
     fs::write(&path, data).map_err(|e| e.to_string())?;

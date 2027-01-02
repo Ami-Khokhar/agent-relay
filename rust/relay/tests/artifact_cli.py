@@ -6,7 +6,7 @@ import tempfile
 import time
 import unittest
 
-from helper import Artifactd, artifactd_binary
+from helper import Artifactd, artifactd_binary, call
 
 PAGE = '<h1 id="headline">Quarterly review</h1>'
 
@@ -96,6 +96,39 @@ class ArtifactCommands(unittest.TestCase):
         self.assertEqual(self.answer('resolve', for_writer['id'], '--as', '@owner')['status'], 'resolved')
         self.assertEqual([item['id'] for item in self.answer('comments', slug, '--open')['comments']], [for_reader['id']])
         self.assertEqual(self.shown('reopen', for_writer['id']).strip(), f'{for_writer["id"]}: open')
+
+    def test_waiting_for_comments_is_not_a_change_of_the_page(self):
+        slug = self.publish()['slug']
+        record = self.folder / 'artifacts' / slug / 'artifact.json'
+        record.write_text(json.dumps({**json.loads(record.read_text()), 'updated': '2026-01-01T00:00:00Z'}))
+        self.answer('wait', slug, '--as', '@reader', '--timeout', '0')
+        self.service.ask('POST', f'/v1/artifacts/{slug}/heartbeat', {'as': '@reader'})
+        self.assertEqual(self.answer('show', slug)['updated'], '2026-01-01T00:00:00Z')
+
+    def test_each_version_names_the_session_that_published_it(self):
+        slug = self.publish('--session', 's-one')['slug']
+        self.publish('--slug', slug, '--session', 's-two')
+        self.assertEqual([version['session'] for version in self.answer('show', slug)['versions']], ['s-one', 's-two'])
+
+    def test_a_record_from_before_sessions_still_reaches_its_writer(self):
+        slug = self.publish('--session', 's-one')['slug']
+        record = self.folder / 'artifacts' / slug / 'artifact.json'
+        record.write_text(json.dumps({key: value for key, value in json.loads(record.read_text()).items()
+                                      if key not in ('sessions', 'presence')}))
+        sessions = self.answer('sessions', slug)
+        self.assertEqual((sessions['handles'], [item['id'] for item in sessions['sessions']]), (['@writer'], ['s-one']))
+
+    def test_a_client_cannot_make_itself_the_origin(self):
+        slug = self.publish()['slug']
+        attached = self.service.ask('POST', f'/v1/artifacts/{slug}/attach', {'as': '@reader', 'role': 'origin'})
+        self.assertEqual(attached['session']['role'], 'attached')
+
+    def test_a_field_that_is_not_text_is_refused_before_anything_is_written(self):
+        for field in ('title', 'slug', 'note', 'as', 'session', 'cwd'):
+            status, answer = call(self.service.base, 'POST', '/v1/publish', {'html': PAGE, field: 5},
+                                  headers={'X-Artifacts-Client': '1'})
+            self.assertEqual((status, answer['error'], answer['message']), (400, 'invalid_publish', f'{field} must be text'))
+        self.assertEqual(self.answer('list')['artifacts'], [])
 
 
 if __name__ == '__main__':

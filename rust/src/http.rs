@@ -197,6 +197,10 @@ fn write_response(stream: &mut TcpStream, response: Response, head_only: bool) {
 fn publish_route(request: &Request) -> Response {
     let body = match request.json_body() { Ok(body) => body, Err(message) => return error(400, "invalid_request", Some(&message)) };
     let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_string);
+    let not_text = |field: &&str| body.get(*field).is_some_and(|value| !value.is_null() && !value.is_string());
+    if let Some(field) = ["title", "slug", "note", "as", "handle", "session", "cwd"].iter().find(|field| not_text(field)) {
+        return error(400, "invalid_publish", Some(&format!("{field} must be text")));
+    }
     let input = store::PublishInput {
         html: text("html").unwrap_or_default(), title: text("title"), slug: text("slug"), note: text("note"),
         handle: text("as").or_else(|| text("handle")), session: text("session"), cwd: text("cwd"),
@@ -208,13 +212,12 @@ fn attach_route(request: &Request, slug: &str) -> Response {
     let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_string);
     let handle = text("as").filter(|value| !value.trim().is_empty())
         .or_else(|| text("handle").filter(|value| !value.trim().is_empty())).unwrap_or_default();
-    let role = text("role").filter(|value| !value.is_empty()).unwrap_or_else(|| "attached".into());
     let _guard = match store::guard() {
         Ok(guard) => guard,
         Err(message) => return error(500, "request_failed", Some(&message)),
     };
     let mut artifact = match store::load_artifact(slug) { Some(artifact) => artifact, None => return error(404, "not_found", None) };
-    let record = match store::attach(&mut artifact, &handle, text("session").as_deref(), text("cwd").as_deref(), &role) {
+    let record = match store::attach(&mut artifact, &handle, text("session").as_deref(), text("cwd").as_deref(), "attached") {
         Ok(record) => record,
         Err(message) => return error(400, "invalid_attach", Some(&message)),
     };
@@ -265,7 +268,7 @@ fn heartbeat_route(request: &Request, slug: &str) -> Response {
         Ok(presence) => presence,
         Err(message) => return error(400, "invalid_heartbeat", Some(&message)),
     };
-    if let Err(message) = store::save_artifact(&mut artifact) { return error(500, "request_failed", Some(&message.to_string())); }
+    if let Err(message) = store::save_presence(&artifact) { return error(500, "request_failed", Some(&message.to_string())); }
     let sessions = store::session_view(&artifact);
     json_response(200, &json!({"presence": presence, "sessions": sessions}))
 }
