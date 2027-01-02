@@ -126,9 +126,14 @@ def missing_tool(command):
     return None if shutil.which(command[0]) else command[0]
 
 
-def clean_environment():
+def succeeds(command):
     own = {name: value for name, value in os.environ.items() if not name.startswith(("AGENT_RELAY_", "A2A_"))}
-    return {**own, "TMPDIR": os.path.realpath(tempfile.gettempdir())}
+    with tempfile.TemporaryDirectory(prefix="", dir=os.path.realpath(tempfile.gettempdir())) as folder:
+        code = subprocess.run(command, cwd=ROOT, env={**own, "TMPDIR": folder}).returncode
+        left = sorted(os.listdir(folder))
+    if left and not code:
+        print(f"a test left these behind in its temporary folder: {', '.join(left)}")
+    return not code and not left
 
 
 def run(check):
@@ -145,7 +150,7 @@ def run(check):
             skipped.append(f"{shown}: {tool} is not installed")
             continue
         print(f"$ {shown}", flush=True)
-        if tool or subprocess.run(command, cwd=ROOT, env=clean_environment()).returncode:
+        if tool or not succeeds(command):
             return [shown + (f": {tool} is not installed" if tool else "")], skipped
     return [], skipped
 

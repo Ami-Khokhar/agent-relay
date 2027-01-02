@@ -69,7 +69,18 @@ class Checks(unittest.TestCase):
             env = {**os.environ, 'PATH': f'{folder}:/usr/bin:/bin', 'TMPDIR': str(link), 'AGENT_RELAY_URL': 'http://x',
                    'A2A_RELAY_TOKEN': 'x'}
             done = subprocess.run([sys.executable, str(VERIFY), 'fast'], env=env, capture_output=True, text=True, timeout=60)
-            self.assertIn(f'seen {real} none none\n', done.stdout)
+            self.assertRegex(done.stdout, rf'seen {re.escape(str(real))}/\w+ none none\n')
+
+    def test_a_test_that_leaves_a_file_behind_fails_its_check(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cargo = Path(folder) / 'cargo'
+            cargo.write_text('#!/bin/sh\ntouch "$TMPDIR/forgotten"\n')
+            cargo.chmod(0o755)
+            env = {**os.environ, 'PATH': f'{folder}:/usr/bin:/bin', 'TMPDIR': folder}
+            done = subprocess.run([sys.executable, str(VERIFY), 'artifactd'], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn('left these behind in its temporary folder: forgotten', done.stdout)
+            self.assertEqual(os.listdir(folder), ['cargo'])
 
     def test_an_unknown_check_is_refused_and_names_the_way_to_one_test(self):
         for args in (('typo',), ('src/teams.py',), ('fast', '--changed', 'rust/src/main.rs'), ('--changed',)):
