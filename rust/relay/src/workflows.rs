@@ -573,7 +573,7 @@ pub fn route(
                         if let Ok(saved) = serde_json::from_slice::<Value>(&bytes) {
                             if saved["requestId"].as_str() == Some(request) {
                                 if saved["_requested_spec"] != body {
-                                    return (409, json!({"error":"idempotency_conflict"}));
+                                    return (409, json!({"error":"request_id_conflict"}));
                                 }
                                 if let Some(id) = saved["id"].as_str() {
                                     if let Some(run) = load(id) {

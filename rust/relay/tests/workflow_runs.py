@@ -27,6 +27,8 @@ class WorkflowCase(unittest.TestCase):
         self.folder = Path(folder.name).resolve()
         self.runs = self.folder / 'runs'
         scripts = {'echo': ECHO, 'wait': WAIT, 'sleep': 'import time; time.sleep(30)', 'count': COUNT + 'print(f"round {n}")',
+                   'complain': 'import sys; sys.exit(sys.argv[1])',
+                   'stall': 'import sys, time; print(sys.argv[1], flush=True); time.sleep(30)',
                    'flaky': COUNT + 'sys.exit("not yet") if n == 1 else print("recovered")',
                    'meet': ('import os, sys, time\nmine, other = sys.argv[1].split()\nopen(mine, "w").close()\n'
                             'while not os.path.exists(other): time.sleep(.01)\n'),
@@ -158,6 +160,21 @@ class Failures(WorkflowCase):
                 self.assertTrue(failed['errorDetail'].startswith('banner 0\n'))
                 self.assertGreater(len(failed['errorDetail']), 9000)
         self.assertLess(len(view['error']), 500)
+
+    def test_a_cause_is_called_agent_quota_only_when_the_task_error_reports_a_limit(self):
+        limited = ['HTTP 429 too many requests', 'HTTP/1.1 429', 'status:429', 'Usage limit', 'rate-limit', 'quota reached',
+                   'quota exceeded\ntrace 1\ntrace 2\ntrace 3\ntrace 4']
+        other = ['src/app.py:429:1: E501 line too long', 'Editing quota and rate-limiter docs']
+        view, steps = self.run_steps(
+            *(step(f'limited{number}', 'complain', text) for number, text in enumerate(limited)),
+            *(step(f'other{number}', 'complain', text) for number, text in enumerate(other)),
+            step('printed', 'noisy', '429 too many requests'), step('late', 'stall', '429 too many requests', timeoutMs=2000))
+        named = {name for name, entry in steps.items() if entry['error'].startswith('agent_quota: ')}
+        self.assertEqual(named, {*(f'limited{number}' for number in range(len(limited))), 'late'})
+        self.assertEqual(steps['limited6']['error'], 'agent_quota: trace 2\ntrace 3\ntrace 4')
+        self.assertEqual((steps['late']['error'], steps['late']['errorDetail']),
+                         ('agent_quota: Agent exceeded 2000 ms', 'Agent exceeded 2000 ms\n429 too many requests'))
+        self.assertEqual(view['error'], 'step limited0 failed: agent_quota: HTTP 429 too many requests')
 
 
 class Reading(WorkflowCase):

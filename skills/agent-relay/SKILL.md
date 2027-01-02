@@ -563,7 +563,7 @@ submission response may have been lost. Without a `requestId`, do not auto-retry
 A workflow document names steps; each step is an ordinary task on one registered agent, and
 `needs` wires them together. By default, a step starts only after every need completed.
 A step with `needsPolicy: "any"` requires at least one `needs` entry (otherwise
-`400 invalid_needs_policy`) and starts once every need is terminal and at least one completed.
+`400 invalid_request`) and starts once every need is terminal and at least one completed.
 In an `any` prompt, failed (including timed-out), skipped or cancelled ancestors render as
 status/error markers; unfinished ancestors stay empty, and `all` keeps non-completed
 ancestors empty too. This changes step admission, not the run outcome: failed/skipped branches
@@ -703,8 +703,9 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
   `/v1/` request and at least every minute; expiry also releases the task's `requestId`).
   Agents run as the relay's OS user and can read that user's files; environment filtering
   is not a sandbox.
-- Tasks are in memory and disappear on restart; old terminal tasks are evicted when the
-  store fills. `GET /v1/tasks?sessionId=...` lists what is still stored.
+- The task list starts empty after a restart, and old terminal tasks are evicted when the
+  store fills. `GET /v1/tasks?sessionId=...` lists what is still stored, and
+  `GET /v1/history/tasks` also names the earlier ones, without their prompts and outputs.
 - Edit the registry and reload without losing tasks: `POST /v1/admin/reload` (token,
   loopback only) or `kill -HUP <pid>`.
 - Limits (positive integers unless noted; `0` is allowed where shown): `A2A_RELAY_MAX_BODY_BYTES` (1 MiB),
@@ -743,9 +744,9 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
 | `503 agent_not_launchable` | A new direct task has a blocked local command or effective cwd. Fix the path or registry setting. No task was created; a normal idempotent replay still wins. |
 | Task `failed`, error starts `worker_start_failed:` | The process could not start because of a path or executable error. Check the command, effective cwd, and PATH on the relay host. This task was accepted, and a workflow can retry it; `list_agents` is advisory. |
 | `503 task_capacity_reached` | Store full of non-terminal tasks; raise `A2A_RELAY_MAX_TASKS`/`A2A_RELAY_MAX_ACTIVE` or wait. |
-| `409 idempotency_conflict` | Same `requestId` reused with different fields; use a new ID. |
+| `409 request_id_conflict` | Same `requestId` reused with different fields; use a new ID. |
 | `401 unauthorized` | Send `Authorization: Bearer` with `~/.config/agent-relay/token`, or the same `AGENT_RELAY_TOKEN` the relay uses. |
-| `403 origin_not_allowed` | The request sent an `Origin` not in `AGENT_RELAY_ALLOWED_ORIGINS`; CLI and MCP clients should not send one. |
+| `403 forbidden` | The request sent an `Origin` not in `AGENT_RELAY_ALLOWED_ORIGINS`; CLI and MCP clients should not send one. |
 | `403 delegation_not_allowed` | The delegating agent's `delegateTo` (see `GET /v1/agents`) is missing or excludes the target, or that agent was removed from the registry. |
 | `409 delegation_cycle` | The target is already in this delegation chain; pick another agent or do the work yourself. |
 | `409 delegation_depth_exceeded` | The chain is at `AGENT_RELAY_MAX_DELEGATION_DEPTH`; do the work in this task or raise the limit. |

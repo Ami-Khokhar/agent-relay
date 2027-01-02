@@ -2,13 +2,20 @@ use crate::engine::Engine;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     thread,
     time::Duration,
 };
 
 const CAUSE_LINES: usize = 3;
 const CAUSE_LINE_CHARS: usize = 300;
+static QUOTA_REPORT: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r"(?i)\b(?:usage[ _-]?limit|rate[ _-]?limit|quota[ \t]+(?:exceeded|reached)|too many requests|",
+        r"(?:http(?:/\d+(?:\.\d+)?)?|status|error|code)[ /:=]*429)\b"
+    ))
+    .unwrap()
+});
 
 fn parse_rfc3339_ms(s: Option<&str>) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(s?).ok().map(|dt| dt.timestamp_millis())
@@ -95,8 +102,9 @@ fn sample_step_resources(engine: &Engine, tasks: &[(u16, Value)], prev: &Value) 
 
 fn short_cause(task: &Value) -> String {
     let error = task["error"].as_str().unwrap_or("");
+    let label = if QUOTA_REPORT.is_match(error) { "agent_quota: " } else { "" };
     if task["status"] == "timed_out" {
-        return error.lines().next().unwrap_or("").to_owned();
+        return format!("{label}{}", error.lines().next().unwrap_or(""));
     }
     let output = task["output"].as_str().unwrap_or("");
     let mut cause: Vec<String> = Vec::new();
@@ -105,7 +113,7 @@ fn short_cause(task: &Value) -> String {
         let last = &lines[lines.len().saturating_sub(CAUSE_LINES)..];
         cause.extend(last.iter().map(|line| line.chars().take(CAUSE_LINE_CHARS).collect()));
     }
-    cause.join("\n")
+    format!("{label}{}", cause.join("\n"))
 }
 
 fn stamp() -> String {

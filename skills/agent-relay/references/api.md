@@ -327,8 +327,8 @@ Step fields:
 | `agentId` | yes | Must match a registry id. |
 | `input` | yes | Non-empty prompt. May contain `{{stepId.output}}`, and `{{item}}` / `{{index}}` on a `foreach` step. A JSON escape such as `"\ud800"` decodes to a lone surrogate, which is not UTF-8 text and returns `400 invalid_input` naming the step's index and field. |
 | `needs` | no | Step ids that must complete first. Acyclic; forward references allowed. |
-| `needsPolicy` | no | `"all"` (default) or `"any"`. `any` requires at least one `needs` entry, otherwise `400 invalid_needs_policy`. With `all`, every need must complete. With `any`, every need must be terminal and at least one completed; without a completed need the step is skipped with `dependency_not_completed`. In an `any` prompt, `{{id.output}}` of a failed (including timed-out), skipped or cancelled ancestor becomes a marker like `[id did not complete: status=failed error=…]`. Unfinished ancestors stay empty under either policy; `all` also keeps non-completed terminal ancestors empty. A tolerated failed/skipped branch still makes the run `failed`; run cancellation remains `cancelled`. |
-| `foreach` | no | 1 to `A2A_RELAY_MAX_FOREACH` (default 32) strings, each ≤1024 chars and UTF-8 text; an unpaired surrogate returns `400 invalid_foreach`. |
+| `needsPolicy` | no | `"all"` (default) or `"any"`. `any` requires at least one `needs` entry, otherwise `400 invalid_request`. With `all`, every need must complete. With `any`, every need must be terminal and at least one completed; without a completed need the step is skipped with `dependency_not_completed`. In an `any` prompt, `{{id.output}}` of a failed (including timed-out), skipped or cancelled ancestor becomes a marker like `[id did not complete: status=failed error=…]`. Unfinished ancestors stay empty under either policy; `all` also keeps non-completed terminal ancestors empty. A tolerated failed/skipped branch still makes the run `failed`; run cancellation remains `cancelled`. |
+| `foreach` | no | 1 to `A2A_RELAY_MAX_FOREACH` (default 32) strings, each ≤1024 chars and UTF-8 text. |
 | `retries` | no | `0` to `5`; extra attempts after a task fails or times out. |
 | `repeat` | no | `{ "max": 1..10, "untilOutputMatches": "<regex>" }`. Not allowed with `foreach`. |
 | `failIfOutputMatches` | no | Python regular expression. A match on the output of a completed task fails the step with `output_matched_fail_pattern` and skips its dependents. The pattern is tested against each task's own output, so on a `foreach` step every item is matched separately and never the JSON array the step aggregates: one item reading `^BLOCKED` fails the whole step, while `^\[` does not fire on the serialization alone. |
@@ -340,29 +340,27 @@ Step fields:
 References are resolved at submit time. `{{stepId.output}}` (or bare `{{stepId}}`) must
 name a step in that step's transitive `needs`, so a run cannot read a sibling that has not
 run yet. `{{item}}` / `{{index}}` and `{{foreach.item}}` / `{{foreach.index}}` require
-`foreach` on that step. Anything else is `400 unknown_reference`; an unterminated
-placeholder is `400 invalid_template`.
+`foreach` on that step. Anything else, also an unterminated
+placeholder, is `400 invalid_request`.
 
 Returns `202` with the run. Replaying the same `requestId` with the same document returns
-`200`; with a different document, `409 idempotency_conflict`.
+`200`; with a different document, `409 request_id_conflict`.
 
 The replay answer survives eviction: when the store reaches `A2A_RELAY_MAX_WORKFLOWS`
 and the oldest finished run is dropped, its `requestId`, a digest of its submitted document
 and its final view stay remembered for the most recent `A2A_RELAY_MAX_WORKFLOWS` evictions.
 A replay within that memory returns `200` with that terminal run — never a second run that
-repeats its agent work — and a different document is still `409 idempotency_conflict`. A
+repeats its agent work — and a different document is still `409 request_id_conflict`. A
 `requestId` evicted longer ago than that is forgotten, so its replay starts a new run.
 `GET /v1/workflows/:id` still returns `404` for an evicted run, and
 `POST /v1/workflows/:id/resume` continues it from its journal; that resume
 takes the remembered `requestId` back, so a later replay answers the resumed
 run rather than the evicted terminal view.
 
-Validation failures use `400` with: `invalid_steps`, `invalid_step_id`, `duplicate_step`,
-`unknown_step`, `cyclic_dependency`, `invalid_needs`, `invalid_needs_policy`, `invalid_foreach`, `invalid_retries`,
-`invalid_repeat`, `invalid_fail_if`, `invalid_template`, `unknown_reference`, `invalid_options`,
-`invalid_read_only`, `command_input_too_large`, and the shared `unknown_field`,
-`unknown_agent`, `input_required`, `invalid_input`, `invalid_name`, `invalid_session_id`,
-`invalid_request_id`, `invalid_timeout`, `invalid_cwd`, `cwd_not_allowed`.
+A document that breaks a rule above is `400 invalid_request`, and its `message` names the
+problem. A step with an unregistered agent is `400 unknown_agent`, and one with a bad `cwd`,
+`options` or `readOnly` is `400 invalid_cwd`, `cwd_not_allowed`, `invalid_options` or
+`invalid_read_only`.
 
 A step whose `options` or `readOnly` the agent cannot honour fails when the relay launches
 it, with the relay's own code at the start of `steps[].error` (`unknown_option: ...`,
@@ -397,18 +395,13 @@ the full view whenever an output is long.
 
 `?step=<stepId>` returns that one step alone, with its full `output`, `taskIds`,
 `attemptTimes`, and (for a failed step with a failing task) `errorDetail`, and no `spec`. A step the run does
-not have is `404 unknown_step`, returned before long-polling; a `step` that is not a
-valid step id shape is `400 invalid_step`. Both selectors combine with `?waitMs=`.
+not have is `404 not_found`, returned before long-polling. Both selectors combine with `?waitMs=`.
 With both selectors, `view=summary` determines the selected step's shape: `outputChars`
 and bounded `firstLine` replace full `output`, `taskIds` and `errorDetail`.
 
 `?waitMs=<ms>` long-polls until the run is terminal or the wait elapses; a wait that ends
 first adds `waitExpired: true`, `waitedMs` and `hint`, exactly as a task wait does. A
-`waitMs` outside `1..maxWaitMs` returns `400 invalid_wait`. A `view` other than `summary`
-returns `400 invalid_view`.
-
-A run that has left memory but still has a journal returns `404 unknown_workflow` with a
-`message` pointing at `POST /v1/workflows/:id/resume`.
+`waitMs` outside `1..maxWaitMs` returns `400 invalid_wait`. An unknown run is `404 not_found`.
 
 ### `GET /v1/workflows`
 
@@ -445,7 +438,7 @@ An already terminal run is returned unchanged.
 
 Reads `<state dir>/workflows/<id>.jsonl`, restores the steps that completed with their
 outputs, attempt counts, and time windows, and schedules the rest. Returns `202` with the
-restarted run. `409 workflow_active` when the run is still going, `404 unknown_workflow`
+restarted run. `409 workflow_active` when the run is still going, `404 not_found`
 when nothing is journaled under that id, and `503 workflow_capacity_reached` when the store
 is already at `maxWorkflows` with no finished run to evict and the id is not itself stored:
 a finished run that is still stored is resumed in place, while a journal-only id takes a
@@ -537,11 +530,11 @@ Workflows: `queued`, `running`, `completed`, `failed`, `cancelled`. Workflow ste
 | Status | `error` | Meaning |
 | --- | --- | --- |
 | 400 | `invalid_json`, `invalid_request`, `input_required`, `invalid_session_id`, `invalid_request_id`, `invalid_timeout`, `invalid_cwd`, `cwd_not_allowed`, `unknown_field`, `invalid_options`, `unknown_option`, `invalid_option_value`, `invalid_read_only`, `read_only_unsupported`, `cwd_required`, `invalid_input`, `invalid_wait`, `invalid_after`, `invalid_include_input`, `invalid_status`, `invalid_limit`, `invalid_parent_task_id`, `unknown_parent_task`, `configuration_error`, and the workflow validation codes listed under `POST /v1/workflows` | Malformed request or registry. |
-| 401 | `unauthorized` | Missing or wrong `Authorization: Bearer` token on a `/v1/` route; the message names the token file. |
-| 403 | `forbidden`, `origin_not_allowed`, `delegation_not_allowed` | Admin route called from a non-loopback address; request from a browser origin not in `AGENT_RELAY_ALLOWED_ORIGINS`; parent task's agent does not list the target in `delegateTo` (or is no longer registered). |
-| 404 | `unknown_agent`, `unknown_task`, `unknown_workflow`, `not_found` | Missing agent/task/run/route. |
-| 405 | `method_not_allowed` | Known route, wrong method. |
-| 409 | `idempotency_conflict`, `workflow_active`, `delegation_cycle`, `delegation_depth_exceeded` | `requestId` reused with different fields; resume requested while the run is still going; target already in the delegation chain; chain too deep. |
+| 401 | `unauthorized` | Missing or wrong `Authorization: Bearer` token on a `/v1/` route. |
+| 403 | `forbidden`, `delegation_not_allowed` | Admin route called from a non-loopback address; request from a browser origin not in `AGENT_RELAY_ALLOWED_ORIGINS`; parent task's agent does not list the target in `delegateTo` (or is no longer registered). |
+| 404 | `unknown_agent`, `unknown_task`, `not_found` | Missing agent; missing task; missing run, step or route. |
+| 405 | `method_not_allowed` | Known route, wrong method. Some routes, such as `/v1/tasks`, answer `404 not_found` instead. |
+| 409 | `request_id_conflict`, `workflow_active`, `delegation_cycle`, `delegation_depth_exceeded` | `requestId` reused with different fields; resume requested while the run is still going; target already in the delegation chain; chain too deep. |
 | 413 | `command_input_too_large`, `role_input_too_large` (and body-too-large) | Input plus a role's instructions, or the body, exceeds a limit. |
 | 415 | `unsupported_media_type` | `POST /v1/tasks` or `POST /v1/workflows` without `content-type: application/json`. |
 | 429 | `delegation_budget_exhausted` | The root task's tree already created `AGENT_RELAY_MAX_DELEGATED_TASKS` tasks. |
@@ -683,7 +676,7 @@ to disable.
 | `steps[].attemptTimes` | single run only | One `{startedAt, finishedAt}` window per attempt whose every task was submitted, oldest first; `finishedAt` is null for an attempt still open. Empty when no attempt got that far: a `pending`, `skipped` or pre-launch `cancelled` step, a failure before the first submission, and a `foreach` attempt refused after some of its items were submitted. Absent from `GET /v1/workflows` list entries; present in the full, `view=summary` and `?step=` run views. Restored from the journal on resume. |
 | `steps[].taskIds` | single run only | Every task the step started, oldest first; empty for a resumed step that already finished. |
 | `steps[].output` | completed or failed | For a `foreach` step whose tasks ran, a JSON array of the item outputs whatever their outcome (a failed item contributes its own output, empty when it produced none), in that attempt's item order. No output is set when the step fails before its tasks run: an unresolved template reference, a rejected submission, or `task_evicted_from_the_relay_store`. Because `taskIds` accumulates across retries, a `taskIds` position maps to a `foreach` item only within one attempt; the first failing item's error stays in `errorDetail`, and the other failing items stay reachable through `taskIds` and their own task `error`. |
-| `steps[].error` | not completed | `dependency_not_completed`, `repeat_limit_reached`, `output_matched_fail_pattern`, `task_evicted_from_the_relay_store`, a rejected submission message, or — when the child task failed — the short cause: the last non-empty lines of the task error and output (coding CLIs print the banner first and the reason last), capped in length, with `agent_quota: ` for diagnostic usage/rate-limit reports, quota exceeded/reached, "too many requests" or HTTP 429. Classification reads only the full task error before tail truncation and requires HTTP, status, error or code context for 429; ordinary quota prose and stdout-only limit text do not set the quota label, except on a timed-out task, whose error carries the bounded tail of both captured streams. |
+| `steps[].error` | not completed | `dependency_not_completed`, `repeat_limit_reached`, `output_matched_fail_pattern`, `task_evicted_from_the_relay_store`, a rejected submission message, or — when the child task failed — the short cause: the last non-empty lines of the task error and output (coding CLIs print the banner first and the reason last), capped in length, or for a `timed_out` task only `Agent exceeded <n> ms` (its last words are in `errorDetail`), with `agent_quota: ` in front for diagnostic usage/rate-limit reports, quota exceeded/reached, "too many requests" or HTTP 429. Classification reads only the full task error before tail truncation and requires HTTP, status, error or code context for 429; ordinary quota prose and stdout-only limit text do not set the quota label, except on a timed-out task, whose error carries the bounded tail of both captured streams. |
 | `steps[].errorDetail` | failed step, single run view only | The failing child task's `error`: its stderr when it printed some, otherwise the relay's or adapter's message for that failure (for example `Agent exited with N` or `Adapter exited with N`); a `timed_out` task's is `Agent exceeded <n> ms` followed by the bounded tail of both captured streams. Absent when no child task failed (a step that failed before starting one, or that detected the failure itself, such as `output_matched_fail_pattern`). On a `foreach` step it is the first failing item only — `taskIds` lists every child and `GET /v1/tasks/:id` returns each one's full error. The list view never carries it. |
 
 ## Workflow journals
@@ -698,7 +691,7 @@ Each run appends to `<state dir>/workflows/<id>.jsonl`, one JSON object per line
 ```
 
 Replay takes the `created` document and the **last** `step` record per step id, so a
-resumed run's later result wins. `resume` works after a restart because nothing else
-survives: tasks live in memory only. The journal records prompts and outputs, so treat it as
+resumed run's later result wins. A restart does not continue a run by itself: only
+`resume` does, from this journal. The journal records prompts and outputs, so treat it as
 task content. Journaling is best effort — an unwritable state directory disables resume for
 that run but never fails the run.
