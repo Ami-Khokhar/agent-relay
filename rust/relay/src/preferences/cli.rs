@@ -153,8 +153,10 @@ fn wizard() -> Result<(), String> {
     }
     changes["profile"] = json!(choice);
     print(&changes);
+    let change = json!({"changes":changes});
+    print_effect("set", &change)?;
     confirm()?;
-    crate::preferences::execute("set", &json!({"changes":changes}))?;
+    crate::preferences::execute("set", &change)?;
     println!("Delegation preferences saved.");
     Ok(())
 }
@@ -183,6 +185,32 @@ fn confirm() -> Result<(), String> {
 fn scope(s: &Scope) -> Value {
     json!({"workspace":s.workspace,"sessionId":s.session,"taskId":s.task})
 }
+fn print_effect(action: &str, change: &Value) -> Result<(), String> {
+    let mut change = change.clone();
+    change["action"] = json!(action);
+    let compared = crate::preferences::execute("compare", &change)?;
+    let (before, after) = (&compared["before"], &compared["after"]);
+    println!("What changes:");
+    for (key, old) in before.as_object().into_iter().flatten().filter(|(key, _)| *key != "configured") {
+        if old != &after[key] {
+            println!("  {key}: {} -> {}", value_or_unset(old), value_or_unset(&after[key]));
+        }
+    }
+    Ok(())
+}
+fn value_or_unset(v: &Value) -> String {
+    match v {
+        Value::Null => "not configured".into(),
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+fn print_policy(v: &Value) {
+    if v["configured"] == false {
+        eprintln!("Delegation preferences are not configured. These limits of Relay hold:");
+    }
+    print(v);
+}
 fn print(v: &Value) {
     println!("{}", serde_json::to_string_pretty(v).unwrap());
 }
@@ -193,8 +221,8 @@ pub fn run(p: Preferences) -> Result<(), String> {
             workspace: None,
             session: None,
             task: None,
-        })) => print(&crate::preferences::effective(None, None, None)?),
-        Some(Action::Show(s)) => print(&crate::preferences::effective(
+        })) => print_policy(&crate::preferences::effective(None, None, None)?),
+        Some(Action::Show(s)) => print_policy(&crate::preferences::effective(
             s.workspace.as_deref(),
             s.session.as_deref(),
             s.task.as_deref(),
@@ -210,14 +238,16 @@ pub fn run(p: Preferences) -> Result<(), String> {
             let v: Value = serde_json::from_str(&value).unwrap_or(Value::String(value));
             a["changes"] = json!({field:v});
             print(&a);
+            print_effect("set", &a)?;
             confirm()?;
             print(&crate::preferences::execute("set", &a)?);
         }
         Some(Action::Reset(s)) => {
             let a = scope(&s);
             print(&a);
+            print_effect("reset", &a)?;
             confirm()?;
-            print(&crate::preferences::execute("reset", &a)?);
+            print_policy(&crate::preferences::execute("reset", &a)?);
         }
         Some(Action::Approve { proposal_id }) => {
             let a = json!({"proposalId":proposal_id});

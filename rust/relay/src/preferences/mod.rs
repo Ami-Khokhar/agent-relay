@@ -708,16 +708,15 @@ pub fn effective(
     session: Option<&str>,
     task: Option<&str>,
 ) -> Result<Value, String> {
-    Ok(resolved(workspace, session, task)?.unwrap_or_else(|| {
-        let mut v = preset("medium");
-        v["profile"] = json!("medium");
-        v["routing"] = json!({"light":null,"scoped":null,"review":null});
-        v["notificationMode"] = json!("automatic");
-        enrich_checkpoint(&mut v);
-        v["worktreeSnapshots"] = json!(false);
-        v["recovery"] = default_recovery();
-        v
-    }))
+    Ok(resolved(workspace, session, task)?.unwrap_or_else(not_configured))
+}
+fn not_configured() -> Value {
+    let mut v = crate::tasks::engine::own_limits();
+    v["configured"] = json!(false);
+    enrich_checkpoint(&mut v);
+    v["worktreeSnapshots"] = json!(false);
+    v["recovery"] = default_recovery();
+    v
 }
 #[cfg(test)]
 mod tests {
@@ -999,16 +998,7 @@ fn effective_data(
     s: Option<&str>,
     t: Option<&str>,
 ) -> Result<Value, String> {
-    Ok(resolve(data, &scopes(w, s, t)?).unwrap_or_else(|| {
-        let mut v = preset("medium");
-        v["profile"] = json!("medium");
-        v["routing"] = json!({"light":null,"scoped":null,"review":null});
-        v["notificationMode"] = json!("automatic");
-        enrich_checkpoint(&mut v);
-        v["worktreeSnapshots"] = json!(false);
-        v["recovery"] = default_recovery();
-        v
-    }))
+    Ok(resolve(data, &scopes(w, s, t)?).unwrap_or_else(not_configured))
 }
 fn proposal_context(s: &str) -> (Option<&str>, Option<&str>, Option<&str>) {
     if let Some(v) = s.strip_prefix("workspace:") {
@@ -1150,6 +1140,13 @@ pub fn execute(action: &str, args: &Value) -> Result<Value, String> {
             set(&mut data, sc, &p["changes"]);
             let after = effective_data(&data, w, s, t)?;
             Ok(json!({"proposal":p,"before":before,"after":after}))
+        }
+        "compare" => {
+            let mut data = read()?;
+            let (w, s, t) = context(args)?;
+            let before = effective_data(&data, w, s, t)?;
+            let after = mutate(&mut data, args["action"].as_str().unwrap_or(""), args)?;
+            Ok(json!({"before":before,"after":after}))
         }
         "set" | "reset" | "propose" | "approve" | "dismiss" => with_write(action, args),
         _ => Err("unknown preference action".into()),

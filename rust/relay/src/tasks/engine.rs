@@ -222,6 +222,17 @@ fn max_timeout() -> u64 {
 fn max_stored_tasks() -> u64 {
     limit("AGENT_RELAY_MAX_TASKS", "A2A_RELAY_MAX_TASKS", 1000).max(1)
 }
+fn max_active() -> usize {
+    match limit("AGENT_RELAY_MAX_ACTIVE", "A2A_RELAY_MAX_ACTIVE", 4) {
+        0 => 4,
+        n => n as usize,
+    }
+}
+pub(crate) fn own_limits() -> Value {
+    let mut limits = json!({"profile":null,"mode":null,"notificationMode":null,"concurrency":max_active(),"maxTasks":max_tasks(),"maxDepth":max_depth(),"timeoutMs":900000,"retries":null,"reviewers":null,"routing":null});
+    cap_policy(&mut limits);
+    limits
+}
 fn max_depth() -> u64 {
     limit(
         "AGENT_RELAY_MAX_DELEGATION_DEPTH",
@@ -1179,10 +1190,7 @@ impl Engine {
         journal: crate::tasks::journal::Journal,
         state_dir: &std::path::Path,
     ) -> Result<Arc<Self>, String> {
-        let max_active = match limit("AGENT_RELAY_MAX_ACTIVE", "A2A_RELAY_MAX_ACTIVE", 4) {
-            0 => 4,
-            n => n as usize,
-        };
+        let max_active = max_active();
         let output_store = Arc::new(crate::tasks::output_store::OutputStore::open(state_dir)?);
         let intake = crate::tasks::intake_queue::IntakeQueue::open(state_dir)?;
         intake.settle_after_restart(|id| journal.task_status(id))?;
@@ -1736,7 +1744,7 @@ impl Engine {
                     }
                 }
             }
-            let mut policy = resolved.unwrap_or_else(|| json!({"profile":null,"mode":null,"notificationMode":null,"concurrency":self.max_active,"maxTasks":max_tasks(),"maxDepth":max_depth(),"timeoutMs":900000,"retries":null,"reviewers":null,"routing":null}));
+            let mut policy = resolved.unwrap_or_else(own_limits);
             cap_policy(&mut policy);
             if path.ends_with("policy") {
                 return (200, json!({"configured":configured,"policy":policy}));

@@ -160,6 +160,30 @@ class Failures(unittest.TestCase):
         self.assertFalse((self.home / 'state').exists())
         self.assertFalse(self.token.exists())
 
+    def test_preferences_show_the_limits_that_relay_enforces_and_each_change_before_the_yes(self):
+        relay = self.relay()
+        limits = ('concurrency', 'maxTasks', 'maxDepth', 'timeoutMs')
+
+        def agree():
+            done = self.run_('preferences', 'show', env=relay.env)
+            shown, held = json.loads(done.stdout), relay.request('GET', '/v1/delegation/policy')[1]
+            self.assertEqual({key: shown[key] for key in limits}, {key: held['policy'][key] for key in limits})
+            self.assertEqual('not configured' in done.stderr, not held['configured'])
+            return tuple(shown[key] for key in limits[:3])
+        self.assertEqual(agree(), (4, 20, 2))
+        change = [str(BINARY), 'preferences', 'set', 'routing', '{"light":"echo"}']
+        for typed, after in ((b'no\n', (4, 20, 2)), (b'yes\n', (3, 6, 1))):
+            _, shown, _ = run_on_terminal(change, relay.env, typed)
+            asked = shown.decode().split('Type "yes"')[0]
+            for line in ('concurrency: 4 -> 3', 'maxTasks: 20 -> 6', 'maxDepth: 2 -> 1'):
+                self.assertIn(line, asked)
+            self.assertEqual(agree(), after)
+        _, shown, _ = run_on_terminal([str(BINARY), 'preferences', 'reset'], relay.env, b'yes\n')
+        asked, done = shown.decode().split('Type "yes"')
+        self.assertIn('concurrency: 3 -> 4', asked)
+        self.assertIn('not configured', done)
+        self.assertEqual(agree(), (4, 20, 2))
+
 
 if __name__ == '__main__':
     unittest.main()
