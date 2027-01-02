@@ -6,7 +6,7 @@ leave installed services alone.
 
 Use [verify-work](../.agents/skills/verify-work/SKILL.md) to judge whether a
 change is good, and not only correct, before you build it and before delivery.
-The [ownership table](../AGENTS.md#ownership) names the code and the tests of each
+The [table of parts](../AGENTS.md#where-things-are) names the code and the tests of each
 part. The [guide for tests](../rust/relay/tests/AGENTS.md) says where a test goes.
 
 ## One command runs every check

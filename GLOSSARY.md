@@ -1,11 +1,11 @@
 # Agent Relay
 
-A local runtime that lets one owner run a team of coding agents across different harnesses, carry context between them, and keep authority over what work is assigned.
+A shared environment where people and agents work together on projects. It remembers the work, carries messages and preserves decisions.
 
 ## Language
 
 **Relay**:
-The local service that owns team runs, message records, assignments, task lifecycle, and the registry of agents.
+The local service that keeps projects, tasks, messages, decisions, team runs and the registry of agents.
 _Avoid_: broker, hub, orchestrator, server
 
 **Owner**:
@@ -16,6 +16,10 @@ _Avoid_: admin, operator, user, root
 What people and agents work on together. Work joins it by the folder it runs in, and all worktrees of one repository are one project.
 _Avoid_: repository, folder, workspace, team run
 
+**Task**:
+One piece of work that one agent does in one run. It has a state and a result. An assignment in a team run becomes a task when it is dispatched.
+_Avoid_: job, delegation, request
+
 **Team run**:
 One durable record of a team working toward an objective, including its roster, assignments, communication, and outcome.
 _Avoid_: team, workspace, session
@@ -25,7 +29,7 @@ The participant with authority to assign work, approve work requests, change sco
 _Avoid_: manager, orchestrator, boss, coordinator
 
 **Participant**:
-An agent configured into a team run, with a role and a communication capability.
+An agent configured into a team run, with a role and a communication capability. A project can have participants too. They share its work without a lead.
 _Avoid_: worker, teammate, member, agent (when the team role is meant)
 
 **Assignment**:
@@ -93,7 +97,7 @@ The read-only view of a team run's recorded state.
 _Avoid_: dashboard, console, UI, panel
 
 **Decision**:
-A question to the owner and, once given, the owner's answer in the exact words. Only the first answer counts. An answer that an agent passed on is always shown as reported by that agent.
+A question to the owner and, once given, the owner's answer in the exact words. Only the first answer counts. An answer that an agent passed on is always shown as reported by that agent. Decisions about this repository are something else: they are in `docs/decisions/`.
 _Avoid_: approval, user question, needs-answer item
 
 **Status**:
@@ -103,6 +107,10 @@ _Avoid_: snapshot, overview, dashboard
 **Page**:
 The status in the owner's browser, where the owner also answers questions. A page session opens it, and holds less authority than the owner.
 _Avoid_: dashboard, console, UI, app
+
+**Console**:
+The separate page that `agent-relay console` starts, for keys, jobs from outside and approvals of releases. Questions are answered on the page, not here.
+_Avoid_: page, board, dashboard
 
 **Session**:
 One live interaction with a harness, owned by that harness and not proof of shared memory with an earlier one.
