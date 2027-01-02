@@ -191,7 +191,7 @@ pub fn validate(spec: &Value) -> Result<(), String> {
     }
     Ok(())
 }
-/// The shape of the fields a step hands to its task, refused as src/workflows.py refuses them.
+/// The shape of the fields a step hands to its task.
 pub fn step_fields(step: &Value, position: usize) -> Result<(), (&'static str, String)> {
     let id = step["id"].as_str().unwrap_or("");
     let cwd = &step["cwd"];

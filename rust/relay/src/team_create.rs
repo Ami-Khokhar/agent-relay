@@ -10,7 +10,7 @@ fn error(code: &str, message: &str) -> (u16, Value) {
     (400, json!({"error":code,"message":message}))
 }
 
-/// The registry role a participant works under, as `_team_role_for` in src/server.py resolves it.
+/// The registry role a participant works under.
 /// `None` means the registry holds no instructions for this role (`roleUnresolved`).
 pub(crate) fn role_for<'a>(
     agent: &'a Value,

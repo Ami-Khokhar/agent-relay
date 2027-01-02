@@ -1,4 +1,4 @@
-//! Read the private Python lab doorway without modifying its state.
+//! Read the private doorway state without modifying it.
 use clap::{Args, Subcommand};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
@@ -184,7 +184,7 @@ pub(crate) fn profiles(root: &Path) -> Result<Value, String> {
     }
     Ok(value)
 }
-// Python json.dumps(..., ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+// Stored approvals carry the hash of this text: ASCII, sorted keys and no spaces.
 pub(crate) fn fingerprint(value: &Value) -> Result<String, String> {
     let encoded = serde_json::to_string(value).map_err(|_| "cannot encode approval")?;
     let mut ascii = String::new();

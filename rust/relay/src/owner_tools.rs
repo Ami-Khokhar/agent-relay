@@ -1,4 +1,4 @@
-//! Owner-only MCP tools mirrored from `src/mcp_server.py`: same definitions, results and errors.
+//! Owner-only MCP tools.
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 
@@ -35,7 +35,7 @@ pub(crate) fn non_empty<'a>(
         })
 }
 
-/// Percent-encode one path segment, as Python's `quote(value, safe="")` does.
+/// Percent-encode one path segment.
 pub(crate) fn segment(value: &str) -> String {
     value
         .bytes()
@@ -114,7 +114,7 @@ fn check_updates(prereleases: bool) -> Result<Value, String> {
         Err(e) => return Err(e),
     };
     let offer = discover(installed, prereleases, &releases)?;
-    // Indexing the null of "no offer" gives null fields, as Python returns.
+    // Indexing the null of "no offer" gives null fields.
     Ok(
         json!({"installedVersion":evidence["installedVersion"],"runningMcpVersion":evidence["runningMcpVersion"],"mcpRestartRequired":evidence["mcpRestartRequired"],"updateAvailable":!offer.is_null(),"availableVersion":offer["version"],"releaseUrl":offer["url"],"releaseNotes":offer["notes"],"releaseNotesTruncated":offer["notesTruncated"]}),
     )
@@ -152,7 +152,7 @@ fn wait_workflow_events(args: &Map<String, Value>) -> Result<Result<Value, Value
         let limit = relay("GET", "/healthz", None)
             .ok()
             .and_then(|health| health["limits"]["maxWaitMs"].as_u64())
-            // An older native relay reports no limits; its limit was fixed.
+            // An older relay reports no limits; its limit was fixed.
             .unwrap_or(600_000);
         if limit == 0 || limit >= wait {
             return Err(refusal);
@@ -193,7 +193,7 @@ pub fn call(name: &str, args: &Map<String, Value>) -> Result<Value, (i32, String
             let id = non_empty(args, "sessionId", Some(128))?;
             let name = non_empty(args, "name", None)?;
             if id == "." || id == ".." {
-                // A URL drops dot segments, so answer as the Python route answers these ids.
+                // A URL drops dot segments, so these ids are answered here.
                 Err(
                     json!({"error":"invalid_session_id","message":"invalid_session_id","status":400}),
                 )

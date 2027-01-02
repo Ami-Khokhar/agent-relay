@@ -396,8 +396,7 @@ fn add_comment_route(request: &Request, slug: &str) -> Response {
         Some(_) => return error(400, "invalid_comment", Some("to must be a list of handles")),
     };
     let anchor = store::sanitize_anchor(body.get("anchor"));
-    // Parity with the Python store: only a positive JSON integer pins a
-    // version; anything else falls back to the artifact's current version.
+    // Only a positive JSON integer pins a version; anything else falls back to the artifact's current version.
     let version = body.get("version").and_then(Value::as_u64);
     let author = match body.get("author") {
         None | Some(Value::Null) => "owner",

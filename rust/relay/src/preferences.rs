@@ -44,8 +44,8 @@ pub const NOTIFY_MODES: [&str; 6] = [
     "all",
 ];
 
-/// Native-only preference keys: persisted in the sibling native file, never
-/// the shared file prior Python runtimes read (they reject unknown keys).
+/// Preference keys that are kept in a sibling file, because an earlier relay rejects the shared
+/// file when it holds a key that it does not know.
 pub const NATIVE_FIELDS: [&str; 3] = ["notificationMode", "worktreeSnapshots", "recovery"];
 fn has_native_field(changes: &Value) -> bool {
     changes
@@ -57,8 +57,6 @@ pub fn valid_notify_mode(mode: &str) -> bool {
     NOTIFY_MODES.contains(&mode)
 }
 
-/// Native-only preference keys kept out of the shared delegation file so
-/// older Python runtimes that reject unknown keys stay readable.
 pub const RECOVERY_MODES: [&str; 3] = ["ask", "same_agent_retry", "fallback"];
 pub const RECOVERY_MAX_RETRIES_CAP: i64 = 3;
 
@@ -343,9 +341,7 @@ fn preferences_path() -> PathBuf {
         path
     }
 }
-/// Sibling store for native-only fields (currently `notificationMode`).
-/// The shared file must stay readable by prior Python runtimes that reject
-/// unknown preferences, so Rust never persists native fields there.
+/// Where the keys in `NATIVE_FIELDS` are kept.
 fn native_path_for(shared: &Path) -> PathBuf {
     let name = shared
         .file_name()

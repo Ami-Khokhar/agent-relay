@@ -14,7 +14,7 @@ pub(crate) fn random_hex() -> Result<String, String> {
         .map_err(|e| e.to_string())?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
-// Python's json.dumps defaults to ensure_ascii=True, including surrogate pairs.
+// Stored approvals carry the hash of this text: ASCII only, with surrogate pairs.
 fn ascii_json(identity: &Value) -> String {
     let encoded = serde_json::to_string(identity).expect("identity is JSON");
     let mut ascii = String::new();

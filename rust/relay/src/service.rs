@@ -43,7 +43,7 @@ pub(crate) fn valid_id(id: &str) -> bool {
 fn non_blank(value: &Value) -> Option<&str> {
     value.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
-/// The registry's `roles`, checked and resolved as `_load_roles` in src/server.py does it.
+/// The registry's `roles`, checked and resolved.
 fn load_roles(config: &Value, base: &Path) -> Result<serde_json::Map<String, Value>, String> {
     let mut roles = serde_json::Map::new();
     let raw = match config.get("roles") {
@@ -83,7 +83,7 @@ fn load_roles(config: &Value, base: &Path) -> Result<serde_json::Map<String, Val
                 let text = fs::read_to_string(&path).map_err(|e| {
                     bad(format!("cannot read promptFile {}: {e}", path.display()))
                 })?;
-                // Python reads with universal newlines, and the role hash and pin cover the text.
+                // The role hash and its pin cover the text, whatever ends its lines.
                 text.replace("\r\n", "\n").replace('\r', "\n")
             }
             _ => return Err(bad("set exactly one of prompt or promptFile".into())),
@@ -119,7 +119,7 @@ fn load_roles(config: &Value, base: &Path) -> Result<serde_json::Map<String, Val
     }
     Ok(roles)
 }
-/// The fields src/server.py validates beyond how to start a worker. Normalizes them in place.
+/// The fields beyond how to start a worker. Normalizes them in place.
 fn validate_agent_metadata(
     obj: &mut serde_json::Map<String, Value>,
     id: &str,
@@ -285,7 +285,7 @@ fn validate_registry(config: &Value, base: &Path) -> Result<Vec<Value>, String> 
     let mut ids = std::collections::HashSet::new();
     for agent in &mut agents {
         let obj = agent.as_object_mut().ok_or("invalid agent")?;
-        // Python reads a null field as an absent one, except for communication, which it refuses.
+        // A null field counts as absent, except for communication, which is refused.
         obj.retain(|k, v| !v.is_null() || k == "communication");
         if let Some(key) = obj.keys().find(|k| {
             ![
@@ -951,7 +951,7 @@ fn route_api(
     } = *context;
     if path == "/v1/admin/reload" {
         if !is_owner {
-            // As Python answers: a live worker is known and refused, anyone else is not known.
+            // A live worker is known and refused, anyone else is not known.
             return if auth.and_then(|token| engine.delegator_for_token(token)).is_some() {
                 (403, json!({"error":"forbidden"}))
             } else {
@@ -2083,8 +2083,8 @@ fn body_wait_is_blocking(bytes: &[u8]) -> bool {
         .is_some_and(|n| (1..=crate::engine::max_wait_ms()).contains(&n))
 }
 
-/// The team board page, answered as src/server.py answers it: no credential is needed, the
-/// page asks for one itself, and only these exact paths name a file.
+/// The team board page. No credential is needed, the page asks for one itself, and only these
+/// exact paths name a file.
 fn respond_board(req: tiny_http::Request, method: &str, path: &str) {
     let asset = match path {
         "/board/" | "/board/index.html" => Some((
@@ -2121,7 +2121,7 @@ fn respond_json(req: tiny_http::Request, status: u16, body: Value) {
     let _ = req.respond(response);
 }
 
-/// The named registry, else the user's, else the one in the checkout, as src/server.py picks.
+/// The named registry, else the user's, else the one in the checkout.
 pub(crate) fn registry_path() -> Result<PathBuf, String> {
     if let Some(named) =
         crate::client::env_first(&["AGENT_RELAY_AGENTS_FILE", "A2A_AGENTS_FILE"])
@@ -2223,7 +2223,7 @@ pub fn run() -> Result<(), String> {
             .unwrap_or(home()?.join(".local/state/agent-relay-native")),
     )?;
     std::env::set_var("AGENT_RELAY_STATE_DIR", &state);
-    // Clients take `localhost` as 127.0.0.1, as src/server.py binds it.
+    // Clients take `localhost` as 127.0.0.1.
     let address = if host == "localhost" { "127.0.0.1" } else { &host };
     let server = Arc::new(Server::http((address, port)).map_err(|e| e.to_string())?);
     let team_state = Arc::new(state.clone());

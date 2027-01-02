@@ -1,5 +1,4 @@
-//! `agent-relay mcp` starts the daemon on demand, under the conditions `_maybe_start_relay` in
-//! `src/mcp_server.py` does. No other command does.
+//! `agent-relay mcp` starts the daemon on demand. No other command does.
 use crate::client::env_first;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
@@ -22,7 +21,7 @@ fn wanted() -> bool {
     let switch = env_first(&["AGENT_RELAY_AUTOSTART", "A2A_RELAY_AUTOSTART"])
         .unwrap_or_default()
         .to_lowercase();
-    // A team participant also has a parent task, and Python starts the relay for it.
+    // A team participant also has a parent task, and the relay starts for it.
     let worker = std::env::var_os("AGENT_RELAY_WORKER_TOKEN").is_some()
         || (std::env::var_os("AGENT_RELAY_TEAM_TOKEN").is_none()
             && std::env::var_os("AGENT_RELAY_PARENT_TASK_ID").is_some());

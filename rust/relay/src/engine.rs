@@ -192,7 +192,6 @@ fn limit(name: &str, legacy: &str, default: u64) -> u64 {
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
 }
-/// `AGENT_RELAY_MAX_WAIT_MS`, refused as `_positive_int` in src/server.py refuses it.
 pub(crate) fn max_wait_setting() -> Result<u64, String> {
     let names = ["AGENT_RELAY_MAX_WAIT_MS", "A2A_RELAY_MAX_WAIT_MS"];
     let Some(raw) = crate::client::env_first(&names) else {
@@ -741,7 +740,7 @@ fn entry_workspace(entry: &crate::intake_queue::Entry, request: &Value) -> Optio
 fn default_timeout() -> u64 {
     limit("AGENT_RELAY_TIMEOUT_MS", "A2A_RELAY_TIMEOUT_MS", 900000).max(1)
 }
-/// Why a command or stdio worker cannot start, judged as `_worker_launchability` in src/server.py.
+/// Why a command or stdio worker cannot start.
 pub(crate) fn launchability(agent: &Value) -> Value {
     use std::os::unix::fs::PermissionsExt;
     let blocked = |reason: &str, message: &str| json!({"status":"blocked","reason":reason,"message":message});
@@ -780,8 +779,8 @@ pub(crate) fn launchability(agent: &Value) -> Value {
         blocked("worker_command_unavailable", "Worker command is not executable in its effective cwd and PATH.")
     }
 }
-/// The public view of a registry entry, field for field what `_agent_listing` in src/server.py
-/// reports. Never add `command`, `args`, `env` or `url`: they can carry secrets.
+/// The public view of a registry entry. Never add `command`, `args`, `env` or `url`: they can
+/// carry secrets.
 fn listing(agent: &Value) -> Value {
     let mut entry = json!({
         "id": agent["id"],
@@ -1322,8 +1321,8 @@ impl Engine {
                 record_role(&mut details, role);
             }
             self.change_state(task, "running", details);
-            // As in src/server.py, a read-only task gets no worker capability, so it cannot
-            // delegate work that is not read-only. A team's token is its scoped message channel.
+            // A read-only task gets no worker capability, so it cannot delegate work that is
+            // not read-only. A team's token is its scoped message channel.
             task.token = (task.data["readOnly"] != true || task.data.get("teamId").is_some())
                 .then(|| uuid::Uuid::new_v4().to_string());
             let token = task.token.clone().unwrap_or_default();
@@ -1499,7 +1498,7 @@ impl Engine {
             None,
         )
     }
-    /// `limits` on /healthz, as `_limits` in src/server.py names them, with what applies here.
+    /// `limits` on /healthz.
     pub fn limits(&self, max_body: u64, max_role_prompt: u64) -> Value {
         json!({
             "timeoutMs": default_timeout(),

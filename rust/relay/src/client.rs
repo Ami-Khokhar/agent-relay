@@ -29,7 +29,7 @@ pub(crate) fn checkout(executable: &std::path::Path) -> Option<std::path::PathBu
         .map(std::path::Path::to_owned)
 }
 
-/// Write a new token file where `token` will read it, as src/server.py does on first run.
+/// Write a new token file where `token` will read it.
 /// An existing file is never touched: `token` decides whether it is safe to use.
 pub(crate) fn create_token_file() -> Result<(), String> {
     if token_from_environment().is_some() {
@@ -83,7 +83,7 @@ pub(crate) fn relay_port() -> String {
     env_first(&["AGENT_RELAY_PORT", "A2A_RELAY_PORT"]).unwrap_or_else(|| crate::development_build::port(43124).to_string())
 }
 
-/// How this host reaches a relay that serves with this environment, as `_relay_url` in src/server.py.
+/// How this host reaches a relay that serves with this environment.
 pub(crate) fn local_address() -> String {
     let host = env_first(&["AGENT_RELAY_HOST", "A2A_RELAY_HOST"]);
     let host = match host.as_deref() {
@@ -94,7 +94,7 @@ pub(crate) fn local_address() -> String {
     format!("http://{host}:{}", relay_port())
 }
 
-/// What `agent-relay info` prints, as src/cli.py does. It reads no token and no registry.
+/// What `agent-relay info` prints. It reads no token and no registry.
 pub(crate) fn info(executable: &std::path::Path) -> String {
     let executable = std::fs::canonicalize(executable).unwrap_or_else(|_| executable.to_owned());
     // Only a build still inside its source tree has a checkout to name.
@@ -287,7 +287,7 @@ pub struct RequestError {
     pub code: Option<String>,
     pub transport: bool,
     pub message: String,
-    /// The relay's refusal in the shape Python's MCP server returns to its caller.
+    /// The relay's refusal in the shape that an MCP tool returns to its caller.
     pub reply: Option<serde_json::Value>,
 }
 impl From<&str> for RequestError {

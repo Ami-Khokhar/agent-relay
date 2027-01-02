@@ -1,5 +1,5 @@
-//! The macOS sandbox of a `readOnly` profile with `"sandbox": true`, the same profile and
-//! parameters as `_sandboxed` in src/server.py, which documents what it blocks and why.
+//! The macOS sandbox of a `readOnly` profile with `"sandbox": true`. The README says under
+//! "What the sandbox blocks, and what it does not" what it blocks and why.
 use serde_json::Value;
 use std::{
     ffi::{OsStr, OsString},
@@ -323,7 +323,7 @@ mod tests {
         ln -s linked alias && ln -s nowhere dangling"#;
 
     #[test]
-    fn builds_the_arguments_python_builds() {
+    fn protects_the_tree_its_git_metadata_and_the_folders_above_them() {
         let base = scratch();
         let odd = r#"o dd "q" \b"#;
         let fixture = Command::new("/bin/sh")

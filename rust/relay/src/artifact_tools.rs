@@ -1,5 +1,5 @@
-//! Owner-only artifact tools mirrored from `src/mcp_server.py`. They call the artifact service,
-//! which authenticates nothing, so no relay credential is ever sent to it.
+//! Owner-only artifact tools. They call the artifact service, which authenticates nothing, so no
+//! relay credential is ever sent to it.
 use crate::client::env_first;
 use crate::owner_tools::{invalid, non_empty, segment, tool_result};
 use serde_json::{json, Map, Value};
@@ -43,7 +43,7 @@ fn transport(error: &(dyn std::error::Error + 'static), timeout: Duration) -> Va
     json!({"error": code, "message": message})
 }
 
-/// One call to the artifact service: its JSON object, or the error payload Python returns.
+/// One call to the artifact service: its JSON object, or the error payload for the caller.
 fn request(
     method: &str,
     path: &str,
@@ -102,7 +102,7 @@ fn request(
 }
 
 /// A request about one artifact or comment. A URL drops dot segments, which would reach another
-/// route, so those ids get the answer Python's service gives them.
+/// route, so those ids are answered here.
 fn on(
     collection: &str,
     id: &str,
@@ -152,7 +152,6 @@ fn file_html(path: &Value) -> Result<String, (i32, String)> {
     std::fs::File::open(&expanded)
         .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut data))
         .map_err(|e| {
-            // Python's wording for the same failure.
             let reason = match e.raw_os_error() {
                 Some(code) => {
                     let text = e.to_string();

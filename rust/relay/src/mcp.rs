@@ -572,15 +572,13 @@ fn respond(
 fn modern_enabled() -> bool {
     std::env::var("AGENT_RELAY_MCP_SKILLS").unwrap_or_else(|_| "1".into()) == "1"
 }
-/// Python starts a thread for every request, without a limit; further calls here wait their turn.
+/// Further calls wait their turn.
 const WORKERS: usize = 32;
-/// How long calls may still take to answer once stdin has ended. Python waits for all of them,
-/// however long their waits are.
+/// How long calls may still take to answer once stdin has ended.
 const EOF_GRACE: Duration = Duration::from_secs(10);
-/// Python reads a line of any length.
 const MAX_LINE: usize = 1024 * 1024;
-/// The calls a client may still cancel, by request id, and whether it has. As in Python only
-/// modern requests are listed: a cancelled legacy call is still answered.
+/// The calls a client may still cancel, by request id, and whether it has. Only modern requests
+/// are listed: a cancelled legacy call is still answered.
 type Cancellable = Arc<Mutex<HashMap<String, bool>>>;
 
 pub fn run(owner: bool, participant: bool) -> Result<(), String> {

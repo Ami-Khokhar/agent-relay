@@ -1,5 +1,5 @@
-//! What skills/agent-relay/scripts/setup.sh does, for someone who has only the native package.
-//! It asks, starts and contacts nothing, never replaces a file, and can be run again.
+//! `agent-relay setup`. It asks, starts and contacts nothing, never replaces a file, and can be
+//! run again.
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -131,7 +131,7 @@ fn skill(home: &Path) -> Result<bool, String> {
     Ok(changed)
 }
 
-/// The same entries setup.sh prints, each starting this binary by its absolute path.
+/// The entries for each harness, each starting this binary by its absolute path.
 fn registrations(executable: &str, url: &str) {
     // A JSON string is also a TOML basic string.
     let exe = serde_json::json!(executable);

@@ -108,8 +108,8 @@ pub fn recover(state: &Path) -> Result<(), String> {
     tx.commit().map_err(|e| e.to_string())
 }
 
-// Only native-owned attempts are eligible: imported Python executions must never
-// be started by the native service. A durable block bounds failed admissions.
+// Only attempts of this relay are eligible: an attempt that the earlier Python
+// service recorded is never started. A durable block bounds failed admissions.
 pub fn auto_resume(
     engine: &std::sync::Arc<crate::engine::Engine>,
     state: &Path,

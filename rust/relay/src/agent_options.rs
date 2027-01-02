@@ -1,9 +1,8 @@
 //! An agent's `options`: per-task choices that select fixed arguments from the registry.
-//! Their order in the registry is the order of the arguments, as in src/server.py.
+//! Their order in the registry is the order of the arguments.
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Map, Value};
 
-/// The registry as `_check_options` in src/server.py refuses it.
 pub(crate) fn check(id: &str, options: &Value) -> Result<(), String> {
     let bad = |problem: String| Err(format!("Invalid options: agent {id}: {problem}"));
     let Some(options) = options.as_object() else {
@@ -139,7 +138,7 @@ pub(crate) fn listing(agent: &Value) -> Option<Value> {
     (!listed.is_empty()).then(|| Value::Object(listed))
 }
 
-/// The registry arguments a task's `options` select, as `_resolve_options` in src/server.py does it.
+/// The registry arguments a task's `options` select.
 /// Only registry text is returned: a caller's value chooses an entry and is never passed on.
 pub(crate) fn resolve(agent: &Value, requested: &Value) -> Result<Vec<Value>, (u16, Value)> {
     let refuse =

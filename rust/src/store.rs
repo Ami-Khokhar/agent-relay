@@ -1,5 +1,4 @@
 //! Storage for agent-artifacts: state directory, JSON records, HTML versions.
-//! Layout and JSON shapes match `src/artifact_store.py` for a shared directory.
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -959,8 +958,7 @@ mod tests {
         assert!(bodyless.starts_with("<p>x</p>"), "no body close means append");
         assert!(bodyless.contains("overlay.js"));
 
-        // Re-publishing a page fetched with ?review=1 must not add a second
-        // overlay (parity with the Python reference).
+        // Re-publishing a page fetched with ?review=1 must not add a second overlay.
         let once = content_page(html, "demo", 1, true);
         let twice = inject_overlay(&once, "demo", 1);
         assert_eq!(twice.matches("overlay.js").count(), 1);
@@ -1026,7 +1024,7 @@ mod tests {
     }
 
     #[test]
-    fn sessions_keep_the_python_json_shape_on_disk() {
+    fn sessions_keep_their_json_shape_on_disk() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let dir = scratch_dir();
         std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);

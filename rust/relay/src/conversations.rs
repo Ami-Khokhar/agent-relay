@@ -114,7 +114,7 @@ pub fn query(filters: &BTreeMap<String, String>) -> Result<Value, String> {
             *n >= 1 && *n <= 200 && raw.len() <= 3 && raw.bytes().all(|b| b.is_ascii_digit())
         })
         .ok_or("limit must be between 1 and 200")?;
-    // Python's default JSON serializer inserts spaces after separators.
+    // Cursors that were handed out carry a hash of this text, with its spaces after separators.
     let f: BTreeMap<_, _> = filters
         .iter()
         .filter(|(k, _)| *k != "cursor" && *k != "limit")
