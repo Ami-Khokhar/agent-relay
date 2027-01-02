@@ -18,7 +18,7 @@ from fake_services import Services, in_terminal, starts
 from helper import BINARY, ROOT, artifactd_binary, free_port, probe_revision, steps_from_python
 from native_update import DATA_SCHEMA, make_package, schema_binary, write_private
 
-NEXT, OTHER, RESHAPED, UNNAMED = 'b' * 40, 'c' * 40, 'd' * 40, 'z' * 40
+NEXT, OTHER, RESHAPED, REPAIRED, UNNAMED = 'b' * 40, 'c' * 40, 'd' * 40, 'e' * 40, 'z' * 40
 MAC = sys.platform == 'darwin'
 RELAY, ARTIFACTS, SWITCHED, PYTHON, PYTHON_ARTIFACTS, TIMER = (
     ('com.agent-relay.native', 'com.agent-relay.native.artifacts', 'com.agent-relay.native.switched',
@@ -77,8 +77,9 @@ class Installer(unittest.TestCase):
         make_package(cls.builds / 'next', with_commit(BINARY, cls.commit, NEXT, patched),
                      artifactd=with_commit(artifactd, cls.commit, NEXT, patched))
         reshaped = schema_binary(DATA_SCHEMA + 1, patched / 'reshaped')
-        make_package(cls.builds / 'reshaped', with_commit(reshaped, cls.commit, RESHAPED, patched),
-                     artifactd=with_commit(artifactd, cls.commit, RESHAPED, patched))
+        for name, commit in (('reshaped', RESHAPED), ('repaired', REPAIRED)):
+            make_package(cls.builds / name, with_commit(reshaped, cls.commit, commit, patched),
+                         artifactd=with_commit(artifactd, cls.commit, commit, patched))
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -171,7 +172,7 @@ class Installer(unittest.TestCase):
         self.assertEqual(self.running(), commit)
         self.assertEqual(self.request('/healthz', port=self.artifacts_port)['revision']['commit'],
                          commit if artifacts_name_it else None)
-        self.assertEqual({path.name for path in self.updates.iterdir()} - {'transaction.lock', 'artifact-update.json'}, {'previous'})
+        self.assertEqual({path.name for path in self.updates.iterdir()} - {'transaction.lock', 'artifact-update.json', 'programs.json'}, {'previous'})
         return result.stdout
 
     def log_in_again(self):
@@ -470,14 +471,14 @@ class Installer(unittest.TestCase):
         old = self.reshape()
         new = {**old, self.submit('after'): 'completed'}
         self.rolled_back(self.commit)
-        warning = ('This removes work', f'commit {RESHAPED[:12]}', 'run `agent-relay rollback`, and then install')
+        warning = ('This removes work', f'commit {RESHAPED[:12]}', 'To bring it back, answer no and run `agent-relay rollback`')
         self.refused(lambda: self.install('next', answer='no'), 'not confirmed', *warning)
         self.services.stop(RELAY)
         self.refused(lambda: self.install('next', answer='no'), 'not confirmed', *warning)
         self.services.start(RELAY)
         self.wait(self.running)
 
-        self.assertIn('which the last rollback kept, stays too', self.uninstall().stdout)
+        self.assertIn('with the data that the last rollback set aside', self.uninstall().stdout)
         self.assertEqual(self.install().returncode, 0)
         self.assertEqual(self.history(), old)
         self.rolled_back(RESHAPED)
@@ -490,18 +491,62 @@ class Installer(unittest.TestCase):
         self.assertNotIn('This removes work', self.install('this', answer='no').stdout)
         self.assertEqual(self.history(), old)
 
+    def comes_back_over(self, build, commit):
+        old = self.reshape()
+        new = {**old, self.submit('after'): 'completed'}
+        self.rolled_back(self.commit)
+        self.uninstall()
+        shown = self.install(build)
+        self.assertEqual(shown.returncode, 0, shown.stdout)
+        self.assertIn('changes its shape, and no installed version is there', shown.stdout)
+        self.assertEqual((self.running(), self.history()), (commit, old))
+        for version, history in ((RESHAPED, new), (commit, old), (RESHAPED, new)):
+            self.assertIn('The data that was set aside on', self.rolled_back(version))
+            self.assertEqual(self.history(), history)
+
+    def test_work_that_a_rollback_set_aside_comes_back_over_another_version_of_its_shape(self):
+        self.comes_back_over('repaired', REPAIRED)
+
+    def test_work_that_a_rollback_set_aside_comes_back_over_the_same_version(self):
+        self.comes_back_over('reshaped', RESHAPED)
+
+    def started_last(self, commit):
+        start = self.state / 'app-schema.json'
+        record = json.loads(start.read_text())
+        write_private(start, json.dumps({**record, 'revision': {**record['revision'], 'commit': commit}}))
+
+    def test_the_kept_version_has_the_name_of_its_program_and_not_of_the_last_one_that_ran(self):
+        old = self.reshape()
+        new = {**old, self.submit('after'): 'completed'}
+        for other in (None, NEXT):
+            with self.subTest(other):
+                self.services.stop(RELAY)
+                self.started_last(other)
+                self.rolled_back(self.commit)
+                self.assertEqual(self.history(), old)
+                self.rolled_back(RESHAPED)
+                self.assertEqual(self.history(), new)
+
     def test_a_version_that_names_no_commit_does_not_replace_the_one_that_is_kept(self):
         self.installed()
         self.assertEqual(self.install('next').returncode, 0)
         kept = (self.updates / 'previous/version.json').read_bytes()
         self.services.stop(RELAY)
-        start = self.state / 'app-schema.json'
-        record = json.loads(start.read_text())
-        write_private(start, json.dumps({**record, 'revision': {**record['revision'], 'commit': None}}))
+        self.started_last(None)
+        (self.updates / 'programs.json').unlink()
         shown = self.install()
         self.assertEqual(shown.returncode, 0, shown.stdout)
         self.assertIn('names no commit, so `agent-relay rollback` cannot bring it back', shown.stdout)
         self.assertEqual((self.updates / 'previous/version.json').read_bytes(), kept)
+
+    def test_a_replacement_that_was_cut_off_before_the_start_is_started_by_the_next_run(self):
+        self.reshape()
+        self.services.stop(RELAY)
+        self.services.kill_caller(signal.SIGKILL, at=lambda args: 'bootstrap' in args or 'restart' in args or 'start' in args)
+        self.assertEqual(self.rollback().returncode, -signal.SIGKILL)
+        repaired = self.rollback()
+        self.assertEqual(repaired.returncode, 0, repaired.stdout)
+        self.assertRegex(repaired.stdout, f'commit {self.running()[:12]} (runs )?on port')
 
     def test_a_newer_build_by_hand_does_not_change_the_data_of_the_installed_relay(self):
         self.installed()

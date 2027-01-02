@@ -575,17 +575,15 @@ impl Operations for PackageOperations {
             .map(|values| values.iter().filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())).collect())
             .or_else(|| approved.as_ref().map(|c| c.reads_data_schemas.clone()))
             .unwrap_or_else(|| vec![candidate_schema]);
-        let snapshot_required = crate::release_schema::requires_snapshot(candidate_schema, &candidate_reads, current);
         let by_rollback = binding::brings_data_back(&self.binding);
+        let snapshot_required = crate::release_schema::requires_snapshot(candidate_schema, &candidate_reads, current)
+            || (by_rollback && KeptVersion::previous(&self.state).own_work()?.is_some());
         if snapshot_required {
             let returning = KeptVersion::previous(&self.state).data();
             let also: &[&Path] = if by_rollback { &[&self.installation, &returning] } else { &[&self.installation] };
             snapshot::check_room(&self.data(), also)?;
         }
         if self.changes_program() {
-            if self.approval == Approval::SignedRelease && KeptVersion::previous(&self.state).own_work()?.is_some() {
-                return Err("the last rollback kept work that only its copy holds, and this update would remove it; run `agent-relay rollback` to bring it back, or `agent-relay install` to go on without it".into());
-            }
             let prior = self.running_revision_report()?;
             self.kept(id).save_program(&self.installation, &prior, current, by_rollback)?;
         }
@@ -826,6 +824,13 @@ fn template_intent(binding: &Value) -> Value {
 fn prepare_with(ctx: Context, binding: &Value) -> Result<Value, String> {
     serialize_intent(&template_intent(binding))?;
     let mut ops = PackageOperations::open_with(ctx, binding.clone(), true)?;
+    let previous = KeptVersion::previous(&ops.state);
+    if ops.approval == Approval::SignedRelease && ops.changes_program() && previous.own_work()?.is_some() {
+        return Err(format!(
+            "the last rollback set work aside that no other copy has, and this update would remove it. Nothing was changed. `agent-relay rollback` brings it back. To give it up, delete {}",
+            previous.folder().display()
+        ));
+    }
     let update = ops.state.join("update");
     for name in ["transaction.json", "admission-barrier.json", INTENT_FILE] {
         match fs::symlink_metadata(update.join(name)) {
@@ -1505,19 +1510,20 @@ mod tests {
     }
     #[test]
     fn a_signed_update_never_removes_work_that_only_a_rollback_kept() {
-        use crate::release_coordinator::Operations as _;
         let f = fixture(); let fake = new_fake();
-        prep(&f, fake.clone()).unwrap();
         let previous = KeptVersion::previous(&f.state);
-        previous.save_program(f.binary.parent().unwrap(), &json!({"commit": "c".repeat(40)}), 2, true).unwrap();
-        previous.save_data(&Data { state: &data(&f), shared: &f.state, agents: &f.home.join(".config/agent-relay/agents.json") }).unwrap();
-        let mut ops = open_ops(&f, fake.clone(), false).unwrap();
-        let record = ops.read().unwrap().unwrap();
-        let refused = ops.preflight(&record).unwrap_err();
-        assert!(refused.contains("kept work that only its copy holds"), "{refused}");
-        previous.save_program(f.binary.parent().unwrap(), &json!({"commit": "c".repeat(40)}), 2, false).unwrap();
-        previous.save_data(&Data { state: &data(&f), shared: &f.state, agents: &f.home.join(".config/agent-relay/agents.json") }).unwrap();
-        ops.preflight(&record).unwrap();
+        let agents = f.home.join(".config/agent-relay/agents.json");
+        let keep = |by_rollback: bool| {
+            previous.save_program(f.binary.parent().unwrap(), &json!({"commit": "c".repeat(40)}), 2, by_rollback).unwrap();
+            previous.save_data(&Data { state: &data(&f), shared: &f.state, agents: &agents }).unwrap();
+        };
+        keep(false);
+        keep(true);
+        let refused = prep(&f, fake.clone()).unwrap_err();
+        assert!(refused.contains("no other copy has") && refused.contains("update/previous"), "{refused}");
+        assert!(!is_interrupted(&f.home) && fake.borrow().posts == 0);
+        keep(false);
+        prep(&f, fake.clone()).unwrap();
     }
     #[test]
     fn rollback_leaves_the_databases_of_a_prior_relay_that_never_stopped() {

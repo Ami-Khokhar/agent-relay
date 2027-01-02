@@ -47,7 +47,7 @@ pub(crate) fn check_reads(state: &Path, known: u32) -> Result<(), String> {
     let stored = last_start(state)?.data_schema;
     if stored > known {
         return Err(format!(
-            "a newer version wrote the data in {}: it has shape {stored}, and this build reads shape {known}. `agent-relay rollback` goes back to the version before, with the data from before",
+            "a newer version wrote the data in {}: it has shape {stored}, and this build reads shape {known}. Install the newer version again. If an earlier version is kept, `agent-relay rollback` goes back to it, with the data from before",
             state.display()
         ));
     }

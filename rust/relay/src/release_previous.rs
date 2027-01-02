@@ -14,19 +14,52 @@ use std::{
 const UPDATES: &str = "update";
 const PREVIOUS: &str = "previous";
 const RECORD: &str = "version.json";
+const PROGRAMS: &str = "programs.json";
+const PROGRAMS_TO_KNOW: usize = 8;
 const RECORD_LIMIT: u64 = 16 * 1024;
 
 pub(crate) struct Version {
     pub revision: Value,
     pub data_schema: u32,
     pub replaced_at: i64,
-    pub holds_own_work: bool,
+    pub own_work_since: Option<i64>,
 }
 
 impl Version {
     pub(crate) fn can_come_back(&self) -> bool {
         self.revision["commit"].is_string()
     }
+}
+
+fn programs(shared: &Path) -> Vec<Value> {
+    let bytes = release_status::read(&shared.join(UPDATES).join(PROGRAMS), RECORD_LIMIT).ok().flatten();
+    bytes.and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+fn digest(program: &Path) -> Result<String, String> {
+    let program = fs::canonicalize(program).map_err(|e| format!("cannot find {}: {e}", program.display()))?;
+    files::hash(&mut files::open_file(&program, true)?)
+}
+
+pub(crate) fn remember_program(shared: &Path, program: &Path, revision: &Value) -> Result<(), String> {
+    let digest = digest(program)?;
+    let mut known = programs(shared);
+    known.retain(|one| one["sha256"] != digest);
+    known.push(json!({"sha256": digest, "revision": revision}));
+    known.drain(..known.len().saturating_sub(PROGRAMS_TO_KNOW));
+    for folder in [shared, &shared.join(UPDATES)] {
+        prepare_state(folder)?;
+    }
+    atomic_write(&shared.join(UPDATES).join(PROGRAMS), json!(known).to_string().as_bytes())
+}
+
+pub(crate) fn known_program(shared: &Path, program: &Path) -> Option<Value> {
+    let digest = digest(program).ok()?;
+    programs(shared).into_iter().find(|one| one["sha256"] == digest).map(|mut one| one["revision"].take())
+}
+
+pub(crate) fn forget_programs(shared: &Path) {
+    let _ = fs::remove_file(shared.join(UPDATES).join(PROGRAMS));
 }
 
 pub(crate) struct KeptVersion {
@@ -44,6 +77,9 @@ impl KeptVersion {
     pub(crate) fn package(&self) -> PathBuf {
         self.folder.join("package")
     }
+    pub(crate) fn folder(&self) -> &Path {
+        &self.folder
+    }
     pub(crate) fn data(&self) -> PathBuf {
         self.folder.join("snapshot")
     }
@@ -59,13 +95,14 @@ impl KeptVersion {
             revision: record["revision"].clone(),
             data_schema: u32::try_from(number("dataSchema")?).map_err(|_| format!("{} names no data schema", path.display()))?,
             replaced_at: number("replacedAt")?,
-            holds_own_work: record["holdsOwnWork"] == true && self.has_data(),
+            own_work_since: record["ownWorkSince"].as_i64().filter(|_| self.has_data()),
         }))
     }
     pub(crate) fn own_work(&self) -> Result<Option<Version>, String> {
-        Ok(self.version()?.filter(|version| version.holds_own_work))
+        Ok(self.version()?.filter(|version| version.own_work_since.is_some()))
     }
     pub(crate) fn save_program(&self, installed: &Path, revision: &Value, data_schema: u32, by_rollback: bool) -> Result<(), String> {
+        let own_work_since = if by_rollback { Self::previous(&self.shared).version()?.map(|version| version.replaced_at) } else { None };
         self.remove()?;
         for folder in [&self.shared, &self.shared.join(UPDATES), &self.folder] {
             prepare_state(folder)?;
@@ -74,7 +111,7 @@ impl KeptVersion {
             return Ok(());
         }
         files::copy_package(installed, &self.package())?;
-        let record = json!({"revision": revision, "dataSchema": data_schema, "replacedAt": chrono::Utc::now().timestamp(), "holdsOwnWork": by_rollback});
+        let record = json!({"revision": revision, "dataSchema": data_schema, "replacedAt": chrono::Utc::now().timestamp(), "ownWorkSince": own_work_since});
         atomic_write(&self.folder.join(RECORD), record.to_string().as_bytes())
     }
     pub(crate) fn save_data(&self, data: &Data) -> Result<(), String> {
@@ -90,7 +127,7 @@ impl KeptVersion {
         if !self.exists() {
             return Ok(());
         }
-        if !self.version()?.is_some_and(|version| version.can_come_back()) {
+        if !self.version()?.is_some_and(|version| version.can_come_back() || version.own_work_since.is_some()) {
             return self.remove();
         }
         let previous = Self::previous(&self.shared);
