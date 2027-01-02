@@ -131,7 +131,7 @@ class CommandsAndTools(unittest.TestCase):
             if request.command == 'POST':
                 send_json(request, 202, {'id': 'task-1', 'status': 'queued'})
             else:
-                send_json(request, 400, {'error': 'invalid_wait', 'message': 'secret\nunsafe'})
+                send_json(request, 400, {'error': 'invalid_wait', 'message': 'wait\nless'})
 
         server, port = start_http_server(refuse_to_wait)
         self.addCleanup(stop_http_server, server)
@@ -141,7 +141,7 @@ class CommandsAndTools(unittest.TestCase):
         self.assertEqual(result['id'], 'task-1')
         self.assertTrue(result['waitFailed'])
         self.assertEqual(result['waitError']['error'], 'invalid_wait')
-        self.assertNotIn('secret', result['waitError']['message'])
+        self.assertIn('wait less - retry with a shorter wait', result['waitError']['message'])
 
     def test_mcp_worker_scope(self):
         rendezvous = str(self.relay.folder / 'credential.json')
@@ -168,7 +168,7 @@ class CommandsAndTools(unittest.TestCase):
                    AGENT_RELAY_PARENT_TASK_ID=info['parent'], AGENT_RELAY_TOKEN='')
         expected = {'list_agents', 'delegate', 'get_task', 'list_tasks', 'wait_task',
                     'cancel_task', 'get_usage', 'get_delegation_policy',
-                    'preview_task', 'read_output_page', 'inspect_output'}
+                    'preview_task', 'read_output_page', 'inspect_output', 'request_decision'}
         tools = self.mcp('tools/list', env=env)['result']['tools']
         self.assertEqual({t['name'] for t in tools}, expected)
         forbidden = self.mcp('tools/call', {'name': 'get_usage_summary', 'arguments': {}}, env)
@@ -400,7 +400,7 @@ class Registry(unittest.TestCase):
         self.assertEqual(len(documents), len(answers))
         for document, answer in zip(documents, answers):
             with self.subTest(document=str(document)[:200]):
-                self.assertRegex(self.refusal(document), r'T\d\d:\d\d:\d\d\+00:00 relay: Configuration error: ' + re.escape(answer))
+                self.assertRegex(self.refusal(document), r'T\d\d:\d\d:\d\d\+00:00 relay: Configuration error: \S+/agents\.json: ' + re.escape(answer))
 
     def refusal(self, document):
         with self.assertRaises(RuntimeError) as refused:
@@ -898,7 +898,11 @@ class Setup(unittest.TestCase):
         self.registry.unlink()
         named = self.root / 'named.json'
         out = self.setup_(env=self.env(AGENT_RELAY_AGENTS_FILE=str(named)))
+        self.assertIn(f'created {named}', out)
+        before = named.read_text()
+        out = self.setup_(env=self.env(AGENT_RELAY_AGENTS_FILE=str(named)))
         self.assertIn(f'registry named by the environment: {named}', out)
+        self.assertEqual(named.read_text(), before)
         self.assertFalse(self.registry.exists())
 
     def test_every_printed_registration_starts_a_server_that_answers(self):

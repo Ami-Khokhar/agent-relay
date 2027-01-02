@@ -46,15 +46,15 @@ SHA-256 checksums are pinned in `scripts/install-tools.sh`, which downloads them
 `<<message, handle>>` is one `to` entry of an artifact comment, or one
 `deliveries(event_id, recipient)` row of a team. `artifactd` keeps the comments in
 `rust/src/store.rs`. The relay claims them for the unified inbox in
-`rust/relay/src/artifact_delivery.rs`, and keeps the team rows itself.
+`rust/relay/src/artifacts/delivery.rs`, and keeps the team rows itself.
 
 | Model | Code it stands for |
 |---|---|
-| `Init` with `RecordDelivery` | The event and its `deliveries` row are written in one transaction, in `team_messages.rs`, `team_assign.rs`, `team_board.rs` and, for a notice of the relay, `team_recovery.rs`. Without the row the event exists but no inbox join returns it: `missing`. |
-| `Read(h)` | `inbox` in `store.rs` claims a pending comment with `until = moment + seconds`. The team inbox in `team_messages.rs` returns rows that are not acknowledged. The unified inbox claims comments with `claim` in `artifact_delivery.rs` and team rows with `claim_at` in `delivery.rs`. Each treats an expired lease as free. If a batch fails, `release_leases_that_outlive_the_rollback` releases the comments it took, which only makes them `pending` sooner. |
-| `Ack(h)` | `finish` in `artifact_delivery.rs` and in `delivery.rs`, which need a live claim and its receipt. `acknowledge` in `team_messages.rs` needs no claim. The model leaves that out: an ack only ends an obligation, so it cannot break `NoLost`. |
-| `Advance` with `Expiry` | `claim_live` and the `retain` in `inbox` of `store.rs`, `live` in `artifact_delivery.rs`, and `lease_until` in the `UPDATE` of `claim_at`. An expired claim is treated as dead, so the next read redelivers. |
-| `Finish(m)` | `set_status` with `resolved` in `store.rs`. A resolved comment owes no delivery. Closing a team is not a `Finish`: the delivery rows stay, and the inbox still serves them. The behaviors without a `Finish`, which TLC also checks, cover closed teams. |
+| `Init` with `RecordDelivery` | The event and its `deliveries` row are written in one transaction, in `rust/relay/src/teams/messages.rs`, `rust/relay/src/teams/assign.rs`, `rust/relay/src/teams/board.rs` and, for a notice of the relay, `rust/relay/src/teams/recovery.rs`. Without the row the event exists but no inbox join returns it: `missing`. |
+| `Read(h)` | `inbox` in `rust/src/store.rs` claims a pending comment with `until = moment + seconds`. The team inbox in `rust/relay/src/teams/messages.rs` returns rows that are not acknowledged. The unified inbox claims comments with `claim` in `rust/relay/src/artifacts/delivery.rs` and team rows with `claim_at` in `rust/relay/src/messages/delivery.rs`. Each treats an expired lease as free. If a batch fails, `release_leases_that_outlive_the_rollback` releases the comments it took, which only makes them `pending` sooner. |
+| `Ack(h)` | `finish` in `rust/relay/src/artifacts/delivery.rs` and in `rust/relay/src/messages/delivery.rs`, which need a live claim and its receipt. `acknowledge` in `rust/relay/src/teams/messages.rs` needs no claim. The model leaves that out: an ack only ends an obligation, so it cannot break `NoLost`. |
+| `Advance` with `Expiry` | `claim_live` and the `retain` in `inbox` of `rust/src/store.rs`, `live` in `rust/relay/src/artifacts/delivery.rs`, and `lease_until` in the `UPDATE` of `claim_at`. An expired claim is treated as dead, so the next read redelivers. |
+| `Finish(m)` | `set_status` with `resolved` in `rust/src/store.rs`. A resolved comment owes no delivery. Closing a team is not a `Finish`: the delivery rows stay, and the inbox still serves them. The behaviors without a `Finish`, which TLC also checks, cover closed teams. |
 
 `NoLost` fails in exactly two ways: a copy is `missing` (no delivery record), or it
 is `claimed` past its `until` while still blocking a read (a stale lease that never
@@ -65,15 +65,16 @@ expires).
 Last confirmed on 2 January 2027. This shows what changed since then:
 
 ```sh
-git log -p --since='2027-01-02 12:00 +0530' -- rust/src/store.rs rust/relay/src/{artifact_delivery,delivery,team_messages}.rs
+git log -p --since='2027-01-02 12:00 +0530' -- rust/src/store.rs \
+  rust/relay/src/artifacts/delivery.rs rust/relay/src/messages/delivery.rs rust/relay/src/teams/messages.rs
 ```
 
 Covered functions:
 
 - `rust/src/store.rs`: `lease_seconds`, `heartbeat`, `claim_live`, `delivery_view`, `reply`, `set_status`, `release`, `inbox`
-- `rust/relay/src/artifact_delivery.rs`: `live`, `items`, `claim`, `finish`
-- `rust/relay/src/delivery.rs`: `team_items`, `claim_at`, `finish`, `claim_items_in_tx`, `release_leases_that_outlive_the_rollback`
-- `rust/relay/src/team_messages.rs`: `acknowledge`, `route_as`
+- `rust/relay/src/artifacts/delivery.rs`: `live`, `items`, `claim`, `finish`
+- `rust/relay/src/messages/delivery.rs`: `team_items`, `claim_at`, `finish`, `claim_items_in_tx`, `release_leases_that_outlive_the_rollback`
+- `rust/relay/src/teams/messages.rs`: `acknowledge`, `route_as`
 
 `python3 scripts/verify.py fast` fails when a listed function is gone. If nothing changed since the
 date, the model still describes the code. If something did, read each changed function against the
@@ -134,10 +135,10 @@ repair the model before trusting a pass.
 
 ## After an intended change
 
-1. Diff the covered files since the sync commit.
+1. Diff the covered files since the date above.
 2. Update `model/MessageDelivery.tla` to match the new actions and guards; keep
    `NoLost` as it is.
 3. Run the pass, then both broken variants; they must still fail.
-4. Move the sync commit in this file to the commit you verified.
+4. Move the date in this file to the day on which you verified it.
 5. If the model and the code disagree and you cannot tell which changed, stop
    and report both the model action and the current function body.

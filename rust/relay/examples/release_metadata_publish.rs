@@ -7,14 +7,12 @@
 //!     [--severity routine|important|critical] [--category feature|bugfix|security|maintenance]
 //!     [--affected-versions V[,V]]
 #[allow(dead_code)]
-#[path = "../src/release_discovery.rs"]
-mod release_discovery;
-#[allow(dead_code)]
-#[path = "../src/release_manifest.rs"]
-mod release_manifest;
-#[allow(dead_code)]
-#[path = "../src/release_metadata.rs"]
-mod release_metadata;
+#[path = "../src/releases"]
+mod releases {
+    pub mod discovery;
+    pub mod manifest;
+    pub mod metadata;
+}
 
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::json;
@@ -80,7 +78,7 @@ fn main() {
         panic!("signing key file must be a private regular file");
     }
     let seed_hex = fs::read_to_string(&key_file).expect("signing key").trim().to_string();
-    if !release_metadata::is_lower_hex(&seed_hex, 64) {
+    if !releases::metadata::is_lower_hex(&seed_hex, 64) {
         eprintln!("signing key must be 64 lowercase hex characters");
         std::process::exit(1);
     }
@@ -132,10 +130,10 @@ fn main() {
         "dataSchema": data_schema,
         "readsDataSchemas": reads_schemas,
     });
-    release_metadata::parse_payload(&payload).expect("invalid release payload");
+    releases::metadata::parse_payload(&payload).expect("invalid release payload");
     let manifest_bytes = fs::read(&manifest).expect("read manifest");
-    release_manifest::validate(manifest_bytes.as_slice(), &format!("v{version}"), &commit).expect("invalid release manifest");
-    let sig = release_metadata::encode_hex(&key.sign(&release_metadata::canonical_bytes(&payload)).to_bytes());
+    releases::manifest::validate(manifest_bytes.as_slice(), &format!("v{version}"), &commit).expect("invalid release manifest");
+    let sig = releases::metadata::encode_hex(&key.sign(&releases::metadata::canonical_bytes(&payload)).to_bytes());
     let pub_hex: String = key
         .verifying_key()
         .to_bytes()

@@ -187,6 +187,10 @@ class RemoteTaskTest(unittest.TestCase):
         row = self.wait_status(self.a, 'req-run', 'cancelled')
         self.assertEqual(row['ownerDevice'], self.b.device())
 
+    def test_another_computer_gets_only_the_code_word_of_a_refusal(self):
+        refused = self.a.peer_post(self.b, '/v1/peer/tasks', {'agentId': 'nobody', 'input': 'x', 'requestId': 'req-wrong', 'projectId': 'alpha'})
+        self.assertEqual(refused, (404, {'error': 'unknown_agent'}))
+
     def test_other_peer_cannot_cancel_remote_task(self):
         self.c = Peer(self.tmp.name, 'c', 'token-c')
         self.addCleanup(self.c.stop)

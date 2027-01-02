@@ -677,6 +677,9 @@ class Installer(unittest.TestCase):
         self.env['AGENT_RELAY_PORT'] = str(other := free_port())
         shown = self.run_command('diagnose', program=self.builds / 'next/agent-relay').stdout
         self.assertIn(f'The relay service listens on port {self.port}, and this asks port {other}', shown)
+        said = self.run_command('status', program=self.builds / 'next/agent-relay').stderr
+        self.assertIn(f'The relay service listens on port {self.port}, and this asks port {other}', said)
+        self.assertNotIn('agent-relay install', said)
 
     @contextlib.contextmanager
     def relay_by_hand(self, **env):

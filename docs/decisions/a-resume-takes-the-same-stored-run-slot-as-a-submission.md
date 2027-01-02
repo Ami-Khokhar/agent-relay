@@ -1,0 +1,6 @@
+# A resume takes the same stored-run slot as a submission
+
+- Status: accepted
+- Number until January 2027: D051
+
+The limit of stored runs bounded the store only for submissions: `resume` inserted a run into `self._workflows` and started its executor unconditionally, so any journaled id could add a run and a thread without limit. Because evicting a run leaves its journal behind, every evicted id stayed resumable, and resuming many distinct ids bypassed the documented bound. A resume now asks `_make_room` under the same lock that guards admission, and only when the id is not already stored: a run still stored and finished is resumed in place over its own entry, so asking for room there would evict an unrelated finished run and release its `requestId` for nothing — the at-least-once bug #327 records. A journal-only id takes a slot by the submission rule and is refused with `503 workflow_capacity_reached` when the store is at the bound and holds no finished run; the refusal creates no run, no journal record and no executor. Consequence: operators sizing the limit of stored runs must account for resumes as stored runs, and a client resuming a journal-only id while the store is full of unfinished runs must retry after one finishes.

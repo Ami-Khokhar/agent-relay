@@ -50,7 +50,7 @@ pub(crate) fn create_token_at(path: &std::path::Path) -> Result<(), String> {
         .create(folder)
         .map_err(failed)?;
     let value = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(crate::doorway_lifecycle::random::<32>()?);
+        .encode(crate::doorway::lifecycle::random::<32>()?);
     write_new(path, &format!("{value}\n")).map_err(failed)
 }
 
@@ -107,7 +107,7 @@ pub(crate) fn info(executable: &std::path::Path) -> String {
     format!(
         "relay: {}\nartifact: {}\ntoken: {token}\ncheckout: {checkout}\n",
         relay_address().trim_end_matches('/'),
-        crate::release_discovery::RELEASES_PAGE_URL,
+        crate::releases::discovery::RELEASES_PAGE_URL,
     )
 }
 
@@ -134,7 +134,12 @@ pub(crate) fn token() -> Result<String, String> {
         })?;
     let m = f.metadata().map_err(|_| "relay token unavailable")?;
     if !m.is_file() || !private_token(m.uid(), unsafe { libc::geteuid() }, m.mode(), m.len()) {
-        return Err("unsafe relay token file".into());
+        let cure = if m.is_file() && m.uid() == unsafe { libc::geteuid() } && m.len() <= 8192 {
+            format!("others can read it. Run `chmod 600 {}`", crate::releases::download::quote(&path.to_string_lossy()))
+        } else {
+            "it must be a file of yours, of at most 8 KiB".into()
+        };
+        return Err(format!("unsafe relay token file {}: {cure}", path.display()));
     }
     let mut s = String::new();
     f.read_to_string(&mut s)
@@ -183,19 +188,59 @@ pub(crate) fn validate_base_url(raw: &str) -> Result<Url, String> {
         .ok_or_else(|| "relay URL must be a loopback HTTP origin".into())
 }
 
-pub fn worker_context() -> Result<bool, String> {
-    let worker = std::env::var_os("AGENT_RELAY_WORKER_TOKEN");
-    if std::env::var_os("AGENT_RELAY_TEAM_TOKEN").is_some() {
-        return Err("owner or worker API unavailable in team context".into());
+const TEAM_TOKEN: &str = "AGENT_RELAY_TEAM_TOKEN";
+const WORKER_TOKEN: &str = "AGENT_RELAY_WORKER_TOKEN";
+pub(crate) const PARENT_TASK: &str = "AGENT_RELAY_PARENT_TASK_ID";
+pub(crate) const PROJECT_TOKEN: &str = "AGENT_RELAY_PROJECT_TOKEN";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Role {
+    Owner,
+    Worker,
+    TeamMember,
+    ProjectMember,
+}
+
+pub(crate) const LIMITED: [&str; 4] = [TEAM_TOKEN, WORKER_TOKEN, PARENT_TASK, PROJECT_TOKEN];
+
+fn limited_by() -> Option<&'static str> {
+    LIMITED.into_iter().find(|name| std::env::var_os(name).is_some())
+}
+
+pub(crate) fn is_owner() -> bool {
+    limited_by().is_none()
+}
+
+pub(crate) fn owner_only() -> Result<(), String> {
+    limited_by().map_or(Ok(()), |name| Err(format!("command is available only to the relay owner, and {name} is set here")))
+}
+
+pub(crate) fn role() -> Result<Role, String> {
+    if let Some(other) = limited_by().filter(|name| *name != PROJECT_TOKEN && std::env::var_os(PROJECT_TOKEN).is_some()) {
+        return Err(format!("{PROJECT_TOKEN} and {other} are both set; unset the one that does not belong here"));
     }
-    match worker {
-        Some(v) if !v.to_string_lossy().trim().is_empty() => Ok(true),
-        Some(_) => Err("empty worker token".into()),
-        None if std::env::var_os("AGENT_RELAY_PARENT_TASK_ID").is_some() => {
-            Err("worker token unavailable".into())
+    for (name, role, missing) in [
+        (TEAM_TOKEN, Role::TeamMember, "empty team token"),
+        (WORKER_TOKEN, Role::Worker, "empty worker token"),
+        (PARENT_TASK, Role::Worker, "worker token unavailable"),
+        (PROJECT_TOKEN, Role::ProjectMember, "empty project token"),
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            let usable = name != PARENT_TASK && !value.to_string_lossy().trim().is_empty();
+            return if usable { Ok(role) } else { Err(missing.into()) };
         }
-        None => Ok(false),
     }
+    Ok(Role::Owner)
+}
+
+fn own_credential() -> Result<String, RequestError> {
+    let name = match role()? {
+        Role::Owner => return owner_token(),
+        Role::Worker => WORKER_TOKEN,
+        Role::TeamMember => TEAM_TOKEN,
+        Role::ProjectMember => PROJECT_TOKEN,
+    };
+    Ok(std::env::var(name).map_err(|_| format!("{name} is not a text"))?.trim().to_owned())
 }
 
 fn task_path_allowed(method: &str, path: &str) -> bool {
@@ -324,7 +369,7 @@ impl RequestError {
     }
 
     pub(crate) fn tool_result(self) -> serde_json::Value {
-        crate::owner_tools::tool_result(Err(self.into_reply()))
+        crate::mcp::owner_tools::tool_result(Err(self.into_reply()))
     }
 }
 
@@ -347,19 +392,7 @@ pub(crate) fn decision_request(
     body: Option<&serde_json::Value>,
     wait_ms: u64,
 ) -> Result<serde_json::Value, RequestError> {
-    let credential = match std::env::var("AGENT_RELAY_TEAM_TOKEN") {
-        Ok(token) => token.trim().to_owned(),
-        Err(_) => own_credential()?,
-    };
-    send_request(&base_url()?, method, path, body, credential, answer_time(wait_ms))
-}
-
-fn own_credential() -> Result<String, RequestError> {
-    if !worker_context()? {
-        return owner_token();
-    }
-    let token = std::env::var("AGENT_RELAY_WORKER_TOKEN").map_err(|_| "worker token unavailable")?;
-    Ok(token.trim().to_owned())
+    send_request(&base_url()?, method, path, body, own_credential()?, answer_time(wait_ms))
 }
 
 fn answer_time(wait_ms: u64) -> Duration {
@@ -374,6 +407,9 @@ pub fn task_request(
 ) -> Result<serde_json::Value, RequestError> {
     if !task_path_allowed(method, path) {
         return Err("invalid task path".into());
+    }
+    if matches!(role()?, Role::TeamMember | Role::ProjectMember) {
+        return Err("owner or worker API unavailable to a member of a team or a project".into());
     }
     send_request(&base_url()?, method, path, body, own_credential()?, answer_time(wait_ms))
 }
@@ -410,14 +446,7 @@ pub(crate) fn owner_request_to(
 }
 
 fn check_owner_path(path: &str) -> Result<(), RequestError> {
-    if [
-        "AGENT_RELAY_WORKER_TOKEN",
-        "AGENT_RELAY_TEAM_TOKEN",
-        "AGENT_RELAY_PARENT_TASK_ID",
-    ]
-    .iter()
-    .any(|n| std::env::var_os(n).is_some())
-    {
+    if !is_owner() {
         return Err("owner API unavailable in worker or team context".into());
     }
     if !path.starts_with('/')
@@ -435,7 +464,10 @@ fn check_owner_path(path: &str) -> Result<(), RequestError> {
 fn owner_token() -> Result<String, RequestError> {
     let missing = |path| std::fs::symlink_metadata(path).is_err();
     if token_from_environment().is_none() && token_path().is_some_and(missing) {
-        start_relay(&base_url()?)?;
+        let base = base_url()?;
+        if !start_relay(&base)? && health(&base, Duration::from_secs(2)).is_none() {
+            return Err(unreachable(not_running(&base)));
+        }
     }
     Ok(token()?)
 }
@@ -443,6 +475,22 @@ fn owner_token() -> Result<String, RequestError> {
 /// `true` once a relay answers. An error names what kept one from being started.
 fn start_relay(base: &Url) -> Result<bool, RequestError> {
     crate::autostart::maybe_start(base).map_err(unreachable)
+}
+
+pub(crate) fn not_running(base: &Url) -> String {
+    let address = base.origin().ascii_serialization();
+    if !is_owner() {
+        return format!("Relay is not running at {address}. Only its owner can start it, so say this in your result.");
+    }
+    if let Some(step) = crate::diagnostics::service_on_another_port(base) {
+        return format!("Relay is not running at {address}.\n{step}");
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let start = match crate::install::service_definition::defined_relay(&home) {
+        Some(_) => "agent-relay install",
+        None => "agent-relay serve",
+    };
+    format!("Relay is not running at {address}.\nStart it with `{start}`, or see why with `agent-relay diagnose`.")
 }
 
 fn unreachable(message: String) -> RequestError {
@@ -520,15 +568,10 @@ fn send_request(
                         && !s.contains(&credential)
                 })
                 .map(str::to_owned);
-            // Only publish a known, actionable message. Arbitrary relay bodies can contain secrets.
             let advice = match relay_code.as_deref() {
                 Some("invalid_wait") => " - retry with a shorter wait and check /healthz limits.maxWaitMs where available",
                 Some("agent_not_launchable") => " - the command or folder of this worker is missing, so no task was created. get_relay_status with its agentId, or `agent-relay diagnose --agent ID`, shows which",
                 _ => "",
-            };
-            let message = match &relay_code {
-                Some(c) => format!("relay returned HTTP {code}: {c}{advice}"),
-                None => format!("relay returned HTTP {code}"),
             };
             let text = |key: &str| {
                 payload
@@ -536,6 +579,11 @@ fn send_request(
                     .and_then(|v| v.get(key))
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty() && !s.contains(&credential))
+            };
+            let message = match (&relay_code, text("message")) {
+                (Some(c), Some(said)) => format!("{}{advice} (HTTP {code}: {c})", said.replace(char::is_control, " ")),
+                (Some(c), None) => format!("relay returned HTTP {code}: {c}{advice}"),
+                (None, _) => format!("relay returned HTTP {code}"),
             };
             let error = text("error").unwrap_or("relay_request_failed");
             let reply = serde_json::json!({
@@ -551,7 +599,7 @@ fn send_request(
             });
         }
         Err(e) if e.kind() == ureq::ErrorKind::ConnectionFailed => {
-            return Err(unreachable("relay request failed".into()))
+            return Err(unreachable(not_running(base)))
         }
         Err(_) => {
             return Err(RequestError {

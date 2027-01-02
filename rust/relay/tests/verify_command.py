@@ -92,7 +92,7 @@ class Checks(unittest.TestCase):
     def test_changed_paths_name_the_checks_that_they_need(self):
         both = 'fast artifactd relay'
         for paths, needed in ((['GLOSSARY.md'], 'fast'), (['docs/decisions.md', '../elsewhere'], 'fast'),
-                              (['rust/relay/src/mcp.rs'], 'fast relay'), (['rust/relay/tests/helper.py'], 'fast relay'),
+                              (['rust/relay/src/mcp/mod.rs'], 'fast relay'), (['rust/relay/tests/helper.py'], 'fast relay'),
                               (['rust/relay/build.rs'], 'fast relay'), (['rust/src/web/view.html'], both), (['rust/Cargo.lock'], both),
                               (['rust/build_revision.rs'], both), (['rust/development_build.rs'], both),
                               (['.github/workflows/agent-checks.yml'], both)):
@@ -119,29 +119,78 @@ class Documents(unittest.TestCase):
     def problems(self, **documents):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            (root / 'rust/relay/src').mkdir(parents=True)
-            (root / 'rust/relay/src/delivery.rs').write_text('pub(crate) fn claim(id: &str) -> [&str; 2] { ["queue_full", "unknown_task"] }\n')
+            (root / 'rust/relay/src/messages').mkdir(parents=True)
+            (root / 'rust/relay/src/service.rs').touch()
+            (root / 'rust/relay/src/messages/delivery.rs').write_text('pub(crate) fn claim(id: &str) -> [&str; 2] { ["queue_full", "unknown_task"] }\n')
+            places = {'AGENTS': 'AGENTS.md', 'skill': '.agents/skills/check-it/SKILL.md', 'decision': 'docs/decisions/keep-it.md',
+                      'replaced': 'docs/decisions/superseded/keep-it.md'}
             for name, text in {'AGENTS': 'ok\n', **documents}.items():
-                path = root / {'AGENTS': 'AGENTS.md', 'skill': '.agents/skills/check-it/SKILL.md'}[name]
+                path = root / places[name]
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text)
             return load_verify().check_docs(root)
 
     def test_a_missing_file_a_missing_link_and_a_missing_function_are_named_with_their_document(self):
-        self.assertEqual(self.problems(skill='Read `rust/relay/src/delivery.rs` and `delivery.rs`.\n'
-                                             '- `rust/relay/src/delivery.rs`: `claim`, `a value`\n'), [])
+        self.assertEqual(self.problems(skill='Read `rust/relay/src/messages/delivery.rs` and `service.rs`.\n'
+                                             '- `rust/relay/src/messages/delivery.rs`: `claim`, `a value`\n'), [])
         self.assertEqual(self.problems(AGENTS='See [gone](docs/gone.md), [out](../out.md) and `rust/relay/src/gone.rs`.\n'), [
             'AGENTS.md: missing link target docs/gone.md', 'AGENTS.md: link escapes the repository: ../out.md',
             'AGENTS.md: missing path rust/relay/src/gone.rs'])
-        for listed in ('- `rust/relay/src/delivery.rs`: `claim`, `renamed`\n', '| `rust/relay/src/delivery.rs` | `renamed` |\n'):
+        self.assertEqual(self.problems(skill='```sh\ngit log -- rust/relay/src/gone.rs\n```\n'), ['.agents/skills/check-it/SKILL.md: missing path rust/relay/src/gone.rs'])
+        self.assertEqual(self.problems(skill='```sh\ngit status\n```\nThen read `rust/relay/src/gone.rs` and not rust/relay/src/prose.rs.\n'), [
+            '.agents/skills/check-it/SKILL.md: missing path rust/relay/src/gone.rs'])
+        for listed in ('- `rust/relay/src/messages/delivery.rs`: `claim`, `renamed`\n', '| `rust/relay/src/messages/delivery.rs` | `renamed` |\n'):
             self.assertEqual(self.problems(skill=listed), [
-                '.agents/skills/check-it/SKILL.md: no function renamed in rust/relay/src/delivery.rs'])
+                '.agents/skills/check-it/SKILL.md: no function renamed in rust/relay/src/messages/delivery.rs'])
+
+    def test_a_decision_names_code_that_exists_until_another_one_replaces_it(self):
+        named = '# Keep it\n\n- Status: accepted\n- Code: `rust/relay/src/%s`\n'
+        self.assertEqual(self.problems(decision=named % 'messages/', replaced=named % 'gone.rs'), [])
+        self.assertEqual(self.problems(decision=named % 'gone.rs'), ['docs/decisions/keep-it.md: missing path rust/relay/src/gone.rs'])
+        for text in ('The updater (src/gone.py) did this.\n', 'Only `src/gone.py` did this.\n', '- Code: `src/gone.py`\n\nRead src/gone.py.\n'):
+            self.assertEqual(self.problems(decision=text, replaced=text), ['docs/decisions/keep-it.md: missing path src/gone.py'])
 
     def test_an_error_code_or_a_setting_that_no_program_knows_is_named(self):
         text = 'A full store answers `429 queue_full`.\n\n| Status | `error` |\n| --- | --- |\n| 404 | `unknown_task`, `{}` |\n'
         self.assertEqual(self.problems(AGENTS=text.format('queue_full')), [])
         self.assertEqual(self.problems(AGENTS=text.format('task_gone')), ['AGENTS.md: no program answers task_gone'])
         self.assertEqual(self.problems(AGENTS='Raise `A2A_RELAY_MAX_ROOMS`.\n'), ['AGENTS.md: no program reads A2A_RELAY_MAX_ROOMS'])
+
+
+class Commands(unittest.TestCase):
+    def problems(self, place, command):
+        files = {'rust/relay/src/releases/mod.rs': 'mod swap;\n', 'rust/relay/src/releases/swap.rs': '#[test]\nfn swaps() {}\n',
+                 'rust/relay/src/setup.rs': 'fn run() {}\n', 'rust/relay/tests/helper.py': 'def free_port(): pass\n',
+                 'rust/relay/tests/projects.py': 'class Projects:\n    def test_the_owner_moves_a_folder(self): pass\n',
+                 'rust/relay/tests/status.py': 'class Status:\n    def test_it_is_short(self): pass\n', place: command}
+        with tempfile.TemporaryDirectory() as folder:
+            for name, text in files.items():
+                path = Path(folder) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            return load_verify().check_commands(Path(folder))
+
+    def test_a_command_for_rust_tests_names_a_module_that_has_some(self):
+        for place, command in (('.github/workflows/checks.yml', '      - run: %s\n'), ('AGENTS.md', 'Run `%s`.\n'), ('docs/guide.md', '```sh\n%s\n```\n')):
+            command %= 'cargo test --locked --manifest-path rust/relay/Cargo.toml %s'
+            for name in ('', '--bin agent-relay', 'releases::swap', 'releases::', '<substring>', '--bin agent-relay \\\n  swap:: -- --list'):
+                with self.subTest(place=place, name=name):
+                    self.assertEqual(self.problems(place, command % name), [])
+            for name in ('release_swap', 'releases::gone', 'setup::'):
+                with self.subTest(place=place, name=name):
+                    self.assertEqual(self.problems(place, command % name), [f'{place}: no module with a test is named {name}'])
+
+    def test_a_command_for_python_tests_names_a_file_and_a_test_that_exist(self):
+        command = '```sh\npython3 scripts/ci_tests.py %s   # one file, one name\n```\n'
+        for args in ('', 'projects', '--jobs 2 projects status', 'projects -k moves', '-k moves', '<file> -k <substring>'):
+            with self.subTest(args=args):
+                self.assertEqual(self.problems('AGENTS.md', command % args), [])
+        for args, reason in (('projects -k moved', 'no test in projects has moved in its name'),
+                             ('status -k moves', 'no test in status has moves in its name'),
+                             ('-k moved', 'no test in any file has moved in its name'),
+                             ('projects gone', 'no test file is named gone'), ('helper projects', 'no test file is named helper')):
+            with self.subTest(args=args):
+                self.assertEqual(self.problems('AGENTS.md', command % args), [f'AGENTS.md: {reason}'])
 
 
 class RelayTests(unittest.TestCase):

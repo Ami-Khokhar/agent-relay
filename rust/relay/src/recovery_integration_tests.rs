@@ -37,7 +37,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 fn output_reference_is_recorded_in_structured_checkpoint_without_raw_content() {
     let state = temp_state("seam-checkpoint");
     let registry = registry();
-    let (status, created) = crate::team_create::create(
+    let (status, created) = crate::teams::create::create(
         &json!({"objective":"combined","participants":[{"id":"worker","agentId":"worker"}]}),
         &registry,
         &state,
@@ -46,9 +46,9 @@ fn output_reference_is_recorded_in_structured_checkpoint_without_raw_content() {
     let run = created["team"]["id"].as_str().unwrap().to_owned();
 
     // The 02A immutable output object becomes a 02B checkpoint resource reference.
-    let store = crate::output_store::OutputStore::open_with(
+    let store = crate::tasks::output_store::OutputStore::open_with(
         &state,
-        crate::output_store::Mode::Persistent,
+        crate::tasks::output_store::Mode::Persistent,
         1 << 20,
     )
     .unwrap();
@@ -65,7 +65,7 @@ fn output_reference_is_recorded_in_structured_checkpoint_without_raw_content() {
         .create_reference(&meta.object_id, "owner", "owner", "owner")
         .unwrap();
 
-    let checkpoints = crate::team_checkpoint::capture_event(
+    let checkpoints = crate::teams::checkpoint::capture_event(
         &state,
         &run,
         "assignment-1",
@@ -94,7 +94,7 @@ fn output_reference_is_recorded_in_structured_checkpoint_without_raw_content() {
 
     // The referenced bytes remain readable only through the scoped reference.
     let page = store
-        .read_page(&reference.ref_id, &crate::output_store::Principal::owner(), 0, 1024)
+        .read_page(&reference.ref_id, &crate::tasks::output_store::Principal::owner(), 0, 1024)
         .unwrap();
     assert_eq!(page.bytes, b"private combined report body");
     fs::remove_dir_all(state).unwrap();
@@ -116,7 +116,7 @@ fn worktree_snapshot_expiry_drives_one_deduped_lead_loss_reminder() {
     let base = git(&source, &["rev-parse", "HEAD"]);
 
     let registry = registry();
-    let (status, created) = crate::team_create::create(
+    let (status, created) = crate::teams::create::create(
         &json!({"objective":"recoverable","participants":[{"id":"worker","agentId":"worker"}]}),
         &registry,
         &state,
@@ -124,7 +124,7 @@ fn worktree_snapshot_expiry_drives_one_deduped_lead_loss_reminder() {
     assert_eq!(status, 201, "{created}");
     let run = created["team"]["id"].as_str().unwrap().to_owned();
     let agent = json!({"cwd": source.to_string_lossy()});
-    let (worktree, branch) = crate::team_worktree::provision(
+    let (worktree, branch) = crate::teams::worktree::provision(
         &state,
         &run,
         "worker",
@@ -141,7 +141,7 @@ fn worktree_snapshot_expiry_drives_one_deduped_lead_loss_reminder() {
     db.execute("INSERT INTO dispatch_provenance(run_id,assignment_id,assignment_revision,source_repo,branch,worktree,created) VALUES(?1,'assignment-1',1,?2,?3,?4,0)", rusqlite::params![run, source.to_string_lossy(), branch, worktree.to_string_lossy()]).unwrap();
     drop(db);
 
-    let snapshot = crate::team_snapshot::capture_for_event(
+    let snapshot = crate::teams::snapshot::capture_for_event(
         &state,
         &run,
         Some(&worktree),
@@ -159,7 +159,7 @@ fn worktree_snapshot_expiry_drives_one_deduped_lead_loss_reminder() {
     assert_eq!(snapshot["expiresAt"].as_f64(), Some(expires), "{snapshot}");
 
     let now = expires - 86_400.0 + 1.0;
-    let (status, body) = crate::team_lead_loss::transition_at(
+    let (status, body) = crate::teams::lead_loss::transition_at(
         &state,
         &run,
         "disconnect",
@@ -169,8 +169,8 @@ fn worktree_snapshot_expiry_drives_one_deduped_lead_loss_reminder() {
         now,
     );
     assert_eq!(status, 200, "{body}");
-    crate::team_lead_loss::reconcile_at(&state, now).unwrap();
-    crate::team_lead_loss::reconcile_at(&state, now + 1.0).unwrap();
+    crate::teams::lead_loss::reconcile_at(&state, now).unwrap();
+    crate::teams::lead_loss::reconcile_at(&state, now + 1.0).unwrap();
 
     let db = rusqlite::Connection::open(state.join("teams.sqlite3")).unwrap();
     let notices: i64 = db
