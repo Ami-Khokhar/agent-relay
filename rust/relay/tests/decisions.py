@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -423,24 +424,45 @@ class DecisionTest(unittest.TestCase):
             self.request('POST', '/v1/teams', {'objective': 'x', 'participants': [{'id': name, 'agentId': 'shopper'}]}, 400)
 
     def test_the_steps_in_the_readme_add_an_agent_to_a_project_and_remove_it(self):
-        self.ask('Keep it?')
+        shop = self.ask('Keep it?')['project']['id']
         home = Path(self.relay.env['HOME'])
         (home / '.config/agent-relay').mkdir(parents=True)
         (home / '.config/agent-relay/token').write_text('token-a')
         section = (ROOT / 'README.md').read_text().split('### Add an agent to a project\n')[1].split('\n### ')[0]
         add, remove = (text.split('```')[0].replace('http://127.0.0.1:43124', self.relay.url()) for text in section.split('```bash\n')[1:])
         self.assertNotIn('43124', add + remove)
-        login, listing, adding = add.splitlines()
 
-        def typed(*lines):
-            done = subprocess.run(['/bin/sh', '-c', '\n'.join([login, *lines])], env=self.relay.env, capture_output=True, text=True, timeout=20)
+        def typed(block):
+            done = subprocess.run(['/bin/sh', '-c', block.replace('PROJECT_ID', shop)], env=self.relay.env, capture_output=True, text=True, timeout=20)
             self.assertEqual(done.returncode, 0, done.stderr)
-            return json.loads(done.stdout)
-        shop, = typed(listing)['projects']
-        token = typed(adding.replace('PROJECT_ID', shop['id']))['token']
+            return json.loads('[%s]' % done.stdout.replace('}{', '},{'))
+        listed, added = typed(add)
+        self.assertEqual([project['id'] for project in listed['projects']], [shop])
+        token = added['token']
         self.assertEqual(self.relay.request('GET', '/v1/decisions', token=token)[1]['count'], 1)
-        self.assertTrue(typed(remove.replace('PROJECT_ID', shop['id']))['removed'])
+        self.assertTrue(typed(remove)[0]['removed'])
         self.assertEqual(self.relay.request('GET', '/v1/decisions', token=token)[0], 401)
+
+    def test_an_answer_that_is_on_its_way_when_the_owner_removes_the_agent_is_not_recorded(self):
+        asked, token, heard = self.ask('Keep it?'), self.member('bob'), []
+        sender = threading.Thread(target=lambda: heard.append(self.relay.request('POST', '/v1/decisions/%s/answer' % asked['id'], {'answer': 'yes'}, token=token)))
+        with contextlib.closing(sqlite3.connect(self.relay.state / 'teams.sqlite3', isolation_level=None)) as db:
+            db.execute('BEGIN IMMEDIATE')
+            sender.start()
+            time.sleep(.5)
+            db.execute('DELETE FROM project_credentials')
+            db.execute('COMMIT')
+        sender.join(20)
+        self.assertEqual(heard, [(401, {'error': 'unauthorized'})])
+        self.assertIsNone(self.request('GET', '/v1/decisions/' + asked['id'])['decision']['answer'])
+
+    def test_a_store_that_cannot_be_read_does_not_look_like_a_removed_agent(self):
+        self.ask('Keep it?')
+        token = self.member('bob')
+        with contextlib.closing(sqlite3.connect(self.relay.state / 'teams.sqlite3')) as db:
+            db.execute('ALTER TABLE project_credentials RENAME COLUMN token_hash TO hidden')
+            db.commit()
+        self.assertEqual(self.relay.request('GET', '/v1/decisions', token=token), (500, {'error': 'project_store_unavailable'}))
 
     def test_an_agent_of_the_project_passes_on_the_answer_to_a_team_and_to_a_worker(self):
         token = self.member('ann')
@@ -491,8 +513,7 @@ class DecisionTest(unittest.TestCase):
             for command in ('status', 'mcp'):
                 refused = self.from_an_agent(command)
                 self.assertNotEqual(refused.returncode, 0)
-                if other != 'AGENT_RELAY_PARENT_TASK_ID':
-                    self.assertIn('AGENT_RELAY_PROJECT_TOKEN and %s are both set' % other, refused.stderr)
+                self.assertIn('AGENT_RELAY_PROJECT_TOKEN and %s are both set' % other, refused.stderr)
             del self.relay.env[other]
         self.relay.env['AGENT_RELAY_PROJECT_TOKEN'] = ' '
         self.assertNotEqual(self.from_an_agent('status').returncode, 0)

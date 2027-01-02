@@ -1369,24 +1369,26 @@ fn route_api(
     }
 }
 
-fn decision_caller(auth: Option<&str>, is_owner: bool, context: &TeamContext<'_>) -> Option<crate::decisions::Caller> {
+fn decision_caller(auth: Option<&str>, is_owner: bool, context: &TeamContext<'_>) -> Result<crate::decisions::Caller, RouteResult> {
     use crate::decisions::Caller;
     if is_owner {
-        return Some(Caller::Owner);
+        return Ok(Caller::Owner);
     }
-    let (token, engine) = (auth?, context.engine);
+    let unknown = || (401, json!({"error": "unauthorized"}));
+    let (token, engine) = (auth.ok_or_else(unknown)?, context.engine);
     let text = |task: &Value, field: &str| task[field].as_str().map(str::to_owned);
     let worker = engine.for_worker(token, |task| {
         Some(Caller::Worker { task: text(task, "id")?, agent: text(task, "agentId")?, project: text(task, "projectId") })
     });
-    worker.or_else(|| {
+    let known = worker.or_else(|| {
         let (run, participant) = context.team_auth.lock().unwrap().authenticate(token).or_else(|| engine.team_scope(token))?;
         Some(Caller::TeamMember { run, participant })
-    })
-    .or_else(|| {
-        let (project, participant) = crate::projects::participants::member(&engine.state_dir, token)?;
-        Some(Caller::ProjectMember { project, participant })
-    })
+    });
+    if let Some(caller) = known {
+        return Ok(caller);
+    }
+    let (project, participant) = crate::projects::participants::member(&engine.state_dir, token)?.ok_or_else(unknown)?;
+    Ok(Caller::ProjectMember { project, participant, token: token.into() })
 }
 
 fn output_error(e: String) -> RouteResult {

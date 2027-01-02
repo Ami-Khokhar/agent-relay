@@ -245,6 +245,7 @@ curl -sS -H "$AUTH" http://127.0.0.1:43124/v1/projects/PROJECT_ID/participants -
 Start the agent with this credential in `AGENT_RELAY_PROJECT_TOKEN`, for example `AGENT_RELAY_PROJECT_TOKEN=project_... claude`. Relay then offers it two tools, `request_decision` and `settle_decision`, and your own commands refuse. This takes the credential away again:
 
 ```bash
+AUTH="authorization: Bearer $(cat ~/.config/agent-relay/token)"
 curl -sS -H "$AUTH" -X DELETE http://127.0.0.1:43124/v1/projects/PROJECT_ID/participants/reviewer
 ```
 

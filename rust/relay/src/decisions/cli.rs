@@ -41,7 +41,7 @@ pub(crate) fn explained(error: client::RequestError) -> String {
         Some(reply) if reply["error"] == "not_found" => OLDER_RELAY.into(),
         Some(reply) if reply["error"] == "unauthorized" && !client::is_owner() => "Relay does not know this credential. The one of a task ends with the task, and the one of a project ends when the owner removes the agent or adds it again.".into(),
         Some(reply) => reply["message"].as_str().unwrap_or(&error.message).to_owned(),
-        None if std::env::var_os(client::PARENT_TASK).is_some() => "This task has no access to Relay, as every read-only task without a team. Write your question into your result.".into(),
+        None if client::role().is_err() && std::env::var_os(client::PROJECT_TOKEN).is_none() && std::env::var_os(client::PARENT_TASK).is_some() => "This task has no access to Relay, as every read-only task without a team. Write your question into your result.".into(),
         None => error.message,
     }
 }

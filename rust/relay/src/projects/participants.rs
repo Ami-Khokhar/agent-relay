@@ -47,10 +47,20 @@ fn in_tx(db: &Connection, body: impl FnOnce() -> Result<(u16, Value), (u16, Valu
 fn project_exists(state: &Path, id: &str) -> bool {
     valid_segment(id) && crate::projects::route("GET", &format!("/v1/projects/{id}"), &json!({}), true, state).0 == 200
 }
-pub(crate) fn member(state: &Path, token: &str) -> Option<(String, String)> { token_scope(&open_read(state)?, token) }
-fn token_scope(db: &Connection, token: &str) -> Option<(String, String)> {
-    if !table_exists(db, "project_credentials") || !table_exists(db, "project_participants") { return None; }
-    db.query_row("SELECT c.project_id,c.participant_id FROM project_credentials c JOIN project_participants p ON p.project_id=c.project_id AND p.participant_id=c.participant_id WHERE c.token_hash=?1", [token_hash(token)], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten()
+pub(crate) fn member(state: &Path, token: &str) -> Result<Option<(String, String)>, (u16, Value)> {
+    match crate::projects::open_database(state, false)? {
+        Some(db) => member_in(&db, token),
+        None => Ok(None),
+    }
+}
+pub(crate) fn member_in(db: &Connection, token: &str) -> Result<Option<(String, String)>, (u16, Value)> {
+    scope(db, token).map_err(|_| err(500, "project_store_unavailable"))
+}
+fn token_scope(db: &Connection, token: &str) -> Option<(String, String)> { scope(db, token).ok().flatten() }
+fn scope(db: &Connection, token: &str) -> rusqlite::Result<Option<(String, String)>> {
+    let used: bool = db.query_row("SELECT count(*)=2 FROM sqlite_master WHERE type='table' AND name IN ('project_credentials','project_participants')", [], |r| r.get(0))?;
+    if !used { return Ok(None); }
+    db.query_row("SELECT c.project_id,c.participant_id FROM project_credentials c JOIN project_participants p ON p.project_id=c.project_id AND p.participant_id=c.participant_id WHERE c.token_hash=?1", [token_hash(token)], |r| Ok((r.get(0)?, r.get(1)?))).optional()
 }
 
 fn add_participant(state: &Path, project_id: &str, body: &Value) -> (u16, Value) {

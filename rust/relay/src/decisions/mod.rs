@@ -23,13 +23,13 @@ const SAME_ASKER: &str = "e.run_id=?1 AND q.task_id IS ?2 AND q.project_id IS ?3
 static ANSWERED: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 type Refusal = (u16, Value);
-type Who<'a> = &'a dyn Fn() -> Option<Caller>;
+type Who<'a> = &'a dyn Fn() -> Result<Caller, Refusal>;
 
 pub(crate) enum Caller {
     Owner,
     Worker { task: String, agent: String, project: Option<String> },
     TeamMember { run: String, participant: String },
-    ProjectMember { project: String, participant: String },
+    ProjectMember { project: String, participant: String, token: String },
 }
 
 pub(crate) struct Decision {
@@ -75,10 +75,6 @@ fn refuse(status: u16, code: &str, message: impl Into<String>) -> Refusal {
 
 fn unavailable(_: rusqlite::Error) -> Refusal {
     refuse(500, "project_store_unavailable", "The store of Relay is busy or unreadable. Try again.")
-}
-
-fn unknown_caller() -> Refusal {
-    (401, json!({"error": "unauthorized"}))
 }
 
 fn not_found() -> Refusal {
@@ -286,7 +282,7 @@ fn ask(engine: &Engine, caller: &Caller, body: &Value) -> Result<(u16, Value), R
             known_fields(body, &["question", "choices", "requestId"])?;
             Asker { run: run.clone(), task: None, project: None, name: participant.clone(), open_limit: OPEN_LIMIT }
         }
-        Caller::ProjectMember { project, participant } => {
+        Caller::ProjectMember { project, participant, .. } => {
             known_fields(body, &["question", "choices", "requestId"])?;
             Asker { run: String::new(), task: None, project: Some(project.clone()), name: participant.clone(), open_limit: OPEN_LIMIT }
         }
@@ -308,7 +304,7 @@ fn project_of(engine: &Engine, body: &Value) -> Result<Option<String>, Refusal> 
     }))
 }
 
-fn settle(state: &Path, id: &str, by: &str, within: &Option<Reach>, body: &Value) -> Result<Value, Refusal> {
+fn settle(state: &Path, id: &str, caller: &Caller, by: &str, within: &Option<Reach>, body: &Value) -> Result<Value, Refusal> {
     let words = exact_words(body, "answer")?;
     if words.trim() == "..." {
         return Err(refuse(400, "invalid_answer", "Put your answer in place of the dots: agent-relay answer ID \"your answer\""));
@@ -319,6 +315,9 @@ fn settle(state: &Path, id: &str, by: &str, within: &Option<Reach>, body: &Value
     }
     let mut db = team_db::open_write(store).map_err(unavailable)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(unavailable)?;
+    if let Caller::ProjectMember { token, .. } = caller {
+        projects::participants::member_in(&tx, token)?.ok_or_else(|| (401, json!({"error": "unauthorized"})))?;
+    }
     let asked = find(&tx, id)?;
     if !asked.within(within) {
         return Err(not_found());
@@ -383,7 +382,7 @@ fn answer(engine: &Engine, caller: &Caller, id: &str, body: &Value) -> Result<(u
             known_fields(body, &["answer", "by"])?;
             (sender(body)?, None)
         }
-        Caller::ProjectMember { project, participant } => {
+        Caller::ProjectMember { project, participant, .. } => {
             known_fields(body, &["answer"])?;
             (participant.clone(), Some(Reach { asker: None, project: Some(project.clone()) }))
         }
@@ -391,7 +390,7 @@ fn answer(engine: &Engine, caller: &Caller, id: &str, body: &Value) -> Result<(u
             return Err(refuse(403, "owner_required", "Only the owner answers a question, or an agent that the owner added to the project passes the owner's words on. Go on with work that does not depend on the answer."));
         }
     };
-    let settled = settle(&engine.state_dir, id, &by, &within, body)?;
+    let settled = settle(&engine.state_dir, id, caller, &by, &within, body)?;
     let heard = who_hears(engine, &settled);
     Ok((200, json!({"decision": settled, "message": heard})))
 }
@@ -448,7 +447,7 @@ fn one(engine: &Engine, who: Who, id: &str, query: &BTreeMap<String, String>) ->
         Some(_) => return Err((400, json!({"error": "invalid_wait"}))),
     };
     let look = || -> Result<(bool, Value), Refusal> {
-        let caller = who().ok_or_else(unknown_caller)?;
+        let caller = who()?;
         let db = projects::open_database(&engine.state_dir, false)?.ok_or_else(not_found)?;
         let reach = reach(&db, &caller)?;
         let found = find(&db, id)?;
@@ -473,8 +472,9 @@ fn one(engine: &Engine, who: Who, id: &str, query: &BTreeMap<String, String>) ->
 }
 
 pub(crate) fn route(engine: &Engine, method: &str, path: &str, query: &BTreeMap<String, String>, body: &Value, who: Who) -> (u16, Value) {
-    let Some(caller) = &who() else {
-        return unknown_caller();
+    let caller = &match who() {
+        Ok(caller) => caller,
+        Err(refusal) => return refusal,
     };
     let parts: Vec<&str> = path.strip_prefix("/v1/decisions").unwrap_or("").split('/').skip(1).collect();
     let answered = match (method, parts.as_slice()) {
