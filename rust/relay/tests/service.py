@@ -630,7 +630,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(status, 201)
         status, history = self.request('GET', '/v1/delegation/history')
         self.assertEqual(status, 200)
-        self.assertIn(proposal['id'], json.dumps(history))
+        self.assertEqual([entry['details']['id'] for entry in history['history']], [proposal['id']])
         self.assertIn(self.request('POST', '/v1/delegation/approve',
                                    {'proposalId': proposal['id']})[0], (404, 405))
         self.assertEqual(approve_proposal(self.env, proposal['id']), 0)

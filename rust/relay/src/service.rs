@@ -1104,13 +1104,13 @@ fn route_api(
         {
             (400, json!({"error":"invalid_request"}))
         } else {
-            let action = if path.ends_with("proposals") {
-                "propose"
+            let answer = if path.ends_with("proposals") {
+                crate::preferences::execute("propose", &body).map(|proposal| (201, proposal))
             } else {
-                "history"
+                crate::preferences::execute("history", &body).map(|history| (200, json!({"history":history})))
             };
-            match crate::preferences::execute(action, &body) {
-                Ok(v) => (if action == "propose" { 201 } else { 200 }, v),
+            match answer {
+                Ok(answer) => answer,
                 Err(e) => (400, json!({"error":"invalid_request","message":e})),
             }
         }

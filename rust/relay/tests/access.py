@@ -98,17 +98,30 @@ class Addresses(AccessCase):
 
 
 class Clients(AccessCase):
-    def ask(self, url, tool, arguments):
-        request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': tool, 'arguments': arguments}}
+    def call_mcp(self, url, method, params):
+        request = {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}
         done = subprocess.run([str(BINARY), 'mcp'], input=json.dumps(request) + '\n', capture_output=True, text=True,
                               timeout=30, env={**os.environ, 'AGENT_RELAY_URL': url, 'AGENT_RELAY_TOKEN': TOKEN})
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout.splitlines()[0])['result']
 
+    def ask(self, url, tool, arguments):
+        return self.call_mcp(url, 'tools/call', {'name': tool, 'arguments': arguments})
+
     def serve(self, handler):
         server, port = start_http_server(handler)
         self.addCleanup(stop_http_server, server)
         return f'http://127.0.0.1:{port}'
+
+    def test_a_tool_answers_with_an_object_because_mcp_clients_refuse_a_list(self):
+        relay = self.start()
+        readers = [tool['name'] for tool in self.call_mcp(relay.base, 'tools/list', {})['tools']
+                   if tool['name'].startswith(('get_', 'list_')) and not tool['inputSchema'].get('required')
+                   and 'artifact' not in tool['name']]
+        self.assertGreater(len(readers), 8)
+        for name in readers:
+            with self.subTest(tool=name):
+                self.assertIsInstance(self.ask(relay.base, name, {})['structuredContent'], dict)
 
     def test_a_client_does_not_carry_the_token_to_the_target_of_a_redirect(self):
         seen = []
