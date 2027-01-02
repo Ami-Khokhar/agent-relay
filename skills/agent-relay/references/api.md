@@ -5,7 +5,7 @@ The HTTP service is the source of truth. MCP tools are a thin proxy over it.
 Every `/v1/` route requires `Authorization: Bearer <token>`. The token is
 `AGENT_RELAY_TOKEN`, else the file `~/.config/agent-relay/token` (override with
 `AGENT_RELAY_TOKEN_FILE`), which the relay creates with mode `0600` on first start. A request
-without the token gets `401` whose message names that file. Requests
+without the token gets `401 unauthorized`. Requests
 carrying an `Origin` header are refused unless that origin is listed in
 `AGENT_RELAY_ALLOWED_ORIGINS` (meant for non-browser clients; the relay sends no CORS
 headers). Error responses close the connection. `GET /healthz` needs no token.
@@ -115,9 +115,8 @@ prove process startup, provider login, quota, model access, sandbox success, or
 availability of a slot. `blocked` includes a stable `reason` and a human
 `message`: `invalid_worker_command`, `invalid_worker_cwd`,
 `worker_command_unavailable`, or `worker_cwd_unavailable`. A valid task-specific
-`cwd` can override the listed default. `unverified` includes `http_not_probed`,
-`platform_not_checked`, or `local_inspection_failed`; no worker or remote probe is
-started by listing. Older relays may omit the field. Discovery results are
+`cwd` can override the listed default. An `http` agent is `unverified` with
+`http_not_probed`; listing starts no worker and no remote probe. Discovery results are
 snapshots, not admission guarantees.
 
 `GET /v1/agents?tag=<name>` keeps only the agents carrying that tag — an agent must carry every
@@ -296,7 +295,7 @@ Lists stored tasks, most recent first. Query parameters:
 | Parameter | Notes |
 | --- | --- |
 | `sessionId` | Filter by session. |
-| `status` | One of the status values; anything else is `400 invalid_status`. |
+| `status` | One of the status values; anything else matches no task. |
 | `limit` | Positive integer, capped at `A2A_RELAY_MAX_TASKS` (default 100). |
 
 Returns `{ "tasks": [ ... ] }`. Each task carries `inputChars` and never `input`; list takes no `includeInput`. Tasks whose `sessionId` has a named session also carry `sessionName`.
@@ -334,7 +333,7 @@ Step fields:
 | `input` | yes | Non-empty prompt. May contain `{{stepId.output}}`, and `{{item}}` / `{{index}}` on a `foreach` step. A JSON escape such as `"\ud800"` decodes to a lone surrogate, which is not UTF-8 text and returns `400 invalid_input` naming the step's index and field. |
 | `needs` | no | Step ids that must complete first. Acyclic; forward references allowed. |
 | `needsPolicy` | no | `"all"` (default) or `"any"`. `any` requires at least one `needs` entry, otherwise `400 invalid_request`. With `all`, every need must complete. With `any`, every need must be terminal and at least one completed; without a completed need the step is skipped with `dependency_not_completed`. In an `any` prompt, `{{id.output}}` of a failed (including timed-out), skipped or cancelled ancestor becomes a marker like `[id did not complete: status=failed error=…]`. Unfinished ancestors stay empty under either policy; `all` also keeps non-completed terminal ancestors empty. A tolerated failed/skipped branch still makes the run `failed`; run cancellation remains `cancelled`. |
-| `foreach` | no | 1 to `A2A_RELAY_MAX_FOREACH` (default 32) strings, each ≤1024 chars and UTF-8 text. |
+| `foreach` | no | 1 to 32 strings, each ≤1024 chars and UTF-8 text. |
 | `retries` | no | `0` to `5`; extra attempts after a task fails or times out. |
 | `repeat` | no | `{ "max": 1..10, "untilOutputMatches": "<regex>" }`. Not allowed with `foreach`. |
 | `failIfOutputMatches` | no | A regular expression in the [syntax of Rust](https://docs.rs/regex/latest/regex/#syntax), without lookaround and backreferences. A match on the output of a completed task fails the step with `output_matched_fail_pattern` and skips its dependents. The pattern is tested against each task's own output, so on a `foreach` step every item is matched separately and never the JSON array the step aggregates: one item reading `^BLOCKED` fails the whole step, while `^\[` does not fire on the serialization alone. |
@@ -526,9 +525,9 @@ Workflows: `queued`, `running`, `completed`, `failed`, `cancelled`. Workflow ste
 
 | Status | `error` | Meaning |
 | --- | --- | --- |
-| 400 | `invalid_json`, `invalid_request`, `input_required`, `invalid_session_id`, `invalid_request_id`, `invalid_timeout`, `invalid_cwd`, `cwd_not_allowed`, `unknown_field`, `invalid_options`, `unknown_option`, `invalid_option_value`, `invalid_read_only`, `read_only_unsupported`, `cwd_required`, `invalid_input`, `invalid_wait`, `invalid_after`, `invalid_limit`, `configuration_error`, and the workflow validation codes listed under `POST /v1/workflows` | Malformed request or registry. |
+| 400 | `invalid_json`, `invalid_request`, `input_required`, `invalid_session_id`, `invalid_request_id`, `invalid_timeout`, `invalid_cwd`, `cwd_not_allowed`, `unknown_field`, `invalid_options`, `unknown_option`, `invalid_option_value`, `invalid_read_only`, `read_only_unsupported`, `cwd_required`, `invalid_input`, `invalid_wait`, `invalid_after`, `configuration_error` | Malformed request or registry. |
 | 401 | `unauthorized` | Missing or wrong `Authorization: Bearer` token on a `/v1/` route. |
-| 403 | `forbidden`, `delegation_not_allowed` | A route that the credential may not use, or a `parentTaskId` that is not a live task; request from a browser origin not in `AGENT_RELAY_ALLOWED_ORIGINS`; parent task's agent does not list the target in `delegateTo` (or is no longer registered). |
+| 403 | `forbidden`, `delegation_not_allowed` | A route that the credential may not use, a `parentTaskId` that is not a live task, or a request from a browser origin not in `AGENT_RELAY_ALLOWED_ORIGINS`; parent task's agent does not list the target in `delegateTo` (or is no longer registered). |
 | 404 | `unknown_agent`, `unknown_task`, `not_found` | Missing agent; missing task; missing run, step or route. |
 | 405 | `method_not_allowed` | Known route, wrong method. Some routes, such as `/v1/tasks`, answer `404 not_found` instead. |
 | 409 | `request_id_conflict`, `workflow_active`, `delegation_cycle`, `delegation_depth_exceeded` | `requestId` reused with different fields; resume requested while the run is still going; target already in the delegation chain; chain too deep. |
@@ -547,7 +546,7 @@ A task can also end `failed` after it was accepted, with a code at the start of 
 | Code | Meaning |
 | --- | --- |
 | `read_only_unsupported`, `cwd_required`, `invalid_input`, `unknown_option`, `invalid_option_value` | A registry reload while the task was queued changed its agent, and the current entry no longer allows what the task asked for. The same codes as at submission; nothing ran. |
-| `worker_start_failed` | The accepted local task could not start because of a path or executable error. Inspect its effective cwd, command and PATH. A configured workflow can retry this failed attempt; unrelated startup errors keep their original text. |
+| `Could not start adapter` | The accepted local task could not start because of a path or executable error. Inspect its effective cwd, command and PATH. A configured workflow can retry this failed attempt. |
 | `role_removed`, `role_input_too_large` | A role worker's task was queued and the reloaded entry either lost its `role` or carries instructions that no longer fit the command line. Nothing ran, and the record keeps the role it was accepted under. |
 | `team_communication_changed` | A registry reload while a team task was queued changed its worker to or from `communication: none`. No worker started and any unused participant credential was discarded. Changes between `poll` and `push` keep the admitted channel. Inspect the updated registry and use a new request ID to dispatch again if appropriate. |
 | `team_owner_token_exposed` | A queued communicable read-only team task would use the relay's sandbox while the owner token is present in the relay process environment. No worker started and any unused participant credential was discarded. Start the relay from its token file without the owner-token environment variables and submit a new request ID. The same policy can refuse initial admission with HTTP 409. |

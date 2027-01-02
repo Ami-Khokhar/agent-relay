@@ -715,11 +715,11 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
 | Task `failed`, error starts with a submission code (`read_only_unsupported:`, `unknown_option:`, `cwd_required:` ...) | The registry was reloaded while the task was queued and the new entry no longer allows what the task asked for. Resubmit against the current `list_agents`. |
 | `413 command_input_too_large` | Input exceeds `A2A_RELAY_MAX_COMMAND_INPUT_BYTES`; use a `stdio` adapter for large prompts. |
 | `503 agent_not_launchable` | A new direct task has a blocked local command or effective cwd. Fix the path or registry setting. No task was created; a normal idempotent replay still wins. |
-| Task `failed`, error starts `worker_start_failed:` | The process could not start because of a path or executable error. Check the command, effective cwd, and PATH on the relay host. This task was accepted, and a workflow can retry it; `list_agents` is advisory. |
+| Task `failed`, error starts `Could not start adapter:` | The process could not start because of a path or executable error. Check the command, effective cwd, and PATH on the relay host. This task was accepted, and a workflow can retry it; `list_agents` is advisory. |
 | `429 queue_full` | Store full of non-terminal tasks; raise `A2A_RELAY_MAX_TASKS`/`A2A_RELAY_MAX_ACTIVE` or wait. |
 | `409 request_id_conflict` | Same `requestId` reused with different fields; use a new ID. |
 | `401 unauthorized` | Send `Authorization: Bearer` with `~/.config/agent-relay/token`, or the same `AGENT_RELAY_TOKEN` the relay uses. |
-| `403 forbidden` | The request sent an `Origin` not in `AGENT_RELAY_ALLOWED_ORIGINS`; CLI and MCP clients should not send one. |
+| `403 forbidden` | The credential may not use this route, or the request sent an `Origin` not in `AGENT_RELAY_ALLOWED_ORIGINS`; CLI and MCP clients should not send one. |
 | `403 delegation_not_allowed` | The delegating agent's `delegateTo` (see `GET /v1/agents`) is missing or excludes the target, or that agent was removed from the registry. |
 | `409 delegation_cycle` | The target is already in this delegation chain; pick another agent or do the work yourself. |
 | `409 delegation_depth_exceeded` | The chain is at `AGENT_RELAY_MAX_DELEGATION_DEPTH`; do the work in this task or raise the limit. |

@@ -103,7 +103,7 @@ class Documents(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / 'rust/relay/src').mkdir(parents=True)
-            (root / 'rust/relay/src/delivery.rs').write_text('pub(crate) fn claim(id: &str) {}\n')
+            (root / 'rust/relay/src/delivery.rs').write_text('pub(crate) fn claim(id: &str) -> [&str; 2] { ["queue_full", "unknown_task"] }\n')
             for name, text in {'AGENTS': 'ok\n', **documents}.items():
                 path = root / {'AGENTS': 'AGENTS.md', 'skill': '.agents/skills/check-it/SKILL.md'}[name]
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -119,6 +119,12 @@ class Documents(unittest.TestCase):
         for listed in ('- `rust/relay/src/delivery.rs`: `claim`, `renamed`\n', '| `rust/relay/src/delivery.rs` | `renamed` |\n'):
             self.assertEqual(self.problems(skill=listed), [
                 '.agents/skills/check-it/SKILL.md: no function renamed in rust/relay/src/delivery.rs'])
+
+    def test_an_error_code_or_a_setting_that_no_program_knows_is_named(self):
+        text = 'A full store answers `429 queue_full`.\n\n| Status | `error` |\n| --- | --- |\n| 404 | `unknown_task`, `{}` |\n'
+        self.assertEqual(self.problems(AGENTS=text.format('queue_full')), [])
+        self.assertEqual(self.problems(AGENTS=text.format('task_gone')), ['AGENTS.md: no program answers task_gone'])
+        self.assertEqual(self.problems(AGENTS='Raise `A2A_RELAY_MAX_ROOMS`.\n'), ['AGENTS.md: no program reads A2A_RELAY_MAX_ROOMS'])
 
 
 class RelayTests(unittest.TestCase):

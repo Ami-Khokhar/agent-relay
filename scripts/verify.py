@@ -25,12 +25,21 @@ PATH_TOKEN_RE = re.compile(
     r"(?:(?:src|docs|scripts|rust|skills|\.agents)/[\w./+*-]+|[\w.-]+\.(?:py|rs|md|cjs|js|sh|toml|json|tla|css|html))"
 )
 FUNCTIONS_RE = re.compile(r"^\s*[-|] `([\w/]+\.rs)`\s*[:|](.*)$", re.M)
+ANSWER_RE = re.compile(r"`[45]\d\d (\w+_\w+)`")
+ANSWER_ROW_RE = re.compile(r"^\| [45]\d\d \|([^|]*)\|", re.M)
+SETTING_RE = re.compile(r"\b(?:AGENT_RELAY|A2A_RELAY|AGENT_ARTIFACTS)_[A-Z0-9_]*[A-Z0-9]\b")
 SKIP_LINK_PREFIXES = ("http://", "https://", "mailto:")
 
 
-def doc_files(root):
+def guides(root):
     files = [root / "AGENTS.md", root / "rust/AGENTS.md", root / "rust/relay/tests/AGENTS.md", root / "docs/development.md"]
     return [path for path in files if path.is_file()] + sorted((root / ".agents/skills").glob("*/SKILL.md"))
+
+
+def documents(root):
+    found = [path for place in ("*.md", "rust/*.md", "rust/relay/*.md", "rust/relay/tests/*.md", "docs/**/*.md",
+                                "skills/**/*.md", ".agents/**/*.md") for path in sorted(root.glob(place))]
+    return [path for path in found if path != root / "docs/decisions.md"]
 
 
 def path_exists(root, doc, ref):
@@ -46,9 +55,15 @@ def path_exists(root, doc, ref):
     return any((folder / cleaned).exists() for folder in folders)
 
 
+def rust_code(root):
+    return "".join(source.read_text(encoding="utf-8") for folder in ("rust/src", "rust/relay/src")
+                   for source in sorted((root / folder).rglob("*.rs")))
+
+
 def check_docs(root):
     errors = []
-    for doc in doc_files(root):
+    program = rust_code(root)
+    for doc in documents(root):
         relative = doc.relative_to(root).as_posix()
         text = doc.read_text(encoding="utf-8")
         for target in LINK_RE.findall(text):
@@ -63,6 +78,13 @@ def check_docs(root):
                 continue
             if not resolved.exists():
                 errors.append(f"{relative}: missing link target {href}")
+        for code in ANSWER_RE.findall(text) + TICK_RE.findall(" ".join(ANSWER_ROW_RE.findall(text))):
+            if f'"{code}"' not in program:
+                errors.append(f"{relative}: no program answers {code}")
+        errors += [f"{relative}: no program reads {name}" for name in sorted(set(SETTING_RE.findall(text))) if name not in program]
+    for doc in guides(root):
+        relative = doc.relative_to(root).as_posix()
+        text = doc.read_text(encoding="utf-8")
         for raw in TICK_RE.findall(text):
             for token in PATH_TOKEN_RE.findall(raw):
                 if "/" not in token and not token.endswith((".py", ".rs", ".md", ".cjs", ".sh")):
@@ -114,7 +136,7 @@ def run(check):
         errors = check_python_syntax(ROOT) + check_docs(ROOT)
         if errors:
             print("\n".join(errors), file=sys.stderr)
-            return [f"{len(errors)} problems in Python syntax or in the paths that documents name"], []
+            return [f"{len(errors)} problems in Python syntax or in what documents name"], []
     skipped = []
     for command in commands(check):
         shown = shlex.join("python3" if part == sys.executable else part for part in command)
