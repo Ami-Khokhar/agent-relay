@@ -121,14 +121,14 @@ test('each group shows what Relay says as text, and an empty one says nothing in
 });
 
 test('a question shows its background and only a web address is a link', async () => {
-  const places = ['https://example.com/pull/7', 'javascript:alert(1)', 'docs/plan.md'];
+  const places = ['https://example.com/pull/7', 'javascript:alert(1)', 'docs/plan.md', 'https://example.com/8 (the plan)'];
   const page = await open({now: status({
     needsYou: [question('q1', {references: places, revision: 2})],
     decided: [question('q0', {answer: 'yes', reportedBy: 'pi', interpretation: 'Drop it', source: 'http://chat.example/4'})],
   })});
   const [asked] = page.cards('needsYou'), [decided] = page.cards('decided'), links = card => card.all(node => node.tag === 'a');
-  assert.match(asked.textContent, /See: https:\/\/example\.com\/pull\/7, javascript:alert\(1\), docs\/plan\.md/);
-  assert.match(asked.textContent, /other words than before/);
+  assert.match(asked.textContent, /See: https:\/\/example\.com\/pull\/7, javascript:alert\(1\), docs\/plan\.md, https:\/\/example\.com\/8 \(the plan\)/);
+  assert.match(asked.textContent, /changed since it was first asked/);
   assert.deepEqual(links(asked).map(({href, target, rel}) => [href, target, rel]), [[places[0], '_blank', 'noopener noreferrer']]);
   assert.match(decided.textContent, /yes.*pi takes this to mean: Drop it.*Said in: http:\/\/chat\.example\/4/);
   assert.deepEqual(links(decided).map(link => link.href), ['http://chat.example/4']);

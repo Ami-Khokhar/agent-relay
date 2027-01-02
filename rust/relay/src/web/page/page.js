@@ -16,7 +16,7 @@
     return node;
   };
   const say = (node, text) => { if (node.textContent !== text) node.textContent = text; };
-  const WEB_ADDRESS = /^https?:\/\//i;
+  const WEB_ADDRESS = /^https?:\/\/\S+$/i;
   const time = at => new Date(at).toLocaleString([], {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'});
 
   const shown = new Map(), contents = new WeakMap();
@@ -118,7 +118,7 @@
   function describe(item, group) {
     const node = element('li'), asks = group === 'needsYou' && item.kind === 'question';
     const kind = item.kind.replaceAll('_', ' '), name = item.next?.includes(item.id) ? kind : `${kind} ${item.id}`;
-    const facts = [item.place, item.title && item.agent, item.status, item.kind !== 'question' && name, time(item.at), item.reportedBy && `reported by ${item.reportedBy}`, item.revision && 'other words than before'];
+    const facts = [item.place, item.title && item.agent, item.status, item.kind !== 'question' && name, time(item.at), item.reportedBy && `reported by ${item.reportedBy}`, item.revision && 'changed since it was first asked'];
     node.append(element('p', 'title', item.title ?? item.agent ?? kind));
     if (item.references) node.append(places('See:', item.references));
     if (item.answer) node.append(element('p', 'words', item.answer));

@@ -240,8 +240,9 @@ ten `items`: the newest first, but in `needsYou` the ones that wait longest firs
 has `kind`, `id`, `project` (`{id, name}` or `null`), `agent` and `at`. Where they apply it
 also has `teamId`, `title`, `status` (`queued` or `running`), `why` (the reason that Relay recorded, without text from the worker) and
 `next` (a command, or words for the agent with the tool or route). A question to the owner
-can have `choices`, `answer` and `reportedBy` (who recorded the answer, when it was not the
-owner). It and its answer are cut after 2000 characters, which only older ones exceed. Other
+can have `choices`, `references` and `revision` while it is open, and then `answer`, and `reportedBy`,
+`source` and `interpretation` from the agent that recorded the answer, when it was not the owner. It and
+its answer are cut after 2000 characters, which only older ones exceed. Other
 text is cut after 200 characters.
 
 | Group | Kinds |
@@ -273,20 +274,22 @@ A worker sees the questions of its task's project, a team participant those of i
 project, and an agent of a project those of this project. An answer to a team participant goes to
 its inbox and to the lead's. A worker and a team participant get `403 owner_required` when they
 answer. A question, an answer and an `interpretation` have at most 2000 characters, a reference and a
-`source` at most 500. Relay does not look whether a link works. `409 question_resolved` carries the first answer, and the same words from the same recorder are a repeat with `200`,
-`409 request_id_conflict` means that the `requestId` belongs to another question, and
-`429 too_many_open_questions` that five questions of this agent are open. The former
+`source` at most 500. Relay does not look whether a link works. `409 question_resolved` carries the first answer. The same answer, `source` and
+`interpretation` from the same recorder are a repeat with `200`.
+`409 request_id_conflict` names the other question that the `requestId` belongs to, and
+`429 too_many_open_questions` means that five questions of this agent are open. The former
 `/v1/teams/{teamId}/questions` answers `410` and names the tool that took its place.
 
 An ID names exact words. `revises` with the ID of your own open question puts new words, choices and
 references in its place, under a new ID. Give all of them again. An answer to the earlier ID then gets
-`409 question_reworded` with the new words, and records nothing. Reading or waiting with the earlier ID
-goes on. The same new words again are a repeat, and after ten times it is `429 too_many_rewordings`.
+`409 question_changed` with the new words, and records nothing. Reading or waiting with the earlier ID
+gives the changed question, so look at its `id` before you use the answer. `agent-relay ask --wait` ends
+with an error then. A question can change ten times, and then it is `429 too_many_changes`.
 
 A decision has `id`, `project`, `teamId`, `taskId`, `askedBy`, `askedAt`, `question`,
 `choices`, `answer`, `recordedBy` and `answeredAt`. Only when there is one, it also has `references`,
-`revision` (2 after the first new words), `source` and `interpretation`. One question read by its ID
-has `earlier`, the words before with their IDs.
+`revision` (2 after the first change), `source` and `interpretation`. `GET /v1/decisions/:id` also has
+`earlier`, the words before with their IDs. The tools leave that out.
 
 ### The page
 

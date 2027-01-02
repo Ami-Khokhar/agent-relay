@@ -490,8 +490,8 @@ fn describe(out: &mut String, item: &Value) {
     let at = text("at").and_then(|at| at.parse::<DateTime<Local>>().ok()).map(|at| at.format("%-d %b %H:%M").to_string());
     let name = format!("{} {}", text("kind").unwrap_or("").replace('_', " "), text("id").unwrap_or(""));
     let reported = text("reportedBy").map(|agent| format!("reported by {agent}"));
-    let reworded = item["revision"].as_u64().map(|_| "other words than before");
-    let facts: Vec<&str> = [text("agent"), text("status"), word, at.as_deref(), Some(&name), reported.as_deref(), reworded].into_iter().flatten().collect();
+    let changed = item["revision"].as_u64().map(|_| "changed since it was first asked");
+    let facts: Vec<&str> = [text("agent"), text("status"), word, at.as_deref(), Some(&name), reported.as_deref(), changed].into_iter().flatten().collect();
     if let Some(title) = text("title") {
         out.push_str(&quoted("", title, 4));
     }

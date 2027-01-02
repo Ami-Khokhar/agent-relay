@@ -1,4 +1,4 @@
-use crate::{client, status::{quoted, render_decisions}};
+use crate::{client, decisions, status::{quoted, render_decisions}};
 use clap::Args;
 use serde_json::{json, Value};
 use std::{io::IsTerminal, thread, time::Duration};
@@ -15,7 +15,7 @@ pub struct Ask {
     choices: Vec<String>,
     #[arg(short = 'r', long = "reference", value_name = "PLACE", help = "A link, a file or a task ID that shows the background, once for each")]
     references: Vec<String>,
-    #[arg(long, value_name = "ID", help = "Put this question in the place of your open question ID. An answer to the earlier words is then refused")]
+    #[arg(long, value_name = "ID", help = "Put this question, with its choices and references, in the place of your open question ID. An answer to the earlier one is then refused")]
     revises: Option<String>,
     #[arg(long, help = "Wait for the answer and print only its exact words. A worker that repeats the command does not ask twice")]
     wait: bool,
@@ -46,7 +46,7 @@ pub(crate) fn explained(error: client::RequestError) -> String {
         return format!("Relay did not answer at {address}. agent-relay diagnose says why. You can run the same command again.");
     }
     match &error.reply {
-        Some(reply) if reply["error"] == "not_found" => OLDER_RELAY.into(),
+        Some(reply) if ["not_found", "unknown_field"].iter().any(|code| reply["error"] == *code) => OLDER_RELAY.into(),
         Some(reply) if reply["error"] == "unauthorized" && !client::is_owner() => "Relay does not know this credential. The one of a task ends with the task, and the one of a project ends when the owner removes the agent or adds it again.".into(),
         Some(reply) => reply["message"].as_str().unwrap_or(&error.message).to_owned(),
         None if client::role().is_err() && std::env::var_os(client::PROJECT_TOKEN).is_none() && std::env::var_os(client::PARENT_TASK).is_some() => "This task has no access to Relay, as every read-only task without a team. Write your question into your result.".into(),
@@ -62,15 +62,19 @@ pub(crate) fn path_of(id: &str) -> Result<String, String> {
 }
 
 fn send(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
-    client::decision_request(method, path, body, 0).map_err(|error| {
-        let printable = |c: char| if c.is_control() && c != '\n' { ' ' } else { c };
-        explained(error).chars().map(printable).collect()
-    })
+    client::decision_request(method, path, body, 0).map_err(|error| printable(&explained(error)))
+}
+
+fn printable(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() && c != '\n' { ' ' } else { c }).collect()
 }
 
 impl Ask {
     pub fn run(self) -> Result<(), String> {
-        let mut body = json!({"question": self.question, "choices": self.choices, "references": self.references});
+        let mut body = json!({"question": self.question, "choices": self.choices});
+        if !self.references.is_empty() {
+            body["references"] = json!(self.references);
+        }
         if let Some(id) = &self.revises {
             body["revises"] = json!(id);
         }
@@ -89,10 +93,15 @@ impl Ask {
         }
         if self.wait {
             eprintln!("Question {id} waits for the owner. If this command is cut off, agent-relay status shows the answer.");
-            print_answer(&wait_for_answer(id)?);
+            let settled = wait_for_answer(id)?;
+            if settled["id"] != id {
+                let now = decisions::in_words(&settled);
+                return Err(printable(&format!("This question was changed. It is now: {now}, and the answer to that is: \"{}\"", settled["answer"].as_str().unwrap_or(""))));
+            }
+            print_answer(&settled);
             return Ok(());
         }
-        println!("The question waits for the owner{}:{}", place(&asked), quoted("", asked["question"].as_str().unwrap_or(""), 2));
+        println!("The question waits for the owner{}:{}", place(&asked), quoted("", &self.question, 2));
         if !client::is_owner() {
             let wait = if client::role() == Ok(client::Role::Worker) { " The same command with --wait waits for it." } else { "" };
             println!("Go on with work that does not depend on the answer (question {id}).\nagent-relay status shows the answer.{wait}");

@@ -13,7 +13,7 @@ pub fn tools(role: Role) -> Vec<Value> {
             "question": {"type":"string","description":"All the owner needs to decide"},
             "choices": {"type":"array","items":{"type":"string"}},
             "references": {"type":"array","items":{"type":"string"},"description":"Links, files or task IDs that show the background"},
-            "revises": {"type":"string","description":"ID of your open question that this one replaces"},
+            "revises": {"type":"string","description":"ID of your open question that this one replaces, with its choices and references"},
             "requestId": {"type":"string","description":"Your own key. A repeat with it asks only once"},
             "id": {"type":"string","description":"Instead of question"},
             "waitMs": {"type":"integer","minimum":1,"description":"With id: wait for the answer, if nothing else can go on"},
@@ -81,7 +81,9 @@ fn read(id: &str, wait: Option<u64>) -> Result<Value, String> {
         Some(mut wait) => tasks::waiting(&mut wait, |ms| decision_request("GET", &format!("{path}?waitMs={ms}"), None, ms)),
         None => decision_request("GET", &path, None, 0),
     };
-    read.map_err(decision_cli::explained)
+    let mut found = read.map_err(decision_cli::explained)?;
+    found["decision"].as_object_mut().and_then(|decision| decision.remove("earlier"));
+    Ok(found)
 }
 
 fn settle(id: &str, args: &Map<String, Value>, by: Option<&str>) -> Result<Value, String> {

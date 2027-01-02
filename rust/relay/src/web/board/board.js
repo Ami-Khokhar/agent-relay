@@ -96,14 +96,13 @@
     const roster = list(run, ['roster', 'participants', 'members']);
     const assignments = list(run, ['assignments', 'tasks']);
     const questions = list(run, ['questions', 'pending_questions', 'decisions']);
-    if (!questions.length) questions.push(...list(run, ['events']).filter(e => /user.?question|decision.?request/i.test(text(field(e, 'kind'), ''))).map(e => ({ question: field(e, 'body'), asked_by: field(e, 'actor'), status: 'Recorded', context: field(e, 'thread_id') })));
     const peerRequests = list(run, ['events']).filter(e => ['question', 'proposal', 'request'].includes(String(field(e, 'kind'), '').toLowerCase()));
     const blocked = list(run, ['events']).filter(e => String(field(e, 'kind'), '').toLowerCase() === 'wake_blocked').map(e => { const body = field(e, 'body'); try { const parsed = typeof body === 'string' ? JSON.parse(body) : body; return { ...parsed, created: field(e, 'created') }; } catch (_) { return { reason: body, created: field(e, 'created') }; } });
     const artifacts = list(run, ['artifacts', 'results']);
     if (run.spec) artifacts.unshift({ title: 'Recorded specification', type: run.approved ? 'Approved specification' : 'Draft specification', description: run.spec });
     columns.append(section('Team', roster, personRow), section('Assignments', assignments, assignmentRow));
     const lower = element('div', 'content-grid lower-grid');
-    lower.append(section('Needs a decision', questions, q => card(field(q, 'title', 'question', 'prompt', 'body'), [field(q, 'status'), field(q, 'asked_by', 'actor')].filter(Boolean).join(' · '), field(q, 'context', 'description', 'thread_id'))));
+    lower.append(section('Needs a decision', questions, q => card(field(q, 'title', 'question', 'prompt', 'body'), [field(q, 'status'), field(q, 'asked_by', 'actor')].filter(Boolean).join(' · '), field(q, 'context', 'description'))));
     lower.append(section('Peer questions and requests', peerRequests, e => card(field(e, 'kind', 'type'), [field(e, 'actor'), field(e, 'recipient')].filter(Boolean).join(' → '), field(e, 'body'))));
     lower.append(section('Blocked handoffs', blocked, e => card(field(e, 'participantId', 'participant_id'), field(e, 'reason'), field(e, 'eventId'))));
     lower.append(section('Artifacts', artifacts, a => { const c = card(field(a, 'title', 'name', 'type'), field(a, 'kind', 'type'), field(a, 'description', 'summary', 'uri')); const url = field(a, 'url', 'href', 'uri'); if (url && /^https?:\/\//i.test(url)) { const link = element('a', 'artifact-link', 'Open artifact'); link.href = url; link.target = '_blank'; link.rel = 'noopener noreferrer'; c.append(link); } return c; }));

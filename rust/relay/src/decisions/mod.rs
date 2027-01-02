@@ -16,7 +16,7 @@ const CHOICE_LIMIT: usize = 200;
 const CHOICES: usize = 10;
 const PLACE_LIMIT: usize = 500;
 const REFERENCES: usize = 10;
-const REWORDINGS: usize = 10;
+const CHANGES: usize = 10;
 const OPEN_LIMIT: usize = 5;
 pub(crate) const SETTLED_LISTED: usize = 100;
 const OWNER: &str = "owner";
@@ -173,11 +173,11 @@ impl Decision {
 
     fn resolved(&self, db: &Connection, first: &Answer) -> Refusal {
         let recorded = if first.recorded_by == OWNER { String::new() } else { format!(", as reported by {}", first.recorded_by) };
-        self.in_the_way(db, "question_resolved", format!("This question has an answer{recorded}: \"{}\". The first answer counts. To decide again, ask a new question.", first.words))
+        self.in_the_way(db, "question_resolved", format!("There is an answer to {}{recorded}: \"{}\". The first answer counts. To decide again, ask a new question.", in_words(&self.wording()), first.words))
     }
 
-    fn reworded(&self, db: &Connection) -> Refusal {
-        self.in_the_way(db, "question_reworded", format!("This question has other words now: \"{}\". Nothing was recorded. When you have read them, use the ID {}.", self.question, self.id))
+    fn changed(&self, db: &Connection) -> Refusal {
+        self.in_the_way(db, "question_changed", format!("This question was changed. It is now: {}. Nothing was recorded, because an answer counts only for what the owner saw. The changed question waits for the owner with the ID {}.", in_words(&self.wording()), self.id))
     }
 
     fn in_the_way(&self, db: &Connection, code: &str, message: String) -> Refusal {
@@ -197,12 +197,15 @@ impl Decision {
     }
 
     fn named(&self, db: &Connection) -> Result<Value, Refusal> {
-        let mut shown = self.view(&projects::names(db).map_err(unavailable)?);
-        if !self.earlier.is_empty() {
-            shown["earlier"] = json!(self.earlier);
-        }
-        Ok(shown)
+        Ok(self.view(&projects::names(db).map_err(unavailable)?))
     }
+}
+
+pub(crate) fn in_words(wording: &Value) -> String {
+    let quoted = |field: &str| wording[field].as_array().into_iter().flatten().filter_map(Value::as_str).map(|text| format!("\"{text}\"")).collect::<Vec<_>>().join(", ");
+    let listed = [(", with the choices ", quoted("choices")), (", see ", quoted("references"))];
+    let listed: String = listed.iter().filter(|(_, texts)| !texts.is_empty()).map(|(label, texts)| format!("{label}{texts}")).collect();
+    format!("\"{}\"{listed}", wording["question"].as_str().unwrap_or(""))
 }
 
 pub(crate) fn moved_to(tool: &str) -> Refusal {
@@ -300,17 +303,13 @@ impl Ask {
         wording["question"] == self.question && wording["choices"] == self.choices && wording["references"] == self.references
     }
 
-    fn was(&self, found: &Decision) -> bool {
-        found.earlier.iter().chain([&found.wording()]).any(|wording| self.is(wording))
-    }
-
-    fn reword(&self, db: &Connection, asker: &Asker, id: &str) -> Result<(u16, Value), Refusal> {
+    fn change(&self, db: &Connection, asker: &Asker, id: &str) -> Result<(u16, Value), Refusal> {
         let mine = |found: &Decision| {
             (found.run.as_deref().unwrap_or(""), &found.task, &found.asked_by) == (&asker.run, &asker.task, &asker.name)
                 && (found.run.is_some() || found.project == asker.project)
         };
         let Some(found) = read(db, NAMED, [id]).map_err(unavailable)?.pop().filter(mine) else {
-            return Err(refuse(404, "question_not_found", "You have no question with this ID. Only the one who asked it can give it other words, from the same project, and a lead with its teamId."));
+            return Err(refuse(404, "question_not_found", "You have no question with this ID. Only the one who asked it can change it, in the same way (the tool or the command) and from the same project, and a lead with its teamId."));
         };
         if self.is(&found.wording()) {
             return Ok((200, found.named(db)?));
@@ -319,10 +318,10 @@ impl Ask {
             return Err(found.resolved(db, first));
         }
         if found.id != id {
-            return Err(found.reworded(db));
+            return Err(found.changed(db));
         }
-        if found.earlier.len() >= REWORDINGS {
-            return Err(refuse(429, "too_many_rewordings", format!("This question already got other words {REWORDINGS} times. Leave it as it is, and go on with work that does not depend on it.")));
+        if found.earlier.len() >= CHANGES {
+            return Err(refuse(429, "too_many_changes", format!("This question was already changed {CHANGES} times. Leave it as it is, and go on with work that does not depend on it.")));
         }
         let earlier: Vec<Value> = found.earlier.iter().cloned().chain([found.wording()]).collect();
         let new = self.write(db, asker, Some(&found.id))?;
@@ -352,22 +351,22 @@ impl Ask {
             open_to_new_work(&tx, &asker.run)?;
         }
         if let Some(id) = &self.revises {
-            let reworded = self.reword(&tx, asker, id)?;
+            let changed = self.change(&tx, asker, id)?;
             tx.commit().map_err(unavailable)?;
-            return Ok(reworded);
+            return Ok(changed);
         }
         let Asker { run, task, project, name, open_limit } = asker;
         let repeated = match &self.request {
             Some(id) => read(&tx, &format!("{SAME_ASKER} AND q.request_id=?5"), params![run, task, project, name, id]).map_err(unavailable)?.pop(),
             None => None,
         };
-        if repeated.as_ref().is_some_and(|found| !self.was(found)) {
-            return Err(refuse(409, "request_id_conflict", "This requestId belongs to another question"));
+        if let Some(other) = repeated.as_ref().filter(|found| !self.is(&found.wording())) {
+            return Err(refuse(409, "request_id_conflict", format!("This requestId belongs to a question with other words, choices or references. Its ID is {}.", other.id)));
         }
         let mine = read(&tx, &format!("{SAME_ASKER} AND (q.answer_event_id IS NULL OR q.task_id IS NOT NULL)"), params![run, task, project, name])
             .map_err(unavailable)?;
         let count = mine.iter().filter(|found| found.answer.is_none()).count();
-        if let Some(found) = repeated.or_else(|| mine.into_iter().find(|found| self.request.is_none() && self.was(found))) {
+        if let Some(found) = repeated.or_else(|| mine.into_iter().find(|found| self.request.is_none() && self.is(&found.wording()))) {
             return Ok((200, found.named(&tx)?));
         }
         if count >= *open_limit {
@@ -471,7 +470,7 @@ fn settle(state: &Path, id: &str, caller: &Caller, within: &Option<Reach>, repor
         return if asked.id == id && report.is(first) { asked.named(&tx) } else { Err(asked.resolved(&tx, first)) };
     }
     if asked.id != id {
-        return Err(asked.reworded(&tx));
+        return Err(asked.changed(&tx));
     }
     let (answer, at) = (projects::new_id(), projects::now()?);
     let lead: Option<String> = match &asked.run {
@@ -595,7 +594,11 @@ fn one(engine: &Engine, who: Who, id: &str, query: &BTreeMap<String, String>) ->
         if !found.within(&reach) {
             return Err(not_found());
         }
-        Ok((found.answer.is_some(), found.named(&db)?))
+        let mut shown = found.named(&db)?;
+        if !found.earlier.is_empty() {
+            shown["earlier"] = json!(found.earlier);
+        }
+        Ok((found.answer.is_some(), shown))
     };
     let mut seen = look();
     if wait > 0 && matches!(seen, Ok((false, _))) {
