@@ -1,3 +1,5 @@
+mod ending;
+
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -12,9 +14,7 @@ const TOKEN: &str = "continuation-test-token-863";
 struct Server { child: Child, dir: PathBuf, port: u16, proj_a: String, proj_b: String, oplog: PathBuf }
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.dir);
+        ending::end(&mut self.child, &self.dir);
     }
 }
 fn python3() -> String {

@@ -1,6 +1,8 @@
 //! #855 integration proof: wrapper-free `agent-relay tasks` native CLI flow
 //! (preview, submit with --wait-ms 0, immediate status with --wait-ms 0,
 //! bounded wait with --save-output, and explicit truncation reporting).
+mod ending;
+
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -28,9 +30,7 @@ fn try_healthz(port: u16) -> bool {
 struct Server { child: Child, dir: PathBuf, port: u16 }
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.dir);
+        ending::end(&mut self.child, &self.dir);
     }
 }
 

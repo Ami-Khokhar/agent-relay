@@ -1,10 +1,12 @@
+mod ending;
+
 use serde_json::{json, Value};
 use std::{fs, io::{Read, Write}, net::TcpListener, os::unix::fs::PermissionsExt, path::{Path, PathBuf}, process::{Child, Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 const TOKEN: &str = "diagnose-test-token-862";
 const BIN: &str = env!("CARGO_BIN_EXE_agent-relay");
 struct Server { child: Child, dir: PathBuf, port: u16 }
 impl Drop for Server {
-    fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); let _ = fs::remove_dir_all(&self.dir); }
+    fn drop(&mut self) { ending::end(&mut self.child, &self.dir); }
 }
 fn try_http(port: u16, method: &str, path: &str, token: Option<&str>, body: &str) -> Option<(u16, String)> {
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;

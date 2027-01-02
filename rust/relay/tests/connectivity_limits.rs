@@ -1,3 +1,5 @@
+mod ending;
+
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -15,9 +17,7 @@ const OUTPUT: &str = "fixture-ok";
 struct Server { child: Child, dir: PathBuf, port: u16 }
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.dir);
+        ending::end(&mut self.child, &self.dir);
     }
 }
 

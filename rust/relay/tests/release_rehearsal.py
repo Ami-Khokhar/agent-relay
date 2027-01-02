@@ -27,9 +27,7 @@ class ReleaseRehearsal(unittest.TestCase):
     def setUp(self):
         self.fx = release_updates_mod.ReleaseUpdates()
         self.fx.setUp()
-
-    def tearDown(self):
-        self.fx.tearDown()
+        self.addCleanup(self.fx.doCleanups)
 
     def publish_feed(self, version, sequence, seed=REHEARSAL_SEED):
         archive = self.fx.root / self.fx.artifact_name

@@ -91,6 +91,8 @@ class ReleaseUpdates(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.stop_console)
         self.root = Path(self.tmp.name).resolve()
         self.home = self.root / 'home'
         self.state_home = self.root / 'state-home'
@@ -109,10 +111,6 @@ class ReleaseUpdates(unittest.TestCase):
         self.trust = self.root / 'trust.json'
         self.set_feed(version='1.3.0', sequence=12, severity='routine',
                       category='feature', affected=[], now=T0)
-
-    def tearDown(self):
-        self.stop_console()
-        self.tmp.cleanup()
 
     # ---------- fixture helpers ----------
     def payload(self, version, sequence, severity, category, affected, now):

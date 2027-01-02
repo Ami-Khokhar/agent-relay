@@ -4,6 +4,8 @@
 //! submits a short synthesis task with `inputReferences`, and a real worker
 //! child reads every granted page with its scoped token. Expiry, pinned
 //! consumer grants and requestId replay close the proof.
+mod ending;
+
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -71,9 +73,7 @@ fn python3() -> String {
 struct Server { child: Child, dir: PathBuf, port: u16 }
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.dir);
+        ending::end(&mut self.child, &self.dir);
     }
 }
 fn start_server(root: &Path, registry: &Path) -> Server {

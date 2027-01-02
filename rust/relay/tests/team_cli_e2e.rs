@@ -1,4 +1,6 @@
 //! A dispatched shell worker without MCP uses the freshly built team CLI.
+mod ending;
+
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -83,9 +85,7 @@ struct Relay {
 impl Drop for Relay {
     fn drop(&mut self) {
         let _ = fs::write(self.root.join("stop"), "");
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.root);
+        ending::end(&mut self.child, &self.root);
     }
 }
 

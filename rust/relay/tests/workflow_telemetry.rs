@@ -1,6 +1,8 @@
 //! #855 integration proof: managed workflow steps report live lastProgress,
 //! process resource usage (RSS), queue/runtime timings, and provider-reported
 //! token usage, explicitly marking unavailable usage when a worker reports none.
+mod ending;
+
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -72,9 +74,7 @@ struct Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.dir);
+        ending::end(&mut self.child, &self.dir);
     }
 }
 

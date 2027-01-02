@@ -2,6 +2,8 @@
 //! view, C2 harness setup, C3 readiness, C4 connectivity limits, C5 session
 //! continuations and C6 diagnostics against a single daemon, generated
 //! registry, fake harnesses, fake stdio workers and a delayed HTTP fixture.
+mod ending;
+
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -148,9 +150,7 @@ fn read_request(stream: &mut TcpStream) -> String {
 struct Server { child: Child, dir: PathBuf, port: u16 }
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.dir);
+        ending::end(&mut self.child, &self.dir);
     }
 }
 fn start_server(root: &Path, registry: &Path) -> Server {
