@@ -168,7 +168,7 @@ fn questions(db: &Connection, filter: &str, params: impl rusqlite::Params) -> ru
 }
 
 fn teams(state: &Path, since: DateTime<Utc>) -> rusqlite::Result<Teams> {
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     if !path.exists() {
         return Ok(Teams::default());
     }

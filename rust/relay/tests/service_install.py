@@ -91,8 +91,8 @@ class Installer(unittest.TestCase):
         self.config = self.home / '.config/agent-relay'
         self.package = self.home / '.local/share/agent-relay-native'
         self.command = self.home / '.local/bin/agent-relay'
-        self.state = self.home / '.local/state/agent-relay-native-service'
-        self.updates = self.state / 'xdg/agent-relay/update'
+        self.state = self.home / '.local/state/agent-relay'
+        self.updates = self.state / 'update'
         self.gate = self.root / 'gate'
         self.agent = self.home / '.local/bin/fixture-agent'
         self.agent.parent.mkdir(parents=True)
@@ -377,6 +377,7 @@ class Installer(unittest.TestCase):
         self.submit('found by its bare name')
         self.assertFalse((self.package / 'install-native-service.sh').exists())
         self.assertIn('Nothing was changed', self.install('next').stdout)
+        self.updates = self.home / '.local/state/agent-relay-native-service/xdg/agent-relay/update'
         self.rolled_back(self.commit, artifacts_name_it=False)
         self.rolled_back(NEXT)
 
@@ -517,6 +518,121 @@ class Installer(unittest.TestCase):
         self.reshape()
         self.refused(self.install, 'a newer version wrote the data', 'agent-relay rollback')
         self.assertEqual(self.running(), RESHAPED)
+
+    def run_command(self, *args, program=None, **options):
+        return subprocess.run([str(program or self.command), *args], env=self.env, capture_output=True, text=True,
+                              timeout=60, **options)
+
+    def ask_as_an_agent(self):
+        call = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'list_sessions', 'arguments': {}}}
+        with subprocess.Popen([str(self.command), 'mcp'], env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              text=True) as agent:
+            agent.stdin.write(json.dumps(call) + '\n')
+            agent.stdin.flush()
+            answer = json.loads(agent.stdout.readline())['result']
+            agent.stdin.close()
+        return bool(answer.get('isError')), answer['content'][0]['text']
+
+    def test_an_agent_waits_for_the_installed_relay_and_never_starts_another(self):
+        self.installed()
+        self.assertEqual(self.ask_as_an_agent()[0], False)
+        states = {path.name for path in self.state.parent.iterdir()}
+        self.services.stop(RELAY)
+        starting = threading.Timer(2, self.services.start, [RELAY])
+        starting.start()
+        self.assertEqual(self.ask_as_an_agent()[0], False)
+        starting.join()
+
+        self.services.stop(RELAY)
+        self.start_instead_of(self.commit, '/usr/bin/false')
+        self.services.start(RELAY)
+        with (self.state / 'relay.log').open('a') as log:
+            log.write('Error: the disk is full\n')
+        failed, text = self.ask_as_an_agent()
+        self.assertTrue(failed)
+        for part in (RELAY, f'127.0.0.1:{self.port}', '`agent-relay diagnose` shows the reason', 'second history'):
+            self.assertIn(part, text)
+        with self.assertRaises(OSError):
+            self.running()
+        self.assertEqual({path.name for path in self.state.parent.iterdir()}, states)
+        shown = self.run_command('diagnose').stdout
+        for part in (f'No relay answers on http://127.0.0.1:{self.port}', 'Error: the disk is full', 'agent-relay install'):
+            self.assertIn(part, shown)
+        self.start_instead_of(self.commit, None)
+        self.assertEqual(in_terminal([self.command, 'install'], self.env).returncode, 0)
+        self.assertEqual(self.ask_as_an_agent()[0], False)
+
+    def test_diagnose_says_which_version_runs_and_which_one_rollback_brings_back(self):
+        self.installed()
+        shown = self.run_command('diagnose').stdout
+        version = self.request('/healthz')['revision']['version']
+        for part in (f'Relay version {version}, commit {self.commit[:12]} runs on http://127.0.0.1:{self.port} since ',
+                     'No earlier version is kept', f'State: {self.state}\n', f'Log: {self.state}/relay.log\n'):
+            self.assertIn(part, shown)
+        self.assertEqual(self.install('next').returncode, 0)
+        shown = self.run_command('diagnose').stdout
+        self.assertIn(f'Relay version {version}, commit {NEXT[:12]} runs on', shown)
+        self.assertIn(f'`agent-relay rollback` brings back version {version}, commit {self.commit[:12]}, replaced on ', shown)
+        kept = json.loads(self.run_command('diagnose', '--json').stdout)['layers']['service']['rollback']
+        self.assertEqual(kept['revision']['commit'], self.commit)
+        self.env['AGENT_RELAY_PORT'] = str(other := free_port())
+        shown = self.run_command('diagnose', program=self.builds / 'next/agent-relay').stdout
+        self.assertIn(f'The relay service listens on port {self.port}, and this asks port {other}', shown)
+
+    @contextlib.contextmanager
+    def relay_by_hand(self, **env):
+        path = f'{self.agent.parent}:' + self.env['PATH']
+        relay = subprocess.Popen([str(self.builds / 'this/agent-relay'), 'serve'], env={**self.env, 'PATH': path, **env},
+                                 stderr=subprocess.PIPE, text=True)
+        try:
+            self.wait(self.running)
+            yield relay
+        finally:
+            relay.terminate()
+            relay.said = relay.communicate()[1]
+
+    def test_a_relay_started_by_hand_and_the_installed_one_keep_one_history(self):
+        self.register()
+        with self.relay_by_hand() as relay:
+            history = {self.submit('by hand'): 'completed'}
+        self.assertTrue((self.state / 'executions.sqlite3').is_file())
+        self.assertIn(f'state folder: {self.state})\n', relay.said)
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual(self.history(), history)
+        program = self.builds / 'this/agent-relay'
+        other = subprocess.run([str(program), 'serve'], env={**self.env, 'AGENT_RELAY_PORT': str(free_port())},
+                               capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(other.returncode, 0)
+        self.assertIn(f'another relay already uses the state folder {self.state}', other.stderr)
+
+    def test_history_in_the_earlier_default_folder_is_used_by_hand_and_by_an_install(self):
+        self.register()
+        earlier = self.home / '.local/state/agent-relay-native'
+        with self.relay_by_hand(AGENT_RELAY_STATE_DIR=str(earlier)):
+            history = {self.submit('before'): 'completed'}
+        with self.relay_by_hand() as relay:
+            self.assertEqual(self.history(), history)
+            history[self.submit('after')] = 'completed'
+        self.assertIn(f'state folder: {earlier})\n', relay.said)
+        self.assertFalse((self.state / 'executions.sqlite3').exists())
+        offline = json.loads(self.run_command('inspect', 'tasks', '--json', program=self.builds / 'this/agent-relay').stdout)
+        self.assertEqual({task['id'] for task in offline['tasks']}, {*history})
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn(f'State: {earlier}\n', result.stdout)
+        self.assertEqual(self.history(), history)
+        self.assertEqual(self.install('next').returncode, 0)
+        self.updates = self.state / 'update'
+        self.rolled_back(self.commit)
+        self.assertEqual(self.history(), history)
+
+    def test_a_relay_started_by_hand_leaves_the_data_of_a_python_relay_alone(self):
+        self.register()
+        write_python(self.home, self.port)
+        refused = self.run_command('serve', program=self.builds / 'this/agent-relay')
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('the Python relay', refused.stderr)
+        self.assertFalse((self.state / 'executions.sqlite3').exists())
 
     def switched(self):
         self.register()

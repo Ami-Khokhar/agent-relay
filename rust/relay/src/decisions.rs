@@ -294,7 +294,7 @@ fn project_of(engine: &Engine, body: &Value) -> Result<Option<String>, Refusal> 
         return Err(refuse(400, "invalid_cwd", "cwd must be the absolute path of a folder"));
     };
     Ok(engine.projects.of_folder(folder).unwrap_or_else(|reason| {
-        eprintln!("relay: a question to the owner has no project: {reason}");
+        log!("a question to the owner has no project: {reason}");
         None
     }))
 }

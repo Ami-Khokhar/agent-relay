@@ -13,7 +13,7 @@ pub(crate) const LAUNCHD: &str = "launchd";
 pub(crate) const SYSTEMD: &str = "systemd";
 pub(crate) const MARKER: &str = "installed by agent-relay install";
 const LIMIT: u64 = 64 * 1024;
-const RELAY_LOG: &str = "relay.log";
+pub(crate) const RELAY_LOG: &str = "relay.log";
 
 pub(crate) fn host_kind() -> Result<&'static str, String> {
     if cfg!(target_os = "linux") {
@@ -67,6 +67,19 @@ impl Service {
 
 pub(crate) fn switch_record(home: &Path) -> PathBuf {
     home.join(".local/state/agent-relay-switch/record.json")
+}
+
+fn defined(home: &Path, services: &[Service]) -> Option<Job> {
+    let kind = host_kind().ok()?;
+    services.iter().map(|service| service.job(home, kind)).find(|job| exists(&job.path))
+}
+
+pub(crate) fn defined_relay(home: &Path) -> Option<Job> {
+    defined(home, &[Service::Relay, Service::SwitchedRelay, Service::PythonRelay])
+}
+
+pub(crate) fn python_relay(home: &Path) -> Option<Job> {
+    defined(home, &[Service::PythonRelay])
 }
 
 pub(crate) fn exists(path: &Path) -> bool {
@@ -531,10 +544,22 @@ impl Config {
     }
 }
 
-pub(crate) fn state_folders(home: &Path) -> [(PathBuf, PathBuf); 2] {
+pub(crate) fn state_folders(home: &Path) -> [(PathBuf, PathBuf); 3] {
     let base = real_folder(&home.join(".local/state"));
-    let separate = real_folder(&base.join("agent-relay-native-service"));
-    [(separate.clone(), real_folder(&separate.join("xdg"))), (real_folder(&base.join("agent-relay")), base)]
+    let beside = |name: &str| real_folder(&base.join(name));
+    let separate = beside("agent-relay-native-service");
+    [
+        (beside("agent-relay"), base.clone()),
+        (beside("agent-relay-native"), base.clone()),
+        (separate.clone(), real_folder(&separate.join("xdg"))),
+    ]
+}
+
+pub(crate) fn folders_in_use(home: &Path) -> (PathBuf, PathBuf) {
+    let last_start = |folder: &Path| fs::metadata(folder.join(crate::stores::DATA_SCHEMA)).and_then(|m| m.modified()).ok();
+    let folders = state_folders(home);
+    let in_use = folders.iter().filter(|(state, _)| last_start(state).is_some()).max_by_key(|(state, _)| last_start(state));
+    in_use.unwrap_or(&folders[0]).clone()
 }
 
 fn recorded_switch(home: &Path) -> Result<Option<String>, String> {
@@ -651,7 +676,7 @@ pub(crate) fn installed_artifacts(home: &Path, kind: &str) -> Result<Option<Arti
 #[cfg(test)]
 pub(crate) fn fixture_definition(home: &Path, binary: &Path, port: u16, token: &Path, agents: &Path) -> Result<Value, String> {
     use std::os::unix::fs::PermissionsExt;
-    let (state, xdg) = state_folders(home)[0].clone();
+    let (state, xdg) = state_folders(home)[2].clone();
     let config = Config::new(home, host_kind()?, port, binary.into(), state, xdg, token.into(), agents.into(), "/usr/bin:/bin")?;
     fs::create_dir_all(config.path.parent().unwrap())
         .and_then(|_| fs::write(&config.path, &config.text))
@@ -717,9 +742,9 @@ mod tests {
 
     fn earlier(kind: &str) -> [(Service, &'static str, usize); 2] {
         if kind == LAUNCHD {
-            [(Service::Relay, EARLIER_RELAY_PLIST, 0), (Service::SwitchedRelay, SWITCHED_PLIST, 1)]
+            [(Service::Relay, EARLIER_RELAY_PLIST, 2), (Service::SwitchedRelay, SWITCHED_PLIST, 0)]
         } else {
-            [(Service::Relay, EARLIER_RELAY_UNIT, 0), (Service::SwitchedRelay, SWITCHED_UNIT, 1)]
+            [(Service::Relay, EARLIER_RELAY_UNIT, 2), (Service::SwitchedRelay, SWITCHED_UNIT, 0)]
         }
     }
 
@@ -757,7 +782,7 @@ mod tests {
         for kind in [LAUNCHD, SYSTEMD] {
             let home = Home::new();
             let text = fill(&relay_template(kind), kind, &{
-                let mut values = home.values(0);
+                let mut values = home.values(2);
                 values.insert("home".into(), home.0.to_str().unwrap().into());
                 values.insert("log".into(), home.0.join("relay.log").to_str().unwrap().into());
                 values
@@ -820,10 +845,10 @@ mod tests {
             let home = Home::new();
             assert!(installed_artifacts(&home.0, kind).unwrap().is_none());
             let earlier = if kind == LAUNCHD { EARLIER_ARTIFACTS_PLIST } else { EARLIER_ARTIFACTS_UNIT };
-            home.place(Service::Artifacts, kind, &fill(earlier, kind, &home.values(0)));
+            home.place(Service::Artifacts, kind, &fill(earlier, kind, &home.values(2)));
             let found = installed_artifacts(&home.0, kind).unwrap().unwrap();
             assert_eq!((found.port, found.content_port), (43512, 43513));
-            let (state, xdg) = state_folders(&home.0)[0].clone();
+            let (state, xdg) = state_folders(&home.0)[2].clone();
             let relay = Config::new(
                 &home.0, kind, 43124, home.0.join("package/agent-relay"), state, xdg, home.0.join("token"),
                 home.0.join("agents.json"), "/opt/tools",

@@ -134,7 +134,7 @@ class Pressure(unittest.TestCase):
         times, messages = zip(*(line.split(' relay: ', 1) for line in relay.output().splitlines()))
         for moment in times:
             self.assertRegex(moment, r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$')
-        self.assertEqual(messages, (f'listening at {relay.base} (registry: {relay.config})',
+        self.assertEqual(messages, (f'listening at {relay.base} (registry: {relay.config}, state folder: {relay.state})',
                                     f'device pressure critical: stopped 1 workflow run(s) ["{run["id"]}"]',
                                     f'stopped by SIGTERM with 1 unfinished task(s) ["{task}"]'))
 

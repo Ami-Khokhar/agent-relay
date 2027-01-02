@@ -63,16 +63,16 @@ fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
 
-fn commit(revision: &Value) -> Option<&str> {
+pub(crate) fn commit(revision: &Value) -> Option<&str> {
     revision["commit"].as_str()
 }
 
-fn describe(revision: &Value) -> String {
+pub(crate) fn describe(revision: &Value) -> String {
     let commit = commit(revision).map_or("an unnamed commit".into(), |c| format!("commit {}", short(c)));
     revision["version"].as_str().map_or(commit.clone(), |version| format!("version {version}, {commit}"))
 }
 
-fn moment(seconds: i64) -> String {
+pub(crate) fn moment(seconds: i64) -> String {
     chrono::DateTime::from_timestamp(seconds, 0)
         .map_or("an unknown time".into(), |time| time.with_timezone(&chrono::Local).format("%-d %b %Y %H:%M").to_string())
 }
@@ -134,7 +134,7 @@ fn shared(relay: &Config) -> PathBuf {
     real_folder(&relay.xdg.join("agent-relay"))
 }
 
-fn kept(relay: &Config) -> Result<Option<Version>, String> {
+pub(crate) fn kept(relay: &Config) -> Result<Option<Version>, String> {
     Ok(KeptVersion::previous(&shared(relay)).version()?.filter(|version| commit(&version.revision).is_some()))
 }
 
@@ -285,18 +285,12 @@ impl Machine {
         crate::setup::registry(&self.home)?;
         let agents = crate::service::registry_path()?;
         let real = |path: &Path| fs::canonicalize(path).map_err(|e| format!("cannot read {}: {e}", path.display()));
-        let (state, xdg) = self.used_state();
+        let (state, xdg) = services::folders_in_use(&self.home);
         check_reads(&state, build.data_schema)?;
         prepare_state(&state)?;
         let relay = Config::new(&self.home, self.kind, port, self.package().join(BIN), state, xdg, real(&token)?, real(&agents)?, &self.search_path(None))?;
         self.start(build, None, &relay)?;
         self.complete(build, &relay, &relay)
-    }
-
-    fn used_state(&self) -> (PathBuf, PathBuf) {
-        let [separate, shared] = services::state_folders(&self.home);
-        let started = |folder: &Path| fs::metadata(folder.join(crate::stores::DATA_SCHEMA)).and_then(|m| m.modified()).ok();
-        if started(&shared.0) > started(&separate.0) { shared } else { separate }
     }
 
     fn search_path(&self, current: Option<&str>) -> String {

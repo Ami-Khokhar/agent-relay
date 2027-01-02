@@ -451,7 +451,7 @@ class Autostart(unittest.TestCase):
         (self.config / 'token').chmod(0o600)
         (self.config / 'agents.json').write_text(json.dumps({'agents': [Tools.agent]}))
         self.url = 'http://127.0.0.1:%d' % free_port()
-        self.log = self.home / '.local/state/agent-relay-native/relay.log'
+        self.log = self.home / '.local/state/agent-relay/relay.log'
         self.addCleanup(self.stop_daemons)
 
     def daemons(self):

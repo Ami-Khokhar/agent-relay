@@ -2205,11 +2205,12 @@ pub fn run() -> Result<(), String> {
     crate::engine::max_wait_setting()?;
     crate::client::create_token_file()?;
     let owner = Arc::new(crate::client::token()?);
-    let state = create_and_resolve(
-        &env("AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or(home()?.join(".local/state/agent-relay-native")),
-    )?;
+    let started_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let python = crate::service_definition::python_relay(&home()?);
+    if let (Some(python), None) = (python, env("AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR")) {
+        return Err(format!("the Python relay ({}) uses the default state folder; name another one with AGENT_RELAY_STATE_DIR", python.path.display()));
+    }
+    let state = create_and_resolve(&crate::stores::folder()?)?;
     std::env::set_var("AGENT_RELAY_STATE_DIR", &state);
     // Clients take `localhost` as 127.0.0.1.
     let address = if host == "localhost" { "127.0.0.1" } else { &host };
@@ -2298,7 +2299,7 @@ pub fn run() -> Result<(), String> {
     let stream_cfg = stream_config();
     crate::team_wake::reconcile(engine.clone(), team_state.clone());
     crate::pressure::start_guard();
-    log!("listening at http://{} (registry: {})", server.server_addr(), registry.display());
+    log!("listening at http://{} (registry: {}, state folder: {})", server.server_addr(), registry.display(), state.display());
     let mut workers = Vec::new();
     // One dispatcher thread owns recv() and classification, so a blocking
     // request can never occupy an ordinary worker: ordinary requests go
@@ -2327,6 +2328,7 @@ pub fn run() -> Result<(), String> {
         let team_state = team_state.clone();
         let team_auth = team_auth.clone();
         let stream_counts = stream_counts.clone();
+        let started_at = started_at.clone();
         workers.push(std::thread::spawn(move || {
             // Lock only to receive: the guard must drop before handling,
             // or one worker would serialize the whole pool.
@@ -2416,7 +2418,7 @@ pub fn run() -> Result<(), String> {
                     } else if path == "/healthz" && method == "GET" {
                         (
                             200,
-                            json!({"ok":true,"revision":crate::revision::report(),"schema":crate::release_schema::CURRENT_DATA_SCHEMA,"limits":engine.limits(max, max_role_prompt())}),
+                            json!({"ok":true,"startedAt":started_at,"revision":crate::revision::report(),"schema":crate::release_schema::CURRENT_DATA_SCHEMA,"limits":engine.limits(max, max_role_prompt())}),
                         )
                     } else if path == "/healthz" {
                         (405, json!({"error":"method_not_allowed"}))

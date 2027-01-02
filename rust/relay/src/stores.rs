@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 macro_rules! stores {
     ($($name:ident = $file:literal;)+) => {
         $(pub(crate) const $name: &str = $file;)+
@@ -23,15 +25,28 @@ stores! {
 
 pub(crate) const INTAKE_QUEUE: &str = "intake-queue.sqlite3";
 
+pub(crate) fn folder() -> Result<PathBuf, String> {
+    if let Some(named) = crate::client::env_first(&["AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR"]) {
+        return Ok(named.into());
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("HOME is required")?;
+    if let Ok(kind) = crate::service_definition::host_kind() {
+        if let Some(installed) = crate::service_definition::installed_relay(&home, kind)? {
+            return Ok(installed.state);
+        }
+    }
+    Ok(crate::service_definition::folders_in_use(&home).0)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::release_schema::DATA_SCHEMA as NUMBER;
     use rusqlite::Connection;
     use std::{
         collections::BTreeSet,
         fs,
-        path::{Path, PathBuf},
+        path::Path,
     };
 
     const RECORDED: &str = "tests/fixtures/data_shape.txt";
@@ -41,7 +56,7 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(path)
     }
 
-    fn production_source() -> Vec<(String, String)> {
+    pub(crate) fn production_source() -> Vec<(String, String)> {
         let end_of_code = regex::Regex::new(r"#\[cfg\(test\)\]\s*(#\[[^\]]*\]\s*)*(pub(\(crate\))?\s+)?mod ").unwrap();
         let (mut folders, mut files) = (vec![here("src")], Vec::new());
         while let Some(folder) = folders.pop() {

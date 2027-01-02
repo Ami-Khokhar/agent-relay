@@ -259,15 +259,7 @@ pub fn query(kind: &str, filters: &BTreeMap<String, String>) -> Result<Value, St
     } else {
         None
     };
-    let dir = std::env::var_os("AGENT_RELAY_STATE_DIR")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("A2A_RELAY_STATE_DIR").filter(|v| !v.is_empty()))
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                .join(".local/state/agent-relay")
-        });
-    let path = dir.join(crate::stores::TASKS);
+    let path = crate::stores::folder()?.join(crate::stores::TASKS);
     // Reject symlinks in every path component before SQLite can follow them.
     let mut component = std::path::PathBuf::new();
     for part in path.components() {

@@ -5737,7 +5737,7 @@ class SymlinkedStateFolder(unittest.TestCase):
         (self.root / 'home/.local').mkdir(parents=True)
         (self.root / 'home/.local/state').symlink_to(self.real)
         self.assert_runs_a_task()
-        self.assertTrue((self.real / 'agent-relay-native/executions.sqlite3').is_file())
+        self.assertTrue((self.real / 'agent-relay/executions.sqlite3').is_file())
 
     def test_a_symlinked_database_inside_the_state_folder_is_still_refused(self):
         elsewhere = self.root / 'elsewhere.sqlite3'
