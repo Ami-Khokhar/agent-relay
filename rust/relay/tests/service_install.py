@@ -78,8 +78,9 @@ class Installer(unittest.TestCase):
                      artifactd=with_commit(artifactd, cls.commit, NEXT, patched))
         reshaped = schema_binary(DATA_SCHEMA + 1, patched / 'reshaped')
         for name, commit in (('reshaped', RESHAPED), ('repaired', REPAIRED)):
-            make_package(cls.builds / name, with_commit(reshaped, cls.commit, commit, patched),
-                         artifactd=with_commit(artifactd, cls.commit, commit, patched))
+            (own := patched / f'{name}-build').mkdir()
+            make_package(cls.builds / name, with_commit(reshaped, cls.commit, commit, own),
+                         artifactd=with_commit(artifactd, cls.commit, commit, own))
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
