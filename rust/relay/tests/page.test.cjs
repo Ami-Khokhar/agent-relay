@@ -25,7 +25,10 @@ class Node {
   get nextElementSibling() { return this.parent.children[this.parent.children.indexOf(this) + 1] ?? null; }
   get elements() { return this.all(node => ['button', 'textarea'].includes(node.tag)); }
   all(wanted) { return this.children.flatMap(child => [...(wanted(child) ? [child] : []), ...child.all(wanted)]); }
-  querySelector(tag) { return this.all(node => node.tag === tag)[0] ?? null; }
+  querySelector(wanted) {
+    const any = wanted.split(', ');
+    return this.all(node => any.some(one => one[0] === '.' ? node.classList.contains(one.slice(1)) : node.tag === one))[0] ?? null;
+  }
   append(...nodes) { nodes.forEach(node => this.insertBefore(node, null)); }
   insertBefore(node, next) {
     node.remove();
@@ -158,15 +161,26 @@ test('a question that is already answered shows the first answer', async () => {
   assert.equal(page.cards('decided').length, 1);
 });
 
-test('new data keeps the words that somebody types, also when the question is gone', async () => {
-  const page = await open({now: status({needsYou: [question('q1'), question('q2'), question('q3')]})});
-  const [first, second] = page.cards('needsYou');
+test('what was settled elsewhere keeps its place and its words until the page is hidden', async () => {
+  const proposal = {kind: 'policy_proposal', id: 'p1', project: null, agent: null, at: '2027-01-02T01:00:00Z', title: 'Use pi', next: 'approve it'};
+  const page = await open({now: status({needsYou: [proposal, question('q2'), question('q3')]})});
+  const [first, second, third] = page.cards('needsYou'), lines = () => [first, second, third].map(card => card.all(() => true).length), before = lines();
   second.querySelector('textarea').value = 'half a thought';
-  page.now = status({needsYou: [question('q3'), question('q4')]});
+  page.now = {...status(), unreadable: ['teams: no']};
   await page.poll();
-  assert.deepEqual(page.cards('needsYou').map(card => card.children[0].textContent), ['Keep q2?', 'Keep q3?', 'Keep q4?']);
-  assert.ok(page.cards('needsYou')[0] === second && !first.parent);
+  assert.ok(page.cards('needsYou').every(card => !card.textContent.includes('no longer')));
+  page.now = status({needsYou: [question('q3', {project: {id: 'p2', name: 'blog'}}), question('q4')]});
+  await page.poll();
+  await page.poll();
+  assert.deepEqual(page.cards('needsYou').map(card => (card.textContent.match(/This no longer waits for you\./g) ?? []).length), [1, 1, 0, 0]);
+  assert.ok(page.cards('needsYou')[1] === second && page.cards('needsYou')[2] === third);
+  assert.deepEqual(lines(), before);
+  assert.doesNotMatch(first.textContent, /approve it/);
   assert.equal(second.querySelector('textarea').value, 'half a thought');
+  assert.deepEqual([second, third].map(card => card.elements.map(control => Boolean(control.disabled))), [[true, true], [false, false]]);
+  await page.see(true);
+  await page.see(false);
+  assert.deepEqual(page.cards('needsYou').map(card => card.children[0].textContent), ['Keep q3?', 'Keep q4?']);
 });
 
 test('data from before an answer does not take its card away', async () => {

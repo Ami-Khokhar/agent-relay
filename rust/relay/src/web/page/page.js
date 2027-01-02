@@ -63,9 +63,8 @@
   }
 
   async function answer(id, words, node, form, failure) {
-    const use = on => [...form.elements].forEach(control => { control.disabled = !on; });
     pause();
-    use(false);
+    use(form, false);
     say(failure, '');
     let reply;
     try {
@@ -74,7 +73,7 @@
       reply = {answer: {message: 'Relay did not confirm your answer. Send it again. Only the first answer counts.'}};
     }
     if (reply.status !== 200 && reply.status !== 409) {
-      use(true);
+      use(form, true);
       say(failure, reply.answer.message ?? `Relay refused the answer (${reply.status}).`);
       return reply.status === 401 ? end(reply.answer.message) : refresh();
     }
@@ -84,6 +83,19 @@
     node.classList.add('settled');
     told.focus({preventScroll: true});
     refresh();
+  }
+
+  function use(form, on) {
+    for (const control of form.elements) control.disabled = !on;
+  }
+
+  function retire(node) {
+    const form = node.querySelector('form');
+    let hint = node.querySelector('label, .next');
+    if (!hint) node.append(hint = element('p', 'next'));
+    if (form) use(form, false);
+    say(hint, 'This no longer waits for you.');
+    node.classList.add('settled');
   }
 
   function clearSettled() {
@@ -103,16 +115,17 @@
     return node;
   }
 
-  function fill(list, items, group) {
-    const before = new Map([...list.children].map(node => [contents.get(node), node]));
+  function fill(list, items, group, complete) {
+    const before = new Map([...list.children].map(node => [contents.get(node), node])), needsYou = group === 'needsYou';
     const nodes = items.map(item => {
-      const content = JSON.stringify(item), node = before.get(content) ?? describe(item, group);
+      const content = needsYou ? `${item.kind} ${item.id}` : JSON.stringify(item), node = before.get(content) ?? describe(item, group);
       contents.set(node, content);
       return node;
     });
     for (const node of before.values()) {
-      const held = node.classList.contains('settled') || node.querySelector('textarea')?.value;
-      if (!nodes.includes(node) && !held) node.remove();
+      if (nodes.includes(node) || node.classList.contains('settled')) continue;
+      if (!needsYou) node.remove();
+      else if (complete) retire(node);
     }
     let next = list.firstElementChild;
     for (const node of nodes) {
@@ -130,7 +143,7 @@
       section.hidden = false;
       section.classList.toggle('empty', !total);
       say(count, total ? String(total) : 'nothing');
-      fill(list, items.map(item => ({...item, place: place(item.project, all)})), name);
+      fill(list, items.map(item => ({...item, place: place(item.project, all)})), name, !status.unreadable);
       say(more, total > items.length ? `${total - items.length} more: ${rest}.` : '');
     }
   }
