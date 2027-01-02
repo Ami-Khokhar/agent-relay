@@ -1,127 +1,38 @@
 #[macro_use]
 mod log;
-mod release_artifact_service;
-mod release_artifact_update;
-#[allow(dead_code)]
-mod acp_client;
-mod adapter;
-mod agent_options;
-mod agent_view;
-mod artifact_delivery;
-mod artifact_tools;
+mod agents;
+mod artifacts;
 mod autostart;
 mod client;
-mod console_data;
-mod console_mutation;
-mod console_server;
-mod console_session;
-mod conversations;
-mod decision_cli;
+mod console;
 mod decisions;
-mod delivery;
 #[path = "../../development_build.rs"]
 mod development_build;
+mod devices;
 mod diagnostics;
-mod doorway_authority;
-mod doorway_dispatch;
-mod doorway_inbox;
-mod doorway_lifecycle;
-mod doorway_read;
-mod doorway_server;
-mod doorway_sync;
-mod doorway_tools;
-mod engine;
-mod events;
-mod feedback;
+mod doorway;
 mod file_lock;
-mod history_git;
 mod install;
-mod harness_setup;
-mod peer_delivery;
-mod peers;
-mod remote_tasks;
-mod http_adapter;
-mod intake_queue;
-mod journal;
-mod ledger;
 mod mcp;
-mod output_store;
-mod owner_tools;
+mod messages;
+mod page;
 mod preferences;
-mod preferences_cli;
-mod project_folders;
-mod project_participants;
 mod projects;
-mod release_activation;
-mod release_consent;
-mod release_coordinator;
-mod pressure;
-mod release_discovery;
-mod release_download;
-mod release_identity;
-mod release_manifest;
-pub(crate) mod release_metadata;
-pub(crate) mod release_verify;
-mod release_notices;
-mod release_package_operations;
-mod release_package_files;
-mod release_package_swap;
-mod release_previous;
-mod release_proof;
-mod release_schema;
-mod release_snapshot;
-mod release_status;
-mod release_transition;
-mod readiness;
+mod releases;
 mod revision;
-mod sandbox;
 mod service;
-mod service_definition;
-mod service_manager;
-mod session_capability;
-mod session_continuation;
-mod session_resume;
 mod sessions;
 mod setup;
-mod shared_requests;
-mod skills;
 mod status;
 mod stores;
-mod task_resources;
 mod tasks;
-mod team_assign;
-mod team_attempt;
-mod team_auth;
-mod team_board;
-mod team_checkpoint;
-mod team_cli;
-mod team_create;
-mod team_db;
-mod team_dispatch;
-mod team_execution;
-mod team_history;
-mod team_lifecycle;
-mod team_lead_loss;
-mod team_messages;
-mod team_prompt;
-mod team_recovery;
-mod team_resume;
-mod team_snapshot;
-mod team_tools;
-mod team_wake;
-mod team_worktree;
-#[cfg(test)]
-mod testing;
 mod teams;
+mod workflows;
 #[cfg(test)]
 mod recovery_integration_tests;
-mod update_drain;
-mod update_gate;
-mod workflow_events;
-mod workflow_run;
-mod workflow_spec;
-mod workflows;
-mod workspace;
+#[cfg(test)]
+mod testing;
+
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, io::{self, IsTerminal}};
@@ -143,12 +54,14 @@ enum Command {
         #[arg(long, help = "Print the answer as JSON on one line")]
         json: bool,
     },
+    #[command(about = "Open the page that shows the status in your browser and takes your answers")]
+    Open,
     #[command(about = "Ask the owner a question; it waits in agent-relay status until it has an answer")]
-    Ask(decision_cli::Ask),
+    Ask(decisions::cli::Ask),
     #[command(about = "Answer a question in your own words; the first answer counts")]
-    Answer(decision_cli::Answer),
+    Answer(decisions::cli::Answer),
     /// Preview, submit, poll, wait on, and save task outputs without a shell wrapper
-    Tasks(tasks::TasksCli),
+    Tasks(tasks::cli::TasksCli),
     #[command(about = "Read and handle the messages that wait for one agent or person")]
     Inbox(Inbox),
     #[command(about = "List past tasks or messages")]
@@ -161,7 +74,7 @@ enum Command {
         action: Session,
     },
     #[command(about = "Show or change how much your agents may delegate")]
-    Preferences(preferences_cli::Preferences),
+    Preferences(preferences::cli::Preferences),
     /// Report caller, daemon and worker readiness with a recovery action; never starts the relay
     Diagnose {
         #[arg(long, help = "Also check whether this agent can start")]
@@ -206,11 +119,11 @@ enum Command {
     #[command(about = "Serve the Relay tools to a coding agent over standard input and output")]
     Mcp,
     /// Send and read team messages as a worker launched by Relay
-    Team(team_cli::Team),
+    Team(teams::cli::Team),
     #[command(about = "Serve the owner's console, a page on this computer that opens with a one-use code")]
-    Console(console_server::Console),
+    Console(console::server::Console),
     #[command(about = "Decide on tasks that connected apps ask for, and manage their keys")]
-    Doorway(doorway_read::Doorway),
+    Doorway(doorway::read::Doorway),
     #[command(about = "Read past tasks or usage from the files of the relay, also when it is not running")]
     Inspect(Inspect),
 }
@@ -430,18 +343,29 @@ fn owner() -> Result<(), String> {
     }
 }
 
+fn ask_relay(method: &str, path: &str) -> Result<Value, String> {
+    let answer = client::owner_request(method, path, None, std::time::Duration::from_secs(10));
+    if let (Err(_), Ok(url)) = (&answer, client::base_url()) {
+        if client::health(&url, std::time::Duration::from_secs(2)).is_none() {
+            eprintln!("{}", client::not_running(&url));
+            std::process::exit(1)
+        }
+    }
+    answer.map_err(|e| if e.code.as_deref() == Some("not_found") { decisions::cli::OLDER_RELAY.into() } else { e.message })
+}
+
 fn release_now() -> i64 {
     // Controlled clock only in fixture-trust owner context (see
-    // release_notices); production uses the system clock.
-    release_notices::release_now()
+    // releases::notices); production uses the system clock.
+    releases::notices::release_now()
 }
 fn resolve_installation(p: &Option<std::path::PathBuf>) -> Result<String, String> {
     match p {
-        Some(path) => release_notices::installation_id(path),
-        None => release_notices::default_installation(),
+        Some(path) => releases::notices::installation_id(path),
+        None => releases::notices::default_installation(),
     }
 }
-fn updates_empty_message(list: &Value) -> &'static str {
+fn updates_empty_message(list: &Value, can_check: bool) -> &'static str {
     if list["enabled"].as_bool() == Some(false) {
         "Update checks are disabled; status is unknown."
     } else if list["approved"].is_object() {
@@ -450,6 +374,8 @@ fn updates_empty_message(list: &Value) -> &'static str {
         "No update is pending. The last update failed."
     } else if list["checkOutcome"].as_str() == Some("success") {
         "No update is pending. This installation is up to date."
+    } else if !can_check {
+        "No pending update notice."
     } else {
         "No pending update notice. Run `release updates --check` to check for updates."
     }
@@ -457,14 +383,23 @@ fn updates_empty_message(list: &Value) -> &'static str {
 fn hint_notice_eligible(enabled: bool, visible: bool, already_notified: bool) -> bool {
     enabled && visible && !already_notified
 }
+const NO_RELEASE_KEY: &str = "This build has no release key, so it cannot check for signed releases. To update, run `git pull` and `bash scripts/install-service.sh` in your checkout.";
+fn has_release_key() -> bool {
+    releases::metadata::TrustStore::from_env().is_ok_and(|trust| !trust.is_empty())
+}
 fn print_updates(list: &Value) {
-    let epoch = |v: &Value| v.as_i64().map(|n| n.to_string()).unwrap_or_else(|| "never".into());
+    let epoch = |v: &Value| v.as_i64().map_or("never".into(), install::moment);
     println!("Current version: {}", list["currentVersion"].as_str().unwrap_or("unknown"));
-    println!(
-        "Update checks: {} (last check {}, next check {})",
-        if list["enabled"].as_bool().unwrap_or(true) { "on" } else { "off" },
-        epoch(&list["lastCheckAt"]), epoch(&list["nextCheckAt"])
-    );
+    let can_check = has_release_key();
+    if can_check {
+        println!(
+            "Update checks: {} (last check {}, next check {})",
+            if list["enabled"].as_bool().unwrap_or(true) { "on" } else { "off" },
+            epoch(&list["lastCheckAt"]), epoch(&list["nextCheckAt"])
+        );
+    } else {
+        println!("{NO_RELEASE_KEY}");
+    }
     let last = &list["lastUpdate"];
     if last.is_object() {
         println!("Last update: {} {}", last["version"], last["state"]);
@@ -477,7 +412,7 @@ fn print_updates(list: &Value) {
     }
     let pending = list["pending"].as_array().cloned().unwrap_or_default();
     if pending.is_empty() {
-        println!("{}", updates_empty_message(list));
+        println!("{}", updates_empty_message(list, can_check));
         return;
     }
     for notice in &pending {
@@ -505,8 +440,8 @@ fn maybe_hint() {
     if args.get(1).is_some_and(|a| a == "team") {
         return;
     }
-    let (Ok(state), Ok(installation)) = (release_notices::owner_state_dir(), release_notices::default_installation()) else { return };
-    let Ok(list) = release_notices::list_notice(&state, &installation, revision::VERSION, release_now()) else { return };
+    let (Ok(state), Ok(installation)) = (releases::notices::owner_state_dir(), releases::notices::default_installation()) else { return };
+    let Ok(list) = releases::notices::list_notice(&state, &installation, revision::VERSION, release_now()) else { return };
     let pending = list["pending"].as_array().cloned().unwrap_or_default();
     let first = pending.iter().find(|n| {
         hint_notice_eligible(
@@ -517,11 +452,11 @@ fn maybe_hint() {
     });
     let explicit_json = args.iter().any(|a| a == "--json");
     let is_mcp = args.iter().any(|a| a == "mcp");
-    if !release_notices::should_hint(true, true, explicit_json, is_mcp, worker, first.is_some()) {
+    if !releases::notices::should_hint(true, true, explicit_json, is_mcp, worker, first.is_some()) {
         return;
     }
     let notice = first.unwrap();
-    if !matches!(release_notices::mark_notified(&state, &installation, notice["identityDigest"].as_str().unwrap_or(""), release_now()), Ok(true)) { return; }
+    if !matches!(releases::notices::mark_notified(&state, &installation, notice["identityDigest"].as_str().unwrap_or(""), release_now()), Ok(true)) { return; }
     eprintln!(
         "Update available: {} {} - run `agent-relay release updates`.",
         notice["version"].as_str().unwrap_or("unknown"),
@@ -559,9 +494,9 @@ fn check_release(
     include_prereleases: bool,
     fetch: impl FnOnce() -> Result<Value, String>,
 ) -> Result<Value, String> {
-    release_discovery::validate_installed(installed)?;
+    releases::discovery::validate_installed(installed)?;
     let releases = fetch()?;
-    release_discovery::discover(installed, include_prereleases, &releases)
+    releases::discovery::discover(installed, include_prereleases, &releases)
 }
 fn installed_or_this(installed: Option<String>) -> String {
     installed.unwrap_or_else(|| revision::VERSION.to_owned())
@@ -580,13 +515,13 @@ fn run_with(c: Cli) -> Result<(), String> {
             action: Release::Download,
         } => {
             owner()?;
-            (release_download::download()?, false)
+            (releases::download::download()?, false)
         }
         Command::Release {
             action: Release::Install { wait_seconds },
         } => {
             owner()?;
-            (release_download::install(native_wait(wait_seconds)?)?, false)
+            (releases::download::install(native_wait(wait_seconds)?)?, false)
         }
         Command::Release {
             action: Release::PrepareNative { tag, package, identity, manifest, wait_seconds },
@@ -594,34 +529,34 @@ fn run_with(c: Cli) -> Result<(), String> {
             owner()?;
             let metadata = match (identity, manifest) {
                 (Some(identity), Some(manifest)) => {
-                    let raw_identity = release_status::read(&identity, 64 * 1024)?.ok_or("identity file is missing")?;
-                    let raw_manifest = release_status::read(&manifest, 512 * 1024)?.ok_or("manifest file is missing")?;
-                    Some((release_identity::binding::parse(&raw_identity)?, raw_manifest))
+                    let raw_identity = releases::status::read(&identity, 64 * 1024)?.ok_or("identity file is missing")?;
+                    let raw_manifest = releases::status::read(&manifest, 512 * 1024)?.ok_or("manifest file is missing")?;
+                    Some((releases::binding::parse(&raw_identity)?, raw_manifest))
                 }
                 (None, None) => None,
                 _ => return Err("--identity and --manifest must be given together".into()),
             };
-            (release_package_operations::prepare_native(&tag, &package, metadata, native_wait(wait_seconds)?)?, false)
+            (releases::package_operations::prepare_native(&tag, &package, metadata, native_wait(wait_seconds)?)?, false)
         }
         Command::Release {
             action: Release::ApplyNative { transaction_id, wait_seconds },
         } => {
             owner()?;
             let deadline = native_wait(wait_seconds)?;
-            (release_package_operations::activate_native(&transaction_id, deadline)?, false)
+            (releases::package_operations::activate_native(&transaction_id, deadline)?, false)
         }
         Command::Release {
             action: Release::StatusNative,
         } => {
             owner()?;
-            (release_package_operations::status_native()?, false)
+            (releases::package_operations::status_native()?, false)
         }
         Command::Release {
             action: Release::RecoverNative { transaction_id, wait_seconds },
         } => {
             owner()?;
             let deadline = native_wait(wait_seconds)?;
-            (release_package_operations::recover_native(&transaction_id, deadline)?, false)
+            (releases::package_operations::recover_native(&transaction_id, deadline)?, false)
         }
         Command::Release {
             action:
@@ -633,7 +568,7 @@ fn run_with(c: Cli) -> Result<(), String> {
             owner()?;
             let installed = installed_or_this(installed);
             (
-                check_release(&installed, include_prereleases, release_discovery::fetch_releases)?,
+                check_release(&installed, include_prereleases, releases::discovery::fetch_releases)?,
                 false,
             )
         }
@@ -643,16 +578,16 @@ fn run_with(c: Cli) -> Result<(), String> {
             owner()?;
             let installation = resolve_installation(&installation)?;
             let installed = installed_or_this(installed);
-            let state = release_notices::owner_state_dir()?;
+            let state = releases::notices::owner_state_dir()?;
             let now = release_now();
             if check {
                 // Signed-metadata-only check: Lane A verification inside
                 // `run_signed_check` stores notices; no package bytes are
                 // fetched before consent and unsigned listings store nothing.
-                let outcome = release_notices::run_signed_check(&state, &installation, &installed, "cli", now)?;
+                let outcome = releases::notices::run_signed_check(&state, &installation, &installed, "cli", now)?;
                 match outcome["outcome"].as_str().unwrap_or("") {
                     "success" => {
-                        let mut list = release_notices::list_notice(&state, &installation, &installed, now)?;
+                        let mut list = releases::notices::list_notice(&state, &installation, &installed, now)?;
                         list["checkOutcome"] = json!("success");
                         list["releasesSeen"] = outcome["releasesSeen"].clone();
                         list["skipped"] = outcome["skipped"].clone();
@@ -671,7 +606,7 @@ fn run_with(c: Cli) -> Result<(), String> {
                         if json {
                             println!("{}", json!({"outcome":"failure","error":e}));
                         } else {
-                            println!("Update check failed: {e}");
+                            println!("Update check failed: {}", if has_release_key() { e } else { NO_RELEASE_KEY });
                         }
                     }
                     "in_progress" if json => println!("{}", json!({"outcome":"in_progress"})),
@@ -686,7 +621,7 @@ fn run_with(c: Cli) -> Result<(), String> {
                 }
                 return Ok(());
             }
-            let list = release_notices::list_notice(&state, &installation, &installed, now)?;
+            let list = releases::notices::list_notice(&state, &installation, &installed, now)?;
             if json {
                 println!("{}", serde_json::to_string(&list).unwrap_or_default());
             } else {
@@ -699,12 +634,12 @@ fn run_with(c: Cli) -> Result<(), String> {
         } => {
             owner()?;
             let installation = resolve_installation(&installation)?;
-            let state = release_notices::owner_state_dir()?;
+            let state = releases::notices::owner_state_dir()?;
             let now = release_now();
             let updated = match action.as_str() {
-                "snooze" => release_notices::snooze(&state, &installation, &identity_digest, now, release_notices::Surface::Cli)?,
-                "skip" => release_notices::skip_version(&state, &installation, &identity_digest, now, release_notices::Surface::Cli)?,
-                _ => release_notices::cancel_release(&state, &installation, &identity_digest, now, release_notices::Surface::Cli)?,
+                "snooze" => releases::notices::snooze(&state, &installation, &identity_digest, now, releases::notices::Surface::Cli)?,
+                "skip" => releases::notices::skip_version(&state, &installation, &identity_digest, now, releases::notices::Surface::Cli)?,
+                _ => releases::notices::cancel_release(&state, &installation, &identity_digest, now, releases::notices::Surface::Cli)?,
             };
             println!("Release {}: state={}", updated["version"], updated["state"]);
             return Ok(());
@@ -714,20 +649,20 @@ fn run_with(c: Cli) -> Result<(), String> {
         } => {
             owner()?;
             let installation = resolve_installation(&installation)?;
-            let state = release_notices::owner_state_dir()?;
+            let state = releases::notices::owner_state_dir()?;
             let now = release_now();
             let digest = match identity_digest {
                 Some(d) => d,
                 None => {
-                    let list = release_notices::list_notice(&state, &installation, revision::VERSION, now)?;
+                    let list = releases::notices::list_notice(&state, &installation, revision::VERSION, now)?;
                     let first = list["pending"].as_array().and_then(|p| p.first())
                         .and_then(|n| n["identityDigest"].as_str().map(str::to_owned));
                     first.ok_or("no pending release to approve; run `release updates` first")?
                 }
             };
-            release_notices::require_newer(&state, &installation, &digest, revision::VERSION)?;
-            let cand = release_notices::pending_candidate(&state, &installation, &digest)?;
-            let approval = release_consent::approve_release(&state, &installation, &cand, now)?;
+            releases::notices::require_newer(&state, &installation, &digest, revision::VERSION)?;
+            let cand = releases::notices::pending_candidate(&state, &installation, &digest)?;
+            let approval = releases::consent::approve_release(&state, &installation, &cand, now)?;
             println!("Consent recorded for {} ({}). Nothing was installed.", approval.version, approval.identity_digest);
             return Ok(());
         }
@@ -736,7 +671,7 @@ fn run_with(c: Cli) -> Result<(), String> {
         } => {
             owner()?;
             let installation = resolve_installation(&installation)?;
-            release_notices::set_enabled(&release_notices::owner_state_dir()?, &installation, true, release_now(), None)?;
+            releases::notices::set_enabled(&releases::notices::owner_state_dir()?, &installation, true, release_now(), None)?;
             println!("Update checks enabled.");
             return Ok(());
         }
@@ -745,7 +680,7 @@ fn run_with(c: Cli) -> Result<(), String> {
         } => {
             owner()?;
             let installation = resolve_installation(&installation)?;
-            release_notices::set_enabled(&release_notices::owner_state_dir()?, &installation, false, release_now(), None)?;
+            releases::notices::set_enabled(&releases::notices::owner_state_dir()?, &installation, false, release_now(), None)?;
             println!("Update checks disabled.");
             return Ok(());
         }
@@ -895,35 +830,33 @@ fn run_with(c: Cli) -> Result<(), String> {
         }
         Command::Console(args) => {
             owner()?;
-            console_server::serve(args)?;
+            console::server::serve(args)?;
             return Ok(());
         }
         Command::Doorway(args) => {
             owner()?;
-            match doorway_read::run(args)? {
+            match doorway::read::run(args)? {
                 Some(value) => (value, true),
                 None => return Ok(()),
             }
         }
         Command::Ask(ask) => return ask.run(),
         Command::Answer(answer) => return answer.run(),
+        Command::Open => {
+            owner()?;
+            let issued = ask_relay("POST", page::CODES_PATH)?;
+            return page::open(issued["code"].as_str().ok_or(decisions::cli::OLDER_RELAY)?);
+        }
         Command::Status { project, since, json } => {
-            if decision_cli::in_a_worker() {
-                return decision_cli::status(project.is_some() || since != status::WINDOW, json);
+            if decisions::cli::in_a_worker() {
+                return decisions::cli::status(project.is_some() || since != status::WINDOW, json);
             }
             owner()?;
             let mut query = BTreeMap::from([("since".to_owned(), since.clone())]);
             query.extend(project.map(|project| ("project".to_owned(), project)));
-            let answer = client::request("GET", &path("/v1/status", &query), None);
-            if let (Err(_), Ok(url)) = (&answer, client::base_url()) {
-                if client::health(&url, std::time::Duration::from_secs(2)).is_none() {
-                    eprintln!("Relay is not running at {}.\nStart it with `agent-relay serve`, or see why with `agent-relay diagnose`.", url.as_str().trim_end_matches('/'));
-                    std::process::exit(1)
-                }
-            }
-            let answer = answer?;
+            let answer = ask_relay("GET", &path("/v1/status", &query))?;
             if answer["needsYou"].is_null() {
-                return Err("the running Relay is older than this command; restart it".into());
+                return Err(decisions::cli::OLDER_RELAY.into());
             }
             if !json {
                 print!("{}", status::render(&answer, &since));
@@ -942,17 +875,17 @@ fn run_with(c: Cli) -> Result<(), String> {
             return Ok(());
         }
         Command::Preferences(p) => {
-            preferences_cli::run(p)?;
+            preferences::cli::run(p)?;
             return Ok(());
         }
         Command::Tasks(t) => {
-            tasks::run_cli(t)?;
+            tasks::cli::run_cli(t)?;
             return Ok(());
         }
         Command::Setup { install_skill, configure } => {
             owner()?;
             if configure {
-                harness_setup::run()?;
+                agents::harness_setup::run()?;
             } else {
                 setup::run(install_skill)?;
             }
@@ -996,7 +929,7 @@ fn run_with(c: Cli) -> Result<(), String> {
             if let Some(c) = a.cursor {
                 m.insert("cursor".into(), c);
             }
-            (ledger::query(&a.kind, &m)?, !a.filters.json)
+            (tasks::ledger::query(&a.kind, &m)?, !a.filters.json)
         }
     };
     print_value(&value, pretty);
@@ -1093,11 +1026,12 @@ mod release_command_tests {
     #[test]
     fn empty_updates_only_claim_up_to_date_after_successful_enabled_check() {
         let base = json!({"enabled": true, "pending": [], "approved": null});
-        assert!(updates_empty_message(&base).contains("Run `release updates --check`"));
-        assert!(updates_empty_message(&json!({"enabled": false, "pending": []})).contains("disabled"));
-        assert!(updates_empty_message(&json!({"enabled": true, "pending": [], "checkOutcome": "failure"})).contains("Run `release updates --check`"));
-        assert!(updates_empty_message(&json!({"enabled": true, "pending": [], "checkOutcome": "success"})).contains("up to date"));
-        assert!(updates_empty_message(&json!({"enabled": true, "pending": [], "approved": {"version":"1.2.0"}})).contains("approved"));
+        assert!(updates_empty_message(&base, true).contains("Run `release updates --check`"));
+        assert_eq!(updates_empty_message(&base, false), "No pending update notice.");
+        assert!(updates_empty_message(&json!({"enabled": false, "pending": []}), true).contains("disabled"));
+        assert!(updates_empty_message(&json!({"enabled": true, "pending": [], "checkOutcome": "failure"}), true).contains("Run `release updates --check`"));
+        assert!(updates_empty_message(&json!({"enabled": true, "pending": [], "checkOutcome": "success"}), true).contains("up to date"));
+        assert!(updates_empty_message(&json!({"enabled": true, "pending": [], "approved": {"version":"1.2.0"}}), true).contains("approved"));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::{decisions, engine::Engine};
+use crate::{decisions, tasks::engine::Engine};
 use chrono::{DateTime, Duration, Local, SecondsFormat, Utc};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -172,18 +172,18 @@ fn teams(state: &Path, since: DateTime<Utc>) -> rusqlite::Result<Teams> {
     if !path.exists() {
         return Ok(Teams::default());
     }
-    let db = crate::team_db::open_read(path)?;
+    let db = crate::teams::db::open_read(path)?;
     db.busy_timeout(std::time::Duration::from_secs(1))?;
     db.execute_batch("BEGIN; SELECT 1 FROM sqlite_master")?;
     let has = |table| crate::projects::table_exists(&db, table);
     let since = since.timestamp() as f64;
     let mut found = Teams::default();
     found.names = crate::projects::names(&db)?;
-    let projects = crate::project_folders::run_projects(&db)?;
+    let projects = crate::projects::folders::run_projects(&db)?;
 
     found.waiting = questions(&db, "q.answer_event_id IS NULL", [])?;
     for question in &mut found.waiting {
-        question["next"] = json!(format!("agent-relay answer {} \"...\"", question["id"].as_str().unwrap_or("")));
+        question["next"] = json!(format!("agent-relay answer {} \"...\", or tell your agent (settle_decision)", question["id"].as_str().unwrap_or("")));
     }
     found.decided = questions(&db, "a.created>=?1", [since])?;
     let mut waiting = Vec::new();

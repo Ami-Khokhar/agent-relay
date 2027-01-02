@@ -1,0 +1,550 @@
+use crate::tasks::engine::{Engine, TeamContext};
+use rusqlite::params;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+pub(crate) fn persist(
+    state: &Path,
+    run: &str,
+    attempt: &str,
+    task: Option<&str>,
+    status: &str,
+    result: Option<&Value>,
+) -> Result<(), String> {
+    persist_with_timeout(
+        state,
+        run,
+        attempt,
+        task,
+        status,
+        result,
+        Duration::from_secs(10),
+    )
+}
+pub(crate) fn persist_with_timeout(
+    state: &Path,
+    run: &str,
+    attempt: &str,
+    task: Option<&str>,
+    status: &str,
+    result: Option<&Value>,
+    timeout: Duration,
+) -> Result<(), String> {
+    persist_with_generation(state, run, attempt, None, task, status, result, timeout)
+}
+
+/// Atomic compare-and-set commit for an attempt outcome. The UPDATE only
+/// lands while the attempt is still authorized: not superseded, and (when a
+/// generation is supplied) still at that authorization generation. A late
+/// result from a superseded attempt therefore changes zero rows and emits
+/// no event, inside the same IMMEDIATE transaction as the successor check.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn persist_with_generation(
+    state: &Path,
+    run: &str,
+    attempt: &str,
+    generation: Option<i64>,
+    task: Option<&str>,
+    status: &str,
+    result: Option<&Value>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut db =
+        crate::teams::db::open_write(state.join(crate::stores::TEAMS)).map_err(|e| e.to_string())?;
+    db.busy_timeout(timeout).map_err(|e| e.to_string())?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    let serialized = result.map(|v| {
+        let s = v.to_string();
+        if s.len() <= 32768 {
+            s
+        } else {
+            json!({"truncated":true,"message":"Result exceeded 32 KiB"}).to_string()
+        }
+    });
+    let outcome = crate::teams::db::outcome_for_status(status);
+    let changed = tx.execute("UPDATE attempts SET task_id=COALESCE(?1,task_id),status=?2,result=?3,updated=?4,outcome=?7 WHERE id=?5 AND run_id=?6 AND superseded_at IS NULL AND (?8 IS NULL OR authorization_generation=?8) AND NOT EXISTS(SELECT 1 FROM attempts succ WHERE succ.replaces_attempt_id=attempts.id) AND status IN ('preparing','queued','running','submission_unknown') AND NOT (status='running' AND ?2='queued') AND (status != ?2 OR (task_id IS NULL AND ?1 IS NOT NULL))", params![task,status,serialized,now,attempt,run,outcome,generation]).map_err(|e| e.to_string())?;
+    if changed == 0 {
+        tx.commit().map_err(|e| e.to_string())?;
+        ensure_offer_for_settled_attempt(state, run, attempt, now);
+        return Ok(());
+    }
+    let (assignment, request, actual_task): (String, String, Option<String>) = tx
+        .query_row(
+            "SELECT assignment_id,request_id,task_id FROM attempts WHERE id=? AND run_id=?",
+            params![attempt, run],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    let event = json!({"attemptId":attempt,"assignmentId":assignment,"requestId":request,"status":status,"taskId":actual_task}).to_string();
+    tx.execute(
+        "INSERT INTO events(id,run_id,kind,actor,body,created) VALUES(?,?,'attempt','relay',?,?)",
+        params![uuid::Uuid::new_v4().to_string(), run, event, now],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute("UPDATE runs SET updated=? WHERE id=?", params![now, run])
+        .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    let trigger = match status {
+        "completed" => "completed",
+        "failed" => "failed",
+        "cancelled" => "cancelled",
+        "timed_out" | "interrupted" | "submission_unknown" => "uncertain",
+        _ => "",
+    };
+    if !trigger.is_empty() {
+        let mut extra = json!({});
+        if let Some(result) = result {
+            for key in ["outputObjectId", "resourceRefs"] {
+                if let Some(value) = result.get(key) {
+                    extra[key] = value.clone();
+                }
+            }
+        }
+        let _ = crate::teams::checkpoint::capture_event(
+            state, run, &assignment, Some(attempt), trigger, now, &extra,
+        );
+    }
+    // #895 recovery hook: after the terminal commit above (this attempt's
+    // transaction is already committed, so recording the offer cannot
+    // deadlock or recurse into this CAS). Completed and CAS-rejected
+    // outcomes never reach here as fresh terminal commits to hook.
+    if ["failed", "cancelled", "timed_out", "submission_unknown", "interrupted"].contains(&status) {
+        crate::teams::recovery::on_attempt_settled(state, run, &assignment, attempt, status, now);
+    }
+    Ok(())
+}
+fn ensure_offer_for_settled_attempt(state: &Path, run: &str, attempt: &str, now: f64) {
+    let Ok(db) = crate::teams::db::open_read(state.join(crate::stores::TEAMS)) else { return };
+    let row: Option<(String, String, Option<f64>)> = db.query_row(
+        "SELECT assignment_id,status,superseded_at FROM attempts WHERE id=? AND run_id=?",
+        params![attempt, run],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).ok();
+    let Some((assignment, status, superseded)) = row else { return };
+    if superseded.is_some() { return; }
+    let successor: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attempts WHERE replaces_attempt_id=?)",
+        [attempt],
+        |r| r.get(0),
+    ).unwrap_or(true);
+    if successor { return; }
+    crate::teams::recovery::on_attempt_settled(state, run, &assignment, attempt, &status, now);
+}
+fn record_provenance(state: &Path, run: &str, assignment: &str, revision: i64, after_seq: i64) -> Result<(), String> {
+    let mut db = crate::teams::db::open_write(state.join(crate::stores::TEAMS)).map_err(|e| e.to_string())?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM dispatch_provenance WHERE run_id=? AND assignment_id=? AND assignment_revision=?)",
+            params![run, assignment, revision],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !exists {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        tx.execute(
+            "INSERT INTO dispatch_provenance(run_id,assignment_id,assignment_revision,after_seq,created) VALUES(?,?,?,?,?)",
+            params![run, assignment, revision, after_seq, now],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+fn snapshot(state: &Path, run: &str) -> Result<Value, String> {
+    let db = crate::teams::db::open_read(state.join(crate::stores::TEAMS)).map_err(|e| e.to_string())?;
+    crate::teams::snapshot(&db, run, true)?.ok_or_else(|| "run not found".to_owned())
+}
+
+fn rollback(
+    state: &Path,
+    run: &str,
+    assignment: &str,
+    id: &str,
+    revision: i64,
+    resume: &crate::teams::attempt::Resume<'_>,
+) -> Result<(), (u16, Value)> {
+    match crate::teams::attempt::abort_resume(state, run, assignment, id, revision, resume) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err((
+            500,
+            json!({"error":"resume_rollback_incomplete","message":"Resume changed during admission; inspect the attempt before retrying"}),
+        )),
+        Err(e) => Err((
+            500,
+            json!({"error":"resume_rollback_incomplete","message":e}),
+        )),
+    }
+}
+
+fn record_submission_unknown(
+    state: &Path,
+    run: &str,
+    id: &str,
+    task_id: Option<&str>,
+    task: &Value,
+) -> (u16, Value) {
+    if let Err(e) = persist(state, run, id, task_id, "submission_unknown", Some(task)) {
+        return (500, json!({"error":"submission_unknown","message":e}));
+    }
+    (
+        502,
+        json!({"error":"submission_unknown","message":"Task submission returned an unexpected response"}),
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SubmissionResponse {
+    Accepted,
+    Unknown,
+    Refused,
+}
+
+fn classify_submission(code: u16, task_id: Option<&str>) -> SubmissionResponse {
+    if (code == 200 || code == 202) && task_id.is_some() {
+        SubmissionResponse::Accepted
+    } else if task_id.is_some() || code < 400 {
+        SubmissionResponse::Unknown
+    } else {
+        SubmissionResponse::Refused
+    }
+}
+pub fn dispatch(
+    engine: &Arc<Engine>,
+    state: &Path,
+    registry: &[Value],
+    run: &str,
+    body: &Value,
+) -> (u16, Value) {
+    dispatch_inner(engine, state, registry, run, body, None)
+}
+
+pub fn dispatch_inner(
+    engine: &Arc<Engine>,
+    state: &Path,
+    registry: &[Value],
+    run: &str,
+    body: &Value,
+    resume: Option<&crate::teams::attempt::Resume<'_>>,
+) -> (u16, Value) {
+    if !body.is_object() {
+        return (400, json!({"error":"invalid_request"}));
+    }
+    // Stale/cancelled/unavailable lead and expired parent authority refuse
+    // new dispatch before any attempt is prepared (#882).
+    let lead_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    if let Err(response) = crate::teams::lead_loss::check_dispatch_allowed(state, run, body, lead_now) {
+        return response;
+    }
+    let Some(assignment) = body
+        .get("assignmentId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return (400, json!({"error":"invalid_assignment_id"}));
+    };
+    let generated = uuid::Uuid::new_v4().to_string();
+    let request = match body.get("requestId") {
+        None => generated.as_str(),
+        Some(Value::String(s)) if !s.trim().is_empty() => s.as_str(),
+        _ => return (400, json!({"error":"invalid_request_id"})),
+    };
+    let source = match body.get("sourceRepo") {
+        None => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        _ => return (400, json!({"error":"invalid_request"})),
+    };
+    let base = match body.get("baseCommit") {
+        None => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        _ => return (400, json!({"error":"invalid_request"})),
+    };
+    let after_seq = snapshot(state, run)
+        .ok()
+        .and_then(|view| {
+            view["events"]
+                .as_array()
+                .and_then(|events| events.iter().filter_map(|e| e["seq"].as_i64()).max())
+        })
+        .unwrap_or(0);
+    let prepared = if resume.is_some() {
+        crate::teams::attempt::prepare_inner(
+            state, run, assignment, request, registry, source, base, resume,
+        )
+    } else {
+        crate::teams::attempt::prepare(state, run, assignment, request, registry, source, base)
+    };
+    let (attempt, new) = match prepared {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if !new {
+        return (200, json!({"attempt":attempt}));
+    }
+    submit_prepared(engine, state, registry, run, assignment, request, attempt, resume, after_seq)
+}
+
+pub fn submit_prepared(engine: &Arc<Engine>, state: &Path, registry: &[Value], run: &str, assignment: &str, request: &str, attempt: Value, resume: Option<&crate::teams::attempt::Resume<'_>>, after_seq: i64) -> (u16, Value) {
+    let Some(id) = attempt["id"].as_str() else {
+        return (
+            500,
+            json!({"error":"internal_error","message":"Attempt ID missing"}),
+        );
+    };
+    let fail = |status: u16, error: &str, message: &str| {
+        let result = json!({"error":error,"message":message});
+        if let Err(e) = persist(state, run, id, None, "failed", Some(&result)) {
+            return (500, json!({"error":"internal_error","message":e}));
+        }
+        if let Some(resume) = resume {
+            if let Err(response) = rollback(
+                state,
+                run,
+                assignment,
+                id,
+                attempt["assignment_revision"].as_i64().unwrap_or(0),
+                resume,
+            ) {
+                return response;
+            }
+        }
+        (status, result)
+    };
+    let view = match snapshot(state, run) {
+        Ok(v) => v,
+        Err(_) => return fail(500, "internal_error", "Could not read prepared assignment"),
+    };
+    let Some(a) = view["assignments"]
+        .as_array()
+        .and_then(|v| v.iter().find(|a| a["id"] == assignment))
+    else {
+        return fail(
+            409,
+            "assignment_changed",
+            "Assignment missing after preparation",
+        );
+    };
+    if a["revision"] != attempt["assignment_revision"] || a["purpose"] != attempt["purpose"] {
+        return fail(
+            409,
+            "assignment_changed",
+            "Assignment changed after preparation",
+        );
+    }
+    let Some(participant) = attempt["worker"].as_str().or_else(|| a["participant_id"].as_str()) else {
+        return fail(500, "internal_error", "Assignment participant missing");
+    };
+    let Some(p) = view["participants"]
+        .as_array()
+        .and_then(|v| v.iter().find(|p| p["id"] == participant))
+    else {
+        return fail(
+            500,
+            "internal_error",
+            "Participant missing after preparation",
+        );
+    };
+    let hash = Sha256::digest(format!("{run}\0{request}").as_bytes());
+    let request_id = format!("team:{hash:x}");
+    let (worktree, source_repo) =
+        if ["prototype", "implementation"].contains(&attempt["purpose"].as_str().unwrap_or("")) {
+            let provenance = view["provenance"].as_array().and_then(|entries| {
+                entries.iter().find(|v| {
+                    v["assignment_id"] == assignment
+                        && v["assignment_revision"] == attempt["assignment_revision"]
+                })
+            });
+            let tree = provenance
+                .and_then(|v| v["worktree"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            match tree {
+                Some(tree) if tree.is_absolute() && tree.is_dir() => {
+                    let source = provenance
+                        .and_then(|v| v["source_repo"].as_str())
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_absolute())
+                        .and_then(|p| std::fs::canonicalize(p).ok())
+                        .filter(|p| p.is_dir() && p.to_str().is_some());
+                    match source {
+                        Some(source) => (Some(tree), Some(source)),
+                        None => {
+                            return fail(
+                                409,
+                                "worktree_required",
+                                "Prepared source repository is missing or invalid",
+                            )
+                        }
+                    }
+                }
+                _ => return fail(409, "worktree_required", "Prepared worktree is missing"),
+            }
+        } else {
+            (None, None)
+        };
+    let read_only = ["research", "review"].contains(&attempt["purpose"].as_str().unwrap_or(""));
+    let mut request = json!({"agentId":p["agentId"],"input":attempt["prompt"],"requestId":request_id,"sessionId":run});
+    if read_only {
+        request["readOnly"] = json!(true);
+    }
+    // Preparation refused a role this agent cannot take; this only fetches the instructions.
+    let role = registry
+        .iter()
+        .find(|a| a["id"] == p["agentId"])
+        .and_then(|a| crate::teams::create::role_for(a, p["role"].as_str().unwrap_or(""), true).ok())
+        .flatten();
+    let (code, task) = engine.submit_team(
+        request,
+        TeamContext {
+            run,
+            participant,
+            assignment,
+            attempt: id,
+            cwd: worktree.as_deref(),
+            source_repo: source_repo.as_deref(),
+            role,
+        },
+    );
+    let task_id = task["id"].as_str();
+    match classify_submission(code, task_id) {
+        SubmissionResponse::Accepted => {}
+        SubmissionResponse::Unknown => {
+            return record_submission_unknown(state, run, id, task_id, &task);
+        }
+        SubmissionResponse::Refused => {
+            if let Err(e) = persist(state, run, id, None, "failed", Some(&task)) {
+                return (500, json!({"error":"team_persistence_error","message":e}));
+            }
+            if let Some(resume) = resume {
+                if let Err(response) = rollback(
+                    state,
+                    run,
+                    assignment,
+                    id,
+                    attempt["assignment_revision"].as_i64().unwrap_or(0),
+                    resume,
+                ) {
+                    return response;
+                }
+            }
+            return (code, task);
+        }
+    }
+    if let Err(e) = engine.flush_team(id) {
+        return (500, json!({"error":"team_persistence_error","message":e}));
+    }
+    if let Err(e) = record_provenance(state, run, assignment, attempt["assignment_revision"].as_i64().unwrap_or(1), after_seq) {
+        return (500, json!({"error":"team_persistence_error","message":e}));
+    }
+    match snapshot(state, run) {
+        Ok(v) => (
+            202,
+            json!({"attempt":v["attempts"].as_array().and_then(|items| items.iter().find(|a| a["id"] == id)).cloned().unwrap_or(attempt)}),
+        ),
+        Err(e) => (500, json!({"error":"internal_error","message":e})),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn state() -> (PathBuf, Connection) {
+        let dir = crate::testing::temp_dir().join(format!("team-dispatch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = Connection::open(dir.join("teams.sqlite3")).unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch("INSERT INTO runs VALUES('run','objective','lead','build',NULL,1,0,'{}',0,0,NULL); INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated) VALUES('attempt','run','assignment',1,'request','prompt','research','preparing',0,0);").unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    fn ambiguous_submission_responses_remain_unknown() {
+        for (code, task_id, response) in [
+            (200, None, json!({"message":"unexpected success body"})),
+            (
+                409,
+                Some("task-1"),
+                json!({"id":"task-1","error":"unexpected refusal"}),
+            ),
+        ] {
+            let (dir, db) = state();
+            assert_eq!(
+                classify_submission(code, task_id),
+                SubmissionResponse::Unknown
+            );
+            let result = record_submission_unknown(&dir, "run", "attempt", task_id, &response);
+            assert_eq!(result.0, 502);
+            let (status, actual_task, stored_result): (String, Option<String>, String) = db
+                .query_row(
+                    "SELECT status,task_id,result FROM attempts WHERE id='attempt'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(status, "submission_unknown");
+            assert_eq!(actual_task.as_deref(), task_id);
+            assert_eq!(
+                serde_json::from_str::<Value>(&stored_result).unwrap(),
+                response
+            );
+            drop(db);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn terminal_persist_records_offer_once_completed_and_cas_reject_do_not() {
+        let (dir, db) = state();
+        // Terminal failure commit records one offer and one notice.
+        persist(&dir, "run", "attempt", None, "failed", Some(&json!({"output":"x"}))).unwrap();
+        let offer: Value = db.query_row("SELECT state,failure_reason FROM team_recovery_offers WHERE attempt_id='attempt'", [], |r| Ok(json!({"state":r.get::<_,String>(0)?,"failureReason":r.get::<_,String>(1)?}))).unwrap();
+        assert_eq!(offer["state"], "needs_owner");
+        assert_eq!(offer["failureReason"], "confirmed_failure");
+        let notices: i64 = db.query_row("SELECT count(*) FROM team_recovery_notices WHERE attempt_id='attempt'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notices, 1);
+        // Re-persisting the settled attempt changes nothing and hooks nothing.
+        persist(&dir, "run", "attempt", None, "failed", Some(&json!({"output":"y"}))).unwrap();
+        let notices: i64 = db.query_row("SELECT count(*) FROM team_recovery_notices WHERE attempt_id='attempt'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notices, 1);
+        // Completed commits record no offer.
+        db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated) VALUES('done','run','assignment',1,'request-done','prompt','research','preparing',0,0)", []).unwrap();
+        persist(&dir, "run", "done", None, "completed", Some(&json!({"output":"ok"}))).unwrap();
+        let done_offers: i64 = db.query_row("SELECT count(*) FROM team_recovery_offers WHERE attempt_id='done'", [], |r| r.get(0)).unwrap();
+        assert_eq!(done_offers, 0);
+        // A CAS-rejected late write (successor already exists) hooks nothing.
+        db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated) VALUES('old','run','assignment',1,'request-old','prompt','research','preparing',0,0)", []).unwrap();
+        db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated,replaces_attempt_id) VALUES('succ','run','assignment',1,'request-succ','prompt','research','preparing',0,0,'old')", []).unwrap();
+        persist(&dir, "run", "old", None, "failed", Some(&json!({"output":"late"}))).unwrap();
+        let old_offers: i64 = db.query_row("SELECT count(*) FROM team_recovery_offers WHERE attempt_id='old'", [], |r| r.get(0)).unwrap();
+        assert_eq!(old_offers, 0);
+        // A retry after a missed hook recreates the offer for an already-failed attempt.
+        persist(&dir, "run", "attempt", None, "failed", Some(&json!({"output":"retry"}))).unwrap();
+        db.execute("DELETE FROM team_recovery_notices WHERE attempt_id='attempt'", []).unwrap();
+        db.execute("DELETE FROM team_recovery_offers WHERE attempt_id='attempt'", []).unwrap();
+        persist(&dir, "run", "attempt", None, "failed", Some(&json!({"output":"retry"}))).unwrap();
+        let restored: i64 = db.query_row("SELECT count(*) FROM team_recovery_offers WHERE attempt_id='attempt'", [], |r| r.get(0)).unwrap();
+        assert_eq!(restored, 1, "persist retry must restore a missing offer");
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

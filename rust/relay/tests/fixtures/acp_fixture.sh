@@ -1,5 +1,5 @@
 #!/bin/sh
-# Deterministic ACP child fixture for rust/relay/src/acp_client.rs tests.
+# Deterministic ACP child fixture for rust/relay/src/sessions/acp_client.rs tests.
 # Usage: /bin/sh acp_fixture.sh <pid-file> <mode>
 # Writes its PID and the initialize request to files, then answers according
 # to <mode>. Every mode waits for stdin EOF or the parent's kill.

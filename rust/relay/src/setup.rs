@@ -29,19 +29,20 @@ fn create(path: &Path, text: &str, mode: u32) -> Result<bool, String> {
 }
 
 pub(crate) fn registry(home: &Path) -> Result<bool, String> {
-    if let Ok(path) = crate::service::registry_path() {
+    let found = crate::service::registry_path();
+    if let Some(path) = found.as_ref().ok().filter(|path| path.exists()) {
         let named = crate::client::env_first(&["AGENT_RELAY_AGENTS_FILE", "A2A_AGENTS_FILE"]);
         let how = named.map_or("present", |_| "named by the environment");
         println!("registry {how}: {}", path.display());
         return Ok(false);
     }
-    let folder = home.join(".config/agent-relay");
+    let path = found.unwrap_or_else(|_| home.join(".config/agent-relay/agents.json"));
+    let folder = path.parent().unwrap_or(home);
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&folder)
-        .map_err(|e| failed(&folder, e))?;
-    let path = folder.join("agents.json");
+        .create(folder)
+        .map_err(|e| failed(folder, e))?;
     let created = create(&path, EXAMPLE, 0o600)?;
     if created {
         println!(
@@ -113,7 +114,7 @@ fn skill(home: &Path) -> Result<bool, String> {
             println!("left {}: it is not a folder", folder.display());
             continue;
         }
-        for (name, text) in crate::skills::FILES {
+        for (name, text) in crate::mcp::skills::FILES {
             let path = folder.join(name);
             let parent = path.parent().unwrap_or(&folder);
             std::fs::create_dir_all(parent).map_err(|e| failed(parent, e))?;
@@ -148,6 +149,7 @@ Register the MCP server (the relay starts on demand):
     [mcp_servers.agent-relay]
     command = {exe}
     args = ["mcp"]
+    env_vars = ["AGENT_RELAY_URL", "AGENT_RELAY_WORKER_TOKEN", "AGENT_RELAY_PARENT_TASK_ID", "AGENT_RELAY_TEAM_TOKEN"]
     env = {{ A2A_RELAY_URL = "{url}" }}
   OpenCode (opencode.json):
     {{ "mcp": {{ "agent-relay": {{ "type": "local", "command": [{exe}, "mcp"],

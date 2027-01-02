@@ -1,11 +1,11 @@
 //! A dispatched shell worker without MCP uses the freshly built team CLI.
 mod ending;
+mod ports;
 
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
-    net::TcpListener,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -131,11 +131,7 @@ impl Relay {
         agents.push(json!({"id":"quick","type":"command","command":"/bin/echo","cwd":root,
             "readOnly":{"args":["--read-only"]}}));
         fs::write(root.join("agents.json"), json!({"agents":agents}).to_string()).unwrap();
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = ports::free_port();
         let mut relay = Self {
             child: Self::serve(&root, port),
             root,
@@ -340,6 +336,11 @@ impl Relay {
         event(&self.view(team), question)["id"].as_str().unwrap().to_owned()
     }
 
+    fn ask_owner(&self, team: &str, question: &str) -> String {
+        let asked = self.ok("POST", "/v1/decisions", Some(json!({"question":question,"teamId":team})));
+        asked["decision"]["id"].as_str().unwrap().to_owned()
+    }
+
     fn ready(&self, worker: &str) -> Value {
         let path = self.root.join(worker).join("ready.json");
         wait_for(|| path.exists(), &format!("{worker} worker"));
@@ -439,10 +440,8 @@ const EXACT: &str = "\n  Linux only:\n\t- naïve ✓  \n\n";
 fn an_answer_reaches_the_inbox_of_the_lead_that_asked_in_its_exact_words() {
     let relay = Relay::start();
     let (team, _) = relay.create_team("quick");
-    let questions = format!("/v1/teams/{team}/questions");
-    relay.ok("POST", &questions, Some(json!({"question":"Which platform?"})));
-    let question = event(&relay.view(&team), "Which platform?")["id"].clone();
-    let answer = format!("{questions}/{}", question.as_str().unwrap());
+    let question = json!(relay.ask_owner(&team, "Which platform?"));
+    let answer = format!("/v1/decisions/{}/answer", question.as_str().unwrap());
     assert_eq!(relay.api("POST", &answer, OWNER, Some(json!({"answer":" \n"}))).0, 400);
     relay.ok("POST", &answer, Some(json!({"answer":EXACT})));
 
@@ -463,44 +462,33 @@ fn only_an_answer_passes_the_time_limit_and_the_close() {
     let relay = Relay::start();
     let (team, assignment) = relay.create_team("quick");
     let base = format!("/v1/teams/{team}");
-    for question in ["Which platform?", "Which version?"] {
-        relay.ok("POST", &format!("{base}/questions"), Some(json!({"question":question})));
-    }
-    let question = event(&relay.view(&team), "Which platform?")["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let question = relay.ask_owner(&team, "Which platform?");
+    let open = relay.ask_owner(&team, "Which version?");
     let worker = relay.credential(&team, "worker");
     let request = relay.ask(&team, &worker, "lead", "Is this enough?");
     relay.a_day_passes(&team);
     relay.ok(
         "POST",
-        &format!("{base}/questions/{question}"),
+        &format!("/v1/decisions/{question}/answer"),
         Some(json!({"answer":"Linux"})),
     );
     assert_eq!(relay.unread(&team, OWNER).last().unwrap()["body"], "Linux");
 
-    for (action, body) in [
-        ("messages", json!({"recipientId":"worker","body":"One more thing"})),
-        ("messages", json!({"recipientId":"worker","body":"More","replyTo":request,"kind":"request"})),
-        ("messages", json!({"recipientId":"worker","body":"More","replyTo":request,"requestKind":"question"})),
-        ("assignments", json!({"participantId":"peer","assignment":"More","purpose":"research"})),
-        ("dispatch", json!({"assignmentId":assignment,"requestId":"late"})),
-        ("questions", json!({"question":"Another one?"})),
-        ("summary", json!({"summary":"Late"})),
+    for (path, body) in [
+        (format!("{base}/messages"), json!({"recipientId":"worker","body":"One more thing"})),
+        (format!("{base}/messages"), json!({"recipientId":"worker","body":"More","replyTo":request,"kind":"request"})),
+        (format!("{base}/messages"), json!({"recipientId":"worker","body":"More","replyTo":request,"requestKind":"question"})),
+        (format!("{base}/assignments"), json!({"participantId":"peer","assignment":"More","purpose":"research"})),
+        (format!("{base}/dispatch"), json!({"assignmentId":assignment,"requestId":"late"})),
+        ("/v1/decisions".into(), json!({"question":"Another one?","teamId":team})),
+        (format!("{base}/summary"), json!({"summary":"Late"})),
     ] {
-        let (status, refused) =
-            relay.api("POST", &format!("{base}/{action}"), OWNER, Some(body));
-        assert_eq!((status, &refused["error"]), (409, &json!("time_limit")), "{action}");
+        let (status, refused) = relay.api("POST", &path, OWNER, Some(body));
+        assert_eq!((status, &refused["error"]), (409, &json!("time_limit")), "{path}");
     }
 
-    let open = event(&relay.view(&team), "Which version?")["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let answer = format!("{base}/questions/{open}");
     relay.ok("POST", &format!("{base}/close"), Some(json!({})));
-    relay.ok("POST", &answer, Some(json!({"answer":"2"})));
+    relay.ok("POST", &format!("/v1/decisions/{open}/answer"), Some(json!({"answer":"2"})));
     assert_eq!(relay.unread(&team, OWNER).last().unwrap()["body"], "2");
 }
 
@@ -512,9 +500,7 @@ fn a_late_answer_starts_the_idle_asker_once() {
     let question = relay.ask(&team, &worker, "lead", "Which version?");
     let claimed = relay.ok("POST", "/v1/inbox/claim", Some(json!({"recipient":"lead"})));
     let receipt = claimed["items"][0]["receipt"].clone();
-    let questions = format!("/v1/teams/{team}/questions");
-    relay.ok("POST", &questions, Some(json!({"question":"The worker needs a version"})));
-    let for_owner = event(&relay.view(&team), "The worker needs a version")["id"].clone();
+    let for_owner = relay.ask_owner(&team, "The worker needs a version");
 
     relay.a_day_passes(&team);
     relay
@@ -531,7 +517,7 @@ fn a_late_answer_starts_the_idle_asker_once() {
 
     relay.ok(
         "POST",
-        &format!("{questions}/{}", for_owner.as_str().unwrap()),
+        &format!("/v1/decisions/{for_owner}/answer"),
         Some(json!({"answer":"Version 2"})),
     );
     relay.ok(

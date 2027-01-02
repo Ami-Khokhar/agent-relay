@@ -9,8 +9,10 @@ Before planning delegation, read MCP `get_delegation_policy` and `get_usage`. Ho
 | Profile | Mode | Concurrent work | Tasks per tree | Nested depth | Timeout | Retries | Reviewers |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Conservative | explicit | 1 | 2 | 0 | 5 min | 0 | 0 |
-| Medium (default) | balanced | 3 | 6 | 1 | 15 min | 1 | 1 |
+| Medium (default of `configure`) | balanced | 3 | 6 | 1 | 15 min | 1 | 1 |
 | Aggressive | proactive | 6 | 15 | 2 | 30 min | 2 | 2 |
+
+Until the owner sets a preference, no profile holds. Relay's own limits do: 4 tasks at once, 20 tasks per tree, depth 2, 15 minutes.
 
 Routing, retries, and reviewer counts are advisory planning hints. Submitted task timeouts and the tracked concurrency, depth, and per-tree descendant-task caps are enforced. Host limits can be lower. There are no provider billing or dollar limits. A worker credential binds a submission to its live parent, so worker callers cannot omit lineage or start an untracked root. Child tasks can be followed through their parent, root task, and session grouping.
 
@@ -59,7 +61,7 @@ The HTTP API exposes `GET /v1/delegation/policy`, `GET /v1/delegation/usage`, `P
 
 ## Worker delegation access
 
-For ordinary local `command` and `stdio` workers, Relay injects a short lived `AGENT_RELAY_WORKER_TOKEN` and the local `AGENT_RELAY_URL`. The token is bound to that running task. Its MCP surface is limited to `list_agents`, `delegate`, `get_task`, `list_tasks`, `wait_task`, `cancel_task`, `get_usage`, and `get_delegation_policy`. Task reads and cancellation are limited to direct children. A new submission is automatically attached to the live parent task, and a caller cannot substitute another parent. Policy and usage are resolved for the worker's own task scope. A finished or cancelled parent loses its credential authority.
+For ordinary local `command` and `stdio` workers, Relay injects a short lived `AGENT_RELAY_WORKER_TOKEN` and the local `AGENT_RELAY_URL`. The token is bound to that running task. Its MCP surface is limited to the [worker tools](../skills/agent-relay/references/api.md#worker-credentials-and-child-task-apis). Task reads and cancellation are limited to direct children. A new submission is automatically attached to the live parent task, and a caller cannot substitute another parent. Policy and usage are resolved for the worker's own task scope. A finished or cancelled parent loses its credential authority.
 
 The existing `delegateTo`, cycle, depth, concurrency, and descendant task budget checks still apply. The worker cannot escape these limits by omitting lineage because the relay derives the parent from its credential. Host limits may reduce configured budgets. `http` adapters receive the task prompt at their configured endpoint and do not receive this local credential or MCP channel.
 

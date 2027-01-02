@@ -1,0 +1,6 @@
+# Tests never read or consume the device notice cache
+
+- Status: superseded
+- Number until January 2027: D028
+
+MCP initialization reads the device-local notice cache and marks a delivered version, so any test that starts an MCP server process — or calls an in-process initialize handler — against the real environment would consume and rewrite the developer's own notice state, and its assertions would depend on whatever cache and installed version the machine happens to have. Every test MCP process therefore gets a private `XDG_CACHE_HOME`: `McpClient` defaults to a temporary cache it removes in `close()` (a caller-supplied cache is honored and left to the caller), in-process initialize handlers run under a fixture that points `XDG_CACHE_HOME` at a temporary directory, and any other direct `mcp_server.py` spawn must do the same. Tests that seed a notice cache derive the offered version relative to the installed baseline, and scheduled-refresh coverage passes an explicit installed baseline to `cache_latest_offer`, so a version bump in `pyproject.toml` cannot silently invalidate them. Consequence: a new test that spawns the MCP server without a private cache is a regression, and release-offer fixtures must outrank the declared version rather than assume one.

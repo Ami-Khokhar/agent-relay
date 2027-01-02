@@ -1,0 +1,7 @@
+# One status says what needs the owner, what is stuck, what runs, what is done and what was decided
+
+- Status: accepted
+- Code: `rust/relay/src/status.rs`
+- Number until January 2027: D079
+
+The owner must be able to close everything, come back and know the state of all work in one look. `GET /v1/status`, the command `agent-relay status` and the owner MCP tool `get_relay_status` give one answer, computed in the service: five groups with a complete count and the ten newest items, each under its project. Needs you has the ten that wait longest instead, so that a question cannot stay hidden behind newer ones. The groups come only from what Relay recorded, so the answer survives a restart, needs no model and judges no quality. Text that a worker printed, such as the error of a failed step, stays out. A thing appears once: a workflow stands for its steps, and a failed team task that waits for a decision needs the owner and is not also stuck. Done, stuck and decided cover 72 hours unless the caller says otherwise. A store that cannot be read is named in the answer instead of shown as empty. Releases stay out (D110), and worker and participant credentials stay refused. MCP `initialize` tells a new session in three short sentences what Relay is for, where to look first and how to hand over work, with other sentences for a worker and for a team participant, because every chat pays for them.
