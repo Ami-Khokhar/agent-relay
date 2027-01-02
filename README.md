@@ -36,7 +36,8 @@ a state directory that you set into the service.
 ### Go back to an earlier version
 
 Check out the earlier commit and run `bash scripts/install-service.sh` again. It shows
-both commits and asks for your `yes`.
+both commits and asks for your `yes`. The earlier commit must have
+`rust/relay/src/install.rs`, and there is no way back to the Python relay.
 
 ### You still run the Python relay
 

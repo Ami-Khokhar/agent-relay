@@ -298,7 +298,7 @@ Lists stored tasks, most recent first. Query parameters:
 | `status` | One of the status values; anything else matches no task. |
 | `limit` | Positive integer, capped at `A2A_RELAY_MAX_TASKS` (default 100). |
 
-Returns `{ "tasks": [ ... ] }`. Each task carries `inputChars` and never `input`; list takes no `includeInput`. Tasks whose `sessionId` has a named session also carry `sessionName`.
+Returns `{ "tasks": [ ... ] }`. Each task carries `inputChars` and never `input`; list takes no `includeInput`.
 
 ### `DELETE /v1/tasks/:id`
 
