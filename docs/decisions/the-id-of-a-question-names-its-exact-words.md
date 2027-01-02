@@ -14,4 +14,4 @@ What belongs to a question or an answer and is not its exact words has its own f
 
 Relay keeps these texts as they are and does not look whether a link works. The page makes a link only of an `http` or `https` address and always shows the whole address. Each of these fields is in a reply only when it has a value, because agents pay for what they read.
 
-**Consequence:** An agent must give all words, choices and references again when it revises. New references alone also make a new ID. Two agents with the owner's credential and the same name in the same project count as the same asker, as for a repeated question. An earlier version of Relay shows neither the new fields nor that the words changed.
+**Consequence:** An agent must give all words, choices and references again when it revises. New references alone also make a new ID. Two agents with the owner's credential and the same name in the same project count as the same asker, as for a repeated question. An earlier version of Relay shows neither the new fields nor that the words changed, and its view of a team also lists the earlier words.
