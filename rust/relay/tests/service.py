@@ -808,10 +808,10 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         wait_logged(task['id'])
         self.assertEqual(logged(task['id'])[0]['triggerId'], 'task-outcome:' + task['id'])
         deadline = time.monotonic() + 8
-        while resume(sid, task['id'])[1].get('state') != 'accepted' and time.monotonic() < deadline:
+        while task['id'] in pending_ids() and time.monotonic() < deadline:
             time.sleep(.05)
-        self.assertEqual(resume(sid, task['id'])[1]['state'], 'accepted')
         self.assertNotIn(task['id'], pending_ids())
+        self.assertEqual(resume(sid, task['id'])[1]['state'], 'accepted')
         self.assertEqual(len(logged(task['id'])), 1)
         sid_nc = named('resume no consent')
         task_nc = done(sid_nc)
@@ -4549,6 +4549,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         for record in records:
             record.unlink()
         self.assertFalse(self.request('POST', '/v1/admin/update/state')[1]['admissionClosed'])
+        for task in (queued, queued_barrier):
+            self.assertEqual(self.wait(task)['status'], 'completed')
         status, again = self.request('POST', '/v1/admin/update/drain', {**body, 'transactionId': 'next'})
         self.assertEqual((status, again['quiesced'], 'reacquired' in again and again['reacquired']), (200, True, False))
         self.assertEqual(self.request('DELETE', '/v1/admin/update/drain', {

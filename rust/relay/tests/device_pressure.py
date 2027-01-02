@@ -17,8 +17,10 @@ case "$(basename "$0") $2" in
   pmset*) name=heat ;;
   *) name=celsius ;;
 esac
-echo "$name $(cat $name)" >> calls
-cat $name
+answer=$name
+mv "once-$name" "spent-$name" 2>/dev/null && answer="spent-$name"
+echo "$name $(cat $answer)" >> calls
+cat $answer
 '''
 
 
@@ -113,12 +115,12 @@ class Pressure(unittest.TestCase):
         self.assertEqual(self.calls(), 0)
         run = self.submit(relay, 'slow')[1]
         self.until(lambda: self.status(relay, run) == 'running')
-        self.report(level='2')
+        (self.folder / 'spike').write_text('2\n')
+        (self.folder / 'spike').rename(self.folder / 'once-level')
         self.until(lambda: self.calls('level 2'))
-        self.report()
         calm = self.calls('level 0')
         self.until(lambda: self.calls('level 0') > calm + 1)
-        self.assertEqual((self.calls('level 2'), self.status(relay, run)), (1, 'running'))
+        self.assertEqual(self.status(relay, run), 'running')
 
     def test_the_guard_can_be_turned_off(self):
         relay = self.start(AGENT_RELAY_PRESSURE_GUARD='', A2A_RELAY_PRESSURE_GUARD='0', AGENT_RELAY_PRESSURE_INTERVAL_MS=50,

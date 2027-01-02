@@ -252,13 +252,14 @@ class ParallelDiscoveryTests(unittest.TestCase):
 
 
 class RelayRunnerTests(unittest.TestCase):
-    def run_tests(self, *args, **files):
+    def run_tests(self, *args, limit=None, **files):
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory) / "scripts" / "ci_tests.py"
             tests = Path(directory) / "rust/relay/tests"
             script.parent.mkdir()
             tests.mkdir(parents=True)
-            shutil.copy(Path(__file__).resolve().parents[1] / "scripts" / "ci_tests.py", script)
+            source = (Path(__file__).resolve().parents[1] / "scripts" / "ci_tests.py").read_text(encoding="utf-8")
+            script.write_text(source.replace("A_TEST = 240", f"A_TEST = {limit or 240}"), encoding="utf-8")
             (tests / "helper.py").write_text("from pathlib import Path\nBINARY = Path(__file__)\n", encoding="utf-8")
             for name, body in files.items():
                 (tests / f"{name}.py").write_text(
@@ -286,6 +287,14 @@ class RelayRunnerTests(unittest.TestCase):
                 result = self.run_tests(*args, **files)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(reason, result.stdout + result.stderr)
+
+    def test_a_test_that_ends_its_process_or_hangs_is_named(self):
+        for body, limit in (("__import__('os')._exit(3)", None), ("__import__('time').sleep(50)", 1)):
+            with self.subTest(body=body):
+                result = self.run_tests(limit=limit, first="pass", second=body)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("a test process ended early", result.stdout)
+                self.assertIn("FAILED second.Check.test_second", result.stdout)
 
 
 class NativeFreshnessTests(unittest.TestCase):

@@ -1,15 +1,19 @@
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
+import faulthandler
 import importlib
 import io
 from multiprocessing import get_context, resource_tracker
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 import unittest
 
 TESTS = Path(__file__).resolve().parents[1] / "rust/relay/tests"
+SECONDS_FOR_A_TEST = 240
 BUILD = "cargo build --locked --manifest-path rust/relay/Cargo.toml"
 sys.path.insert(0, str(TESTS))
 
@@ -33,12 +37,15 @@ def find(files):
     return homes, groups, skipped
 
 
-def run(names):
+def run(names, running):
     results = []
     for name in names:
+        Path(running, str(os.getpid())).write_text(name)
+        faulthandler.dump_traceback_later(SECONDS_FOR_A_TEST, exit=True)
         started, output = time.monotonic(), io.StringIO()
         suite = unittest.defaultTestLoader.loadTestsFromName(name)
         result = unittest.TextTestRunner(output, verbosity=0, buffer=True).run(suite)
+        faulthandler.cancel_dump_traceback_later()
         reasons = [reason for _, reason in result.skipped]
         results.append((name, result.wasSuccessful(), reasons, output.getvalue(), time.monotonic() - started))
     return results
@@ -75,19 +82,24 @@ def main():
         batches.setdefault(groups[name], []).append(name)
 
     started, failed, times = time.monotonic(), [], {}
-    with ProcessPoolExecutor(args.jobs, get_context("spawn")) as pool:
-        for batch in as_completed([pool.submit(run, batch) for batch in batches.values()]):
+    with tempfile.TemporaryDirectory() as running, ProcessPoolExecutor(args.jobs, get_context("spawn")) as pool:
+        for batch in as_completed([pool.submit(run, batch, running) for batch in batches.values()]):
+            if isinstance(batch.exception(), BrokenProcessPool):
+                continue
             for name, passed, reasons, output, times[name] in batch.result():
                 if reasons:
                     skipped[name] = reasons[0]
                 if not passed:
                     failed.append(name)
                     print(f"{name}\n{output}", flush=True)
+        if len(times) < len(names):
+            print(f"a test process ended early, so {len(names) - len(times)} tests have no result")
+            failed += sorted({note.read_text() for note in Path(running).iterdir()} - set(times))
     for name, reason in sorted(skipped.items()):
         print(f"skipped {name}: {reason}")
     for name in sorted(times, key=times.get, reverse=True)[:10]:
         print(f"{times[name]:6.1f} s  {name}")
-    ran = len(names) - len(set(names) & set(skipped))
+    ran = len(set(times) - set(skipped))
     print(f"{ran} tests in {time.monotonic() - started:.1f} s with {args.jobs} processes, "
           f"{len(skipped)} skipped, {len(failed)} failed")
     for name in failed:

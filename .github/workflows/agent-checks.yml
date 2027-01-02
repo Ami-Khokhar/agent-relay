@@ -147,7 +147,8 @@ jobs:
             rust/relay/target
           key: cargo-macos-${{ hashFiles('rust/relay/Cargo.lock') }}
       - run: cargo build --locked --manifest-path rust/relay/Cargo.toml
-      - run: python3 scripts/ci_tests.py --jobs 4 sandbox service_install
+      - run: python3 scripts/ci_tests.py --jobs 4 sandbox
+      - run: python3 scripts/ci_tests.py --jobs 4 service_install
 
   package-macos:
     needs: fast
