@@ -1024,13 +1024,6 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.cleanup()
 
     def schema_binary(self, schema, dest):
-        # Schema 1 is the default build (release_schema.rs falls back to 1
-        # with no override), so reuse the already-built binary instead of a
-        # second full cargo build into a separate target directory.
-        if schema == 1:
-            dest.write_bytes(BINARY.read_bytes())
-            dest.chmod(0o755)
-            return dest
         env = os.environ.copy()
         env['AGENT_RELAY_DATA_SCHEMA'] = str(schema)
         target = TARGET / f'schema-{schema}'
@@ -1047,12 +1040,8 @@ class NativeUpdateRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             old_bin, new_bin = root / 'schema1', root / 'schema2'
-            if PREVIOUS_BINARY:
-                old_bin.write_bytes(Path(PREVIOUS_BINARY).read_bytes())
-                new_bin.write_bytes(BINARY.read_bytes())
-            else:
-                self.schema_binary(1, old_bin)
-                self.schema_binary(2, new_bin)
+            old_bin.write_bytes(two_builds()[0])
+            self.schema_binary(2, new_bin)
             self.assertNotEqual(old_bin.read_bytes(), new_bin.read_bytes())
             fixture_root = root / 'fixture'
             fixture_root.mkdir(mode=0o700)

@@ -27,3 +27,6 @@ updates, drains and the installer fail. Commit before you run them.
 - Report skipped cases. A test on Linux says nothing about the sandbox of a Mac.
 - `fixtures/python-state` holds files that the earlier Python service wrote. They prove
   that old data opens. Do not regenerate them.
+- `python3 scripts/ci_tests.py native_update -k schema_rollback` tests an update to another
+  data schema. It builds the second relay itself. To test the update from an earlier build
+  with the same schema, name that build in `RELAY_PREVIOUS_NATIVE_BINARY` and run the file.

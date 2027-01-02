@@ -356,6 +356,18 @@ admission and clears the journal, printing `"phase":"activated"`. Optional
 prior executable and returns nonzero; `status-native` reads the journal
 without side effects, and `recover-native` finishes or rolls back a transaction
 and is idempotent. Responses report `rolled_back`, `activated` or `cleared`.
+
+When a release writes another data schema than the running relay, or cannot read the
+present one, `apply-native` first copies the task history, teams, artifacts, agent
+registry and schema marker to `update/<transaction>/snapshot/` in the updater's state
+directory. Tasks that wait in the intake queue are not in the copy, so going back neither
+loses nor repeats them. The copy needs its own size, a tenth more and 16 MiB of free
+space. Without it the update is refused with `insufficient_space_for_snapshot` before
+anything changes. An update is `activated` only when the new relay answers with the exact
+commit, the data schema that the release declares and this transaction's barrier.
+Otherwise the prior executable and the copied data come back. After `activated` the data
+never goes back, and the copy is deleted.
+
 When the release was approved through `release approve-release` or the console,
 both commands also record `activated` or `failed` for it, which
 `release updates` shows. A failed release can be approved again, explicitly.
