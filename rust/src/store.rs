@@ -134,7 +134,8 @@ pub fn norm_handle(value: &str) -> Result<String, String> {
     let handle = if text.starts_with('@') { text } else { format!("@{}", text) };
     let body = &handle[1..];
     let ok = !body.is_empty() && body.len() <= 40
-        && body.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && body.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && body.ends_with(|c: char| c.is_ascii_alphanumeric())
         && body.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
     if ok { Ok(handle) } else { Err(format!("invalid handle: {:?} (use @name with a-z, 0-9, dot, dash)", value)) }
 }
@@ -1054,6 +1055,16 @@ mod tests {
         assert_eq!(mentions("@bob.com!"), vec!["@bob.com"]);
         assert_eq!(mentions("@owner @OWNER"), Vec::<String>::new());
         assert!(mentions("mail a@bob and @@carol").is_empty());
+    }
+
+    #[test]
+    fn a_handle_is_a_name_that_a_mention_can_reach() {
+        for (given, handle) in [(" Alice ", "@alice"), ("@pi.coder-2", "@pi.coder-2"), ("", "@owner")] {
+            assert_eq!(norm_handle(given).unwrap(), handle);
+        }
+        for unreachable in ["@codex.", "@codex-", "codex_", "@.codex", "@", "@two words"] {
+            assert!(norm_handle(unreachable).unwrap_err().contains("invalid handle"), "{unreachable}");
+        }
     }
 
     #[test]
