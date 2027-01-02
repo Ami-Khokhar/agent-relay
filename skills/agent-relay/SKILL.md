@@ -665,7 +665,8 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
 - Single-user local service. Every `/v1/` route needs the bearer token from
   `~/.config/agent-relay/token` (created `0600` on first start; the MCP tools send it). Anyone
   with the token can run every agent and read every stored task; `sessionId` is not access
-  control. Browser `Origin`s are rejected.
+  control. Only the page that `agent-relay open` starts works without the token: it trades a code
+  for a narrower session. Browser `Origin`s other than Relay's own address are rejected.
 - Binds to loopback (`A2A_RELAY_HOST`, default `127.0.0.1`) with no TLS. Any other
   address is refused.
 - `http` adapters receive the full prompt and must listen on a loopback address; redirects are

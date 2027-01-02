@@ -78,12 +78,11 @@
       say(failure, reply.answer.message ?? `Relay refused the answer (${reply.status}).`);
       return reply.status === 401 ? end(reply.answer.message) : refresh();
     }
-    clearSettled();
     const told = element('p', 'told', reply.status === 200 ? `You answered “${words}”. ${reply.answer.message}` : reply.answer.message);
     told.tabIndex = -1;
-    form.replaceWith(told);
+    form.append(told);
     node.classList.add('settled');
-    told.focus();
+    told.focus({preventScroll: true});
     refresh();
   }
 

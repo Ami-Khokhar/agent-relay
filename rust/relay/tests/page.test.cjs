@@ -36,10 +36,9 @@ class Node {
     if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1);
     this.parent = null;
   }
-  replaceWith(node) { this.parent.insertBefore(node, this); this.remove(); }
   setAttribute() {}
   addEventListener(name, handler) { this.handlers[name] = handler; }
-  focus() { this.page.focused = this; }
+  focus({preventScroll = false} = {}) { Object.assign(this.page, {focused: this, scrolled: !preventScroll}); }
   fire(name) { return this.handlers[name]({preventDefault() {}}); }
 }
 
@@ -132,13 +131,30 @@ test('a choice is sent in its exact words and the card says who hears it', async
   assert.deepEqual(page.cards('needsYou').map(card => card.children[0].textContent), ['Keep q2?']);
 });
 
+test('an answer moves no other question while the page is visible', async () => {
+  const asked = ['q1', 'q2', 'q3'].map(id => question(id, {choices: ['yes', 'no']}));
+  const page = await open({now: status({needsYou: asked})}), cards = [...page.cards('needsYou')];
+  const titles = () => page.cards('needsYou').map(card => card.children[0].textContent);
+  for (const turn of [0, 1]) {
+    page.replies[`/v1/decisions/${asked[turn].id}/answer`] = [200, {decision: {}, message: 'The worker still runs.'}];
+    page.now = status({needsYou: asked.slice(turn + 1)});
+    await page.press(cards[turn], 'yes');
+    assert.equal(page.scrolled, false);
+  }
+  assert.deepEqual(titles(), ['Keep q1?', 'Keep q2?', 'Keep q3?']);
+  assert.deepEqual(cards.map(card => card.elements.map(control => Boolean(control.disabled))),
+    [[true, true, true, true], [true, true, true, true], [false, false, false, false]]);
+  await page.see(true);
+  assert.deepEqual(titles(), ['Keep q3?']);
+});
+
 test('a question that is already answered shows the first answer', async () => {
   const page = await open({now: status({needsYou: [question('q1')]})});
   page.replies['/v1/decisions/q1/answer'] = [409, {error: 'question_resolved', message: 'This question has an answer: "yes".'}];
   page.now = status({decided: [question('q1', {answer: 'yes'})]});
   await page.send(page.cards('needsYou')[0], 'no');
   assert.match(page.cards('needsYou')[0].textContent, /This question has an answer: "yes"\./);
-  assert.ok(!page.cards('needsYou')[0].querySelector('form'));
+  assert.deepEqual(page.cards('needsYou')[0].elements.map(control => control.disabled), [true, true]);
   assert.equal(page.cards('decided').length, 1);
 });
 

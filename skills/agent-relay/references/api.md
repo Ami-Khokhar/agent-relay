@@ -5,10 +5,12 @@ The HTTP service is the source of truth. MCP tools are a thin proxy over it.
 Every `/v1/` route requires `Authorization: Bearer <token>`. The token is
 `AGENT_RELAY_TOKEN`, else the file `~/.config/agent-relay/token` (override with
 `AGENT_RELAY_TOKEN_FILE`), which the relay creates with mode `0600` on first start. A request
-without the token gets `401 unauthorized`. Requests
-carrying an `Origin` header are refused unless that origin is listed in
-`AGENT_RELAY_ALLOWED_ORIGINS` (meant for non-browser clients; the relay sends no CORS
-headers). Error responses close the connection. `GET /healthz` needs no token.
+without the token gets `401 unauthorized`. `POST /v1/page/sessions` takes a
+code instead of the token and returns a second, narrower credential (see [The page](#the-page)).
+Requests carrying an `Origin` header are refused unless it names Relay's own address, where
+only the built-in pages run, or is listed in `AGENT_RELAY_ALLOWED_ORIGINS` (meant for
+non-browser clients; the relay sends no CORS headers). Error responses close the connection.
+`GET /healthz` needs no token.
 
 ## HTTP endpoints
 
