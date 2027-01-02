@@ -644,7 +644,7 @@ class NativeFixture:
                 for p in sorted(directory.rglob('*')) if p.is_file()}
 
 
-DATA_SCHEMA = int(re.search(r'const DATA_SCHEMA: u32 = (\d+);', (ROOT / 'rust/relay/src/release_schema.rs').read_text())[1])
+DATA_SCHEMA = int(re.search(r'const DATA_SCHEMA: u32 = (\d+);', (ROOT / 'rust/relay/src/releases/schema.rs').read_text())[1])
 
 
 def schema_binary(schema, dest):

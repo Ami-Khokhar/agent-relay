@@ -6,7 +6,7 @@ leave installed services alone.
 
 Use [verify-work](../.agents/skills/verify-work/SKILL.md) to judge whether a
 change is good, and not only correct, before you build it and before delivery.
-The [ownership table](../AGENTS.md#ownership) names the code and the tests of each
+The [table of parts](../AGENTS.md#where-things-are) names the code and the tests of each
 part. The [guide for tests](../rust/relay/tests/AGENTS.md) says where a test goes.
 
 ## One command runs every check
@@ -19,10 +19,12 @@ python3 scripts/verify.py --changed PATH...  # names the checks that these paths
 
 CI runs the same command and picks the checks for the changed paths in the same
 way. `fast` also finds a document that names a missing link, an error code that no
-program answers or a setting that no program reads, and a document for agents that
-names a missing file or function. It runs Ruff 0.12.12 when that is installed, and says so when it is not.
-Ruff finds undefined names, unused imports and accidental redefinitions. Nothing
-formats the code.
+program answers, a setting that no program reads or a test that does not exist, a
+document for agents that names a missing file or function, and a decision that names a
+missing source file. A workflow that asks for a Rust test that does not exist fails
+too, because `cargo test` calls that a success. It runs Ruff 0.12.12 when that is
+installed, and says so when it is not. Ruff finds undefined names, unused imports and
+accidental redefinitions. Nothing formats the code.
 
 For inbox, claim, lease or acknowledgement changes, also run the
 [message delivery model](../.agents/skills/verify-message-delivery/SKILL.md).

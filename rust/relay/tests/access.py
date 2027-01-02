@@ -35,6 +35,8 @@ class Requests(AccessCase):
         relay = self.start()
         routes = documented_routes()
         self.assertGreater(len(routes), 60)
+        routes.remove(takes_a_code := ('POST', '/v1/page/sessions'))
+        self.assertEqual(relay.request(*takes_a_code, {'code': TOKEN}, token=None)[0], 401)
         for method, path in [*routes, ('POST', '/v1/admin/reload'), ('GET', '/v1/no-such-route')]:
             body = None if method == 'GET' else {}
             with self.subTest(route=f'{method} {path}'):
@@ -48,10 +50,10 @@ class Requests(AccessCase):
         self.assertEqual(status, 200)
         self.assertNotIn(TOKEN, json.dumps(health))
 
-    def test_a_web_page_cannot_use_the_relay_unless_the_owner_lists_its_origin(self):
+    def test_the_page_of_another_site_cannot_use_the_relay_unless_the_owner_lists_its_origin(self):
         relay = self.start(AGENT_RELAY_ALLOWED_ORIGINS='https://tool.example, https://other.example')
         body = json.dumps({'agentId': 'probe', 'input': str(self.marker)})
-        for headers in ({'Origin': 'https://evil.example'}, {'Origin': 'null'}, {'Origin': relay.base},
+        for headers in ({'Origin': 'https://evil.example'}, {'Origin': 'null'}, {'Origin': relay.base.replace('127.0.0.1', 'localhost')}, {'Origin': f'http://127.0.0.1:{relay.port + 1}'},
                         {'Host': f'evil.example:{relay.port}'}, {'Host': 'evil.example'}):
             for token in (None, TOKEN):
                 with self.subTest(headers=headers, token=bool(token)):
@@ -59,6 +61,8 @@ class Requests(AccessCase):
                     self.assertEqual(answer, (403, {'error': 'forbidden'}))
         for origin in ('https://tool.example', 'https://other.example'):
             self.assertEqual(relay.request('GET', '/v1/agents', headers={'Origin': origin})[0], 200)
+        for token, status in ((None, 401), (TOKEN, 200)):
+            self.assertEqual(relay.request('GET', '/v1/agents', token=token, headers={'Origin': relay.base})[0], status)
         self.assertEqual(relay.request('GET', '/v1/tasks')[1], {'tasks': []})
         self.assertFalse(self.marker.exists())
 
