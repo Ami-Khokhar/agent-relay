@@ -168,7 +168,7 @@ class CommandsAndTools(unittest.TestCase):
                    AGENT_RELAY_PARENT_TASK_ID=info['parent'], AGENT_RELAY_TOKEN='')
         expected = {'list_agents', 'delegate', 'get_task', 'list_tasks', 'wait_task',
                     'cancel_task', 'get_usage', 'get_delegation_policy',
-                    'preview_task', 'read_output_page', 'inspect_output'}
+                    'preview_task', 'read_output_page', 'inspect_output', 'request_decision'}
         tools = self.mcp('tools/list', env=env)['result']['tools']
         self.assertEqual({t['name'] for t in tools}, expected)
         forbidden = self.mcp('tools/call', {'name': 'get_usage_summary', 'arguments': {}}, env)

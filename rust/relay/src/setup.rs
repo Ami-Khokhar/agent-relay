@@ -113,7 +113,7 @@ fn skill(home: &Path) -> Result<bool, String> {
             println!("left {}: it is not a folder", folder.display());
             continue;
         }
-        for (name, text) in crate::skills::FILES {
+        for (name, text) in crate::mcp::skills::FILES {
             let path = folder.join(name);
             let parent = path.parent().unwrap_or(&folder);
             std::fs::create_dir_all(parent).map_err(|e| failed(parent, e))?;
@@ -148,6 +148,7 @@ Register the MCP server (the relay starts on demand):
     [mcp_servers.agent-relay]
     command = {exe}
     args = ["mcp"]
+    env_vars = ["AGENT_RELAY_URL", "AGENT_RELAY_WORKER_TOKEN", "AGENT_RELAY_PARENT_TASK_ID", "AGENT_RELAY_TEAM_TOKEN"]
     env = {{ A2A_RELAY_URL = "{url}" }}
   OpenCode (opencode.json):
     {{ "mcp": {{ "agent-relay": {{ "type": "local", "command": [{exe}, "mcp"],

@@ -118,7 +118,7 @@ pub fn maybe_start(base: &Url) -> Result<bool, String> {
         return Ok(false);
     }
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    if let Some(service) = crate::service_definition::defined_relay(&home) {
+    if let Some(service) = crate::install::service_definition::defined_relay(&home) {
         return wait_for_service(base, &service.label);
     }
     let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
@@ -129,7 +129,7 @@ pub fn maybe_start(base: &Url) -> Result<bool, String> {
     crate::service::load_registry()
         .map_err(|e| format!("the relay is not running and was not started: {e}"))?;
     let state = crate::stores::folder()?;
-    let log = state.join(crate::service_definition::RELAY_LOG);
+    let log = state.join(crate::install::service_definition::RELAY_LOG);
     let Ok(mut child) = spawn(base, &home, &state, &log) else {
         return Ok(false);
     };

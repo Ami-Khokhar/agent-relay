@@ -1,17 +1,13 @@
 //! Verify a signed release envelope and its packaged bytes with runtime rules.
 //! Usage: release_metadata_verify --envelope PATH --trust PATH --archive PATH --manifest PATH
 #[allow(dead_code)]
-#[path = "../src/release_discovery.rs"]
-mod release_discovery;
-#[allow(dead_code)]
-#[path = "../src/release_manifest.rs"]
-mod release_manifest;
-#[allow(dead_code)]
-#[path = "../src/release_metadata.rs"]
-mod release_metadata;
-#[allow(dead_code)]
-#[path = "../src/release_verify.rs"]
-mod release_verify;
+#[path = "../src/releases"]
+mod releases {
+    pub mod discovery;
+    pub mod manifest;
+    pub mod metadata;
+    pub mod verify;
+}
 
 use std::{env, fs, path::Path, time::SystemTime};
 
@@ -23,9 +19,9 @@ fn arg(args: &[String], name: &str) -> Result<String, String> {
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     let envelope = fs::read(arg(&args, "--envelope")?).map_err(|e| format!("cannot read envelope: {e}"))?;
-    let trust = release_metadata::TrustStore::load_file(Path::new(&arg(&args, "--trust")?))?;
-    let verified = release_verify::verify_envelope(
-        &envelope, &trust, SystemTime::now(), &release_verify::Freshness::default(), "0.0.0",
+    let trust = releases::metadata::TrustStore::load_file(Path::new(&arg(&args, "--trust")?))?;
+    let verified = releases::verify::verify_envelope(
+        &envelope, &trust, SystemTime::now(), &releases::verify::Freshness::default(), "0.0.0",
     )?;
     let archive = arg(&args, "--archive")?;
     let manifest = arg(&args, "--manifest")?;
@@ -37,8 +33,8 @@ fn run() -> Result<(), String> {
     }
     let archive = fs::read(&archive).map_err(|e| format!("cannot read archive: {e}"))?;
     let manifest = fs::read(&manifest).map_err(|e| format!("cannot read manifest: {e}"))?;
-    release_verify::verify_artifact(&archive, &verified.payload.artifact.sha256, Some(verified.payload.artifact.size))?;
-    release_verify::verify_manifest_digest(&manifest, &verified.payload.manifest.sha256, &verified.payload.tag, &verified.payload.commit)?;
+    releases::verify::verify_artifact(&archive, &verified.payload.artifact.sha256, Some(verified.payload.artifact.size))?;
+    releases::verify::verify_manifest_digest(&manifest, &verified.payload.manifest.sha256, &verified.payload.tag, &verified.payload.commit)?;
     println!("verified {} {} {}", verified.payload.version, verified.payload.platform, verified.payload.artifact.sha256);
     Ok(())
 }

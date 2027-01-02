@@ -1,0 +1,6 @@
+# A timed-out wait is reported, never re-issued
+
+- Status: accepted
+- Number until January 2027: D054
+
+`_http_request` reported a read timeout and a refused connection as the same `RelayError` with no status, so `_relay_request` could not tell an absent relay from one that had simply not finished a long poll: it probed `/healthz`, saw the live relay, and sent the identical wait again with a fresh full timeout. One `wait_task {maxWaitMs: 600000}` could block for twice the wait plus the transport grace of each attempt, plus `/healthz` probing behind the lock that serialises autostarts, which contradicted `maxWaitMs` and the ~110000 guidance that keeps a call under client background thresholds. A refused connection now raises `relay_unreachable` and is the only retryable cause: no byte was sent, so the re-issued request — POST included — is the same request, and the autostart keeps working for a genuinely absent relay. A read timeout raises `relay_timeout` and is returned at once, so the caller learns its own read ran out of time, not that the relay was down, and one wait call is bounded by `maxWaitMs` plus a few seconds of transport grace. A reset and every other transport failure keep `relay_request_failed` and are not retried either, because the request may already have been delivered and a submission is not idempotent from the client's view.

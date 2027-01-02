@@ -50,7 +50,7 @@ pub(crate) fn create_token_at(path: &std::path::Path) -> Result<(), String> {
         .create(folder)
         .map_err(failed)?;
     let value = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(crate::doorway_lifecycle::random::<32>()?);
+        .encode(crate::doorway::lifecycle::random::<32>()?);
     write_new(path, &format!("{value}\n")).map_err(failed)
 }
 
@@ -107,7 +107,7 @@ pub(crate) fn info(executable: &std::path::Path) -> String {
     format!(
         "relay: {}\nartifact: {}\ntoken: {token}\ncheckout: {checkout}\n",
         relay_address().trim_end_matches('/'),
-        crate::release_discovery::RELEASES_PAGE_URL,
+        crate::releases::discovery::RELEASES_PAGE_URL,
     )
 }
 
@@ -324,7 +324,7 @@ impl RequestError {
     }
 
     pub(crate) fn tool_result(self) -> serde_json::Value {
-        crate::owner_tools::tool_result(Err(self.into_reply()))
+        crate::mcp::owner_tools::tool_result(Err(self.into_reply()))
     }
 }
 

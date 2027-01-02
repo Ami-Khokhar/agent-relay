@@ -1,67 +1,65 @@
 # Agent Relay
 
-Local runtime that lets one owner delegate new tasks across coding-agent
-harnesses, keep addressed team and artifact messages, and retain authority over
-assignment, consent, and updates. It is one Rust program in `rust/relay/`. Install or
-update it with `bash scripts/install-service.sh`. The two files in `src/` only tell
-people who still start the earlier service what to do (D158). The artifact daemon `artifactd`, built from `rust/Cargo.toml` and `rust/src/`,
-is a separate service from the relay.
+A shared environment where people and agents work together on projects. [STANDARD.md](STANDARD.md)
+says what the owner wants: decide by it. [GLOSSARY.md](GLOSSARY.md) defines the terms.
 
-Non-goals: resume a native harness session by default, public bind without an
-explicit operator choice, silent update activation, and treating a comment as a
-substitute for a type, test, or lint.
+Relay is one Rust program in `rust/relay/`. The artifact service `artifactd` in `rust/src/` is a
+second one. The files in `src/` only tell people who still start the earlier Python service what
+to do.
 
-## Ownership
+## Where things are
 
-| Part | Code | Closest tests |
+| Part | Code | Tests in `rust/relay/tests/` |
 |---|---|---|
-| Commands | `rust/relay/src/main.rs`, `rust/relay/src/client.rs` | `client::`; `registry_and_commands.py`, `access.py` |
-| Tasks, queue, adapters, pressure | `rust/relay/src/engine.rs`, `rust/relay/src/engine/task_state.rs`, `rust/relay/src/tasks.rs`, `rust/relay/src/adapter.rs`, `rust/relay/src/pressure.rs` | `engine::`; `lifecycle.py`, `service.py`, `sandbox.py`, `device_pressure.py` |
-| Workflows | `rust/relay/src/workflows.rs`, `rust/relay/src/workflow_*.rs` | `workflow_`; `workflow_runs.py` |
-| MCP | `rust/relay/src/mcp.rs`, `rust/relay/src/skills.rs` | `mcp::`; `mcp_tools.py` |
-| Teams, worktrees, wake, board | `rust/relay/src/teams.rs`, `rust/relay/src/team_*.rs`, `rust/relay/src/web/board/` | `team_`; `service.py`, `team_limits.py` |
-| Projects, decisions and status | `rust/relay/src/projects.rs`, `rust/relay/src/project_folders.rs`, `rust/relay/src/decisions.rs`, `rust/relay/src/decision_cli.rs`, `rust/relay/src/status.rs` | `project`, `decision`; `projects.py`, `decisions.py`, `status.py` |
-| Inbox and delivery | `rust/relay/src/delivery.rs` | `delivery::`; `delivery_peers.py`, `failed_claim_cases.py` |
-| Artifacts | the service `artifactd` in `rust/src/`, and the relay's tools in `rust/relay/src/artifact_tools.rs` | `cargo test --locked --manifest-path rust/Cargo.toml`; `artifact_cli.py` |
-| Console | `rust/relay/src/console_server.rs`, `rust/relay/src/console_data.rs`, `rust/relay/src/web/console/` | `console_`; `console.py`, `console_controls.py` |
-| Doorway | `rust/relay/src/doorway_server.rs`, `rust/relay/src/doorway_dispatch.rs` | `doorway_`; `doorway_mcp.py`, `doorway_sync.py` |
-| Install, rollback and uninstall | `rust/relay/src/install.rs`; the kept version in `release_previous.rs`, service text in `service_definition.rs`, launchd and systemd in `service_manager.rs` | `service_`; `service_install.py`. The CI job `install` runs `real_install.py` on a throwaway Linux and macOS machine |
-| Updates | `rust/relay/src/release_*.rs`, `rust/relay/src/update_*.rs` | `release_`; `native_update.py`, `release_updates.py`, `update_flow.py` |
+| Tasks: queue, states, limits, results | `rust/relay/src/tasks/` | `lifecycle`, `service` |
+| Preferences: how much agents may delegate | `rust/relay/src/preferences/` | `access`, `service` |
+| Agents: adapters, sandbox, pressure of the computer | `rust/relay/src/agents/` | `sandbox`, `device_pressure`, `lifecycle` |
+| Projects and who takes part | `rust/relay/src/projects/` | `projects`, `project_participants` |
+| Questions to the owner, status and page | `rust/relay/src/decisions/`, `rust/relay/src/status.rs`, `rust/relay/src/page.rs`, `rust/relay/src/web/page/` | `decisions`, `status`, `page` |
+| Teams, worktrees, wake, board | `rust/relay/src/teams/`, `rust/relay/src/web/board/` | `service`, `team_limits` |
+| Messages: inbox, delivery, events | `rust/relay/src/messages/` | `delivery_peers`, `failed_claim_cases`, `events` |
+| Workflows | `rust/relay/src/workflows/` | `workflow_runs` |
+| Commands and MCP tools | `rust/relay/src/main.rs`, `rust/relay/src/client.rs`, `rust/relay/src/mcp/` | `registry_and_commands`, `mcp_tools`, `access` |
+| Sessions of a harness | `rust/relay/src/sessions/` | `service` |
+| Install, rollback, uninstall | `rust/relay/src/install/` | `service_install`. CI runs `real_install` on a throwaway machine |
+| Releases and updates | `rust/relay/src/releases/` | `native_update`, `release_updates`, `update_flow` |
+| Artifacts | `rust/src/`, `rust/relay/src/artifacts/` | `artifact_cli`, and `cargo test --locked --manifest-path rust/Cargo.toml` |
+| Console, doorway, other devices | `rust/relay/src/console/`, `rust/relay/src/web/console/`, `rust/relay/src/doorway/`, `rust/relay/src/devices/` | `console`, `doorway_mcp`, `remote_tasks` |
 
-A name that ends with `::` or `_` filters the unit tests:
-`cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay engine::`.
-A file is in `rust/relay/tests` and runs with `python3 scripts/ci_tests.py service -k timeout`,
-which builds the relay first.
+The HTTP service itself is `rust/relay/src/service.rs`. `rust/relay/src/stores.rs` names every file
+that holds data.
 
-## Invariants
+## How to work
 
-- HTTP and MCP share validation, error codes, and redaction. Owner tokens and
-  private worker output stay out of public responses.
-- Claims are durable before dispatch. A lost reply cannot launch twice.
-- Addressed messages stay acknowledged, pending, or under a live lease.
-- One relay holds `executions.lock` in a state folder.
-- `rust/relay/src/stores.rs` names every store in the state folder. Code that opens
-  one takes the name from there, and a snapshot copies that list.
-- Encode invariants in types, tests, or lints.
+1. Read the code of the part, its closest test, and its decisions: `git grep -il <word> docs/decisions`.
+2. Write a test that fails. [How to write one](rust/relay/tests/AGENTS.md).
+3. Run the closest tests after each edit:
+   - `python3 scripts/ci_tests.py projects -k moves` builds Relay and runs tests of the running program.
+   - `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay teams::` runs the
+     unit tests in the folder `teams`.
+4. See it as a person or an agent would: `python3 scripts/try_relay.py agent-relay status` starts a
+   throwaway relay, runs the command and removes everything. Never test on the installed relay.
+5. Before you ship, `python3 scripts/verify.py` runs every check, as CI does. Say what was skipped.
 
-## First change
+To judge whether a change is good, and not only correct, use
+[verify-work](.agents/skills/verify-work/SKILL.md). The [development guide](docs/development.md) has
+the details.
 
-1. Check `git status -sb` and the intended PR base. Find the part in the ownership table
-   and read its closest test. The [guide for tests](rust/relay/tests/AGENTS.md) says how
-   to write one.
-2. Cover the change with a failing behavior test. Run that test after each edit.
-3. Before shipping, run `python3 scripts/verify.py`. It runs every check, and CI runs the
-   same command. `python3 scripts/verify.py fast` takes seconds. Record skips, platform
-   limits and the actual results. The [development guide](docs/development.md) shows how
-   to try a change on a separate relay.
+## What always holds
 
-Coding agents working in this repository should use
-[verify-work](.agents/skills/verify-work/SKILL.md) to judge whether a change is good,
-and not only correct, before they build it and before delivery.
+- HTTP and MCP share validation, error codes and redaction. The owner's token and the private output
+  of a worker never appear in a public answer.
+- A claim is stored before work starts, so a lost answer never starts work twice.
+- A message is acknowledged, waiting, or held for a limited time. It is never just gone.
+- One relay uses a state folder at a time.
+- Relay starts no agent by itself, opens no public entrance and installs no update without the
+  owner's yes.
 
-Use synthetic agents, disposable state and loopback services. Routine checks
-need no live provider keys, deployment or installer changes. Keep
-the managed review protocol and shared factory standard below intact.
+When something goes wrong here, for you or for another agent, change the code so that it cannot
+happen again. If you cannot, add a check. Write a rule only when neither works.
+
+The block below is shared with other repositories. Do not change it here. Where it says
+`docs/decisions.md`, add a file to `docs/decisions/` instead, as [this page](docs/decisions.md) describes.
 
 <!-- factory-standard:begin -->
 ## The factory standard

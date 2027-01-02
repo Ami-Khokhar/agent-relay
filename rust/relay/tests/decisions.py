@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import sqlite3
 import subprocess
 import sys
@@ -11,7 +12,7 @@ import threading
 import time
 import unittest
 
-from helper import BINARY, call
+from helper import BINARY, ROOT, call
 from peers import Peer
 
 EXACT = '\n  ja, bis März ✓\n\t- "then" drop it  \n'
@@ -25,9 +26,17 @@ def http(method, path, body=None):
             return [response.status, json.load(response)]
     except urllib.error.HTTPError as error:
         return [error.code, json.load(error)]
+def mcp(*requests, env=None):
+    lines = [json.dumps({'jsonrpc': '2.0', 'id': n, 'method': method, 'params': params})
+             for n, (method, params) in enumerate(requests)]
+    done = subprocess.run(['agent-relay', 'mcp'], input=os.linesep.join(lines), capture_output=True, text=True, env=env)
+    return [json.loads(line) for line in done.stdout.splitlines()]
+def codex(named, *requests):
+    passed = {name: os.environ[name] for name in ('HOME', 'PATH', *named) if name in os.environ}
+    return mcp(*requests, env={**passed, 'A2A_RELAY_URL': 'http://127.0.0.1:1'})
 def run(program, *args):
-    if program == 'http':
-        return http(*args)
+    if program in ('http', 'mcp', 'codex'):
+        return globals()[program](*args)
     done = subprocess.run([program, *args], capture_output=True, text=True)
     return [done.returncode, done.stdout, done.stderr]
 text = sys.argv[-1]
@@ -81,6 +90,27 @@ class DecisionTest(unittest.TestCase):
             os.close(master)
             os.close(slave)
 
+    def call_tool(self, name, client='codex', binary=BINARY, **arguments):
+        requests = [('initialize', {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': client, 'version': '1'}}),
+                    ('tools/call', {'name': name, 'arguments': arguments})]
+        lines = ''.join(json.dumps({'jsonrpc': '2.0', 'id': n, 'method': method, 'params': params}) + '\n'
+                        for n, (method, params) in enumerate(requests))
+        done = subprocess.run([str(binary), 'mcp'], input=lines, cwd=self.root / 'shop', text=True, timeout=20, capture_output=True,
+                              env={**self.relay.env, 'AGENT_RELAY_URL': self.relay.url()})
+        return json.loads(done.stdout.splitlines()[1])
+
+    def use_tool(self, name, **arguments):
+        answer = self.call_tool(name, **arguments)
+        self.assertIn('structuredContent', answer.get('result', {}), answer)
+        return answer['result']['structuredContent']['decision']
+
+    def refusal(self, name, **arguments):
+        answer = self.call_tool(name, **arguments)
+        if 'error' in answer:
+            return answer['error']['message']
+        self.assertTrue(answer['result']['isError'], answer)
+        return answer['result']['content'][0]['text']
+
     def decisions(self, query=''):
         return self.request('GET', '/v1/decisions' + query)['decisions']
 
@@ -108,9 +138,8 @@ class DecisionTest(unittest.TestCase):
             return team, self.results(sent)
         return team
 
-    def lead_asks(self, team, question, expected=200):
-        asked = self.request('POST', '/v1/teams/%s/questions' % team, {'question': question}, expected)
-        return expected == 200 and next(item['id'] for item in asked['team']['questions'] if item['body'] == question)
+    def lead_asks(self, team, question, expected=(200, 201)):
+        return self.request('POST', '/v1/decisions', {'question': question, 'teamId': team}, expected).get('decision', {}).get('id')
 
     def lead_inbox(self, team):
         return [event['body'] for event in self.request('GET', '/v1/teams/%s/inbox?unreadOnly=true' % team)['events']]
@@ -128,7 +157,7 @@ class DecisionTest(unittest.TestCase):
         waiting, = self.status()['needsYou']['items']
         command = 'agent-relay answer %s "..."' % asked['id']
         self.assertEqual((waiting['title'], waiting['choices'], waiting['project']['name'], waiting['next']),
-                         ('Keep the old table?', ['yes', 'no'], 'shop', command))
+                         ('Keep the old table?', ['yes', 'no'], 'shop', command + ', or tell your agent (settle_decision)'))
         shown = self.from_a_terminal('status').stdout
         self.assertIn(command, shown)
         self.assertIn('choices: yes, no', shown)
@@ -286,7 +315,8 @@ class DecisionTest(unittest.TestCase):
         shop = self.ask('For the shop?')
         team, results = self.team(
             ['agent-relay', 'ask', 'Which port?'], ['http', 'POST', '/v1/decisions', {'question': 'Which port?'}],
-            ['agent-relay', 'status'], ['agent-relay', 'answer', shop['id'], 'yes'])
+            ['agent-relay', 'status'], ['agent-relay', 'answer', shop['id'], 'yes'],
+            ['mcp', ['initialize', {'protocolVersion': '2025-06-18', 'capabilities': {}}]])
         for code, out, error in (results[0], results[2], results[3]):
             self.assertEqual((code, out), (2, ''))
         for text in (results[0][2], results[1][1]['message'], results[2][2]):
@@ -294,11 +324,18 @@ class DecisionTest(unittest.TestCase):
         self.assertEqual((results[1][0], results[1][1]['error']), (403, 'lead_required'))
         self.assertEqual([item['id'] for item in self.decisions()], [shop['id']])
         base = '/v1/teams/' + team
+        known = {'recipientId': 'lead', 'requestKind': 'question',
+                 'assignmentId': self.request('GET', base)['team']['assignments'][0]['id']}
         token = self.request('POST', base + '/credentials', {'participantId': 'writer'})['token']
-        message = {'recipientId': 'lead', 'body': 'Which port?', 'requestKind': 'question',
-                   'assignmentId': self.request('GET', base)['team']['assignments'][0]['id']}
-        self.assertEqual(self.relay.request('POST', base + '/messages', message, token=token)[0], 200)
-        self.assertEqual([item['title'] for item in self.status()['stuck']['items']], ['Which port?'])
+        self.relay.env['AGENT_RELAY_TEAM_TOKEN'] = token
+        for body, told in (('Which port?', results[0][2]), ('Which host?', results[4][0]['result']['instructions'])):
+            named = {field: value for field, value in known.items() if field in told}
+            sent = self.call_tool('post_team_message', teamId=team, body=body, **named)
+            self.assertFalse(sent['result'].get('isError'), sent)
+        del self.relay.env['AGENT_RELAY_TEAM_TOKEN']
+        stuck = self.status()['stuck']['items']
+        self.assertEqual({item['title'] for item in stuck}, {'Which port?', 'Which host?'})
+        self.assertIn('no question to the owner', self.refusal('settle_decision', id=stuck[0]['id'], answer='yes'))
 
     def test_questions_of_teams_and_of_workers_are_one_list(self):
         team, _ = self.team(['http', 'GET', '/v1/agents'])
@@ -307,14 +344,11 @@ class DecisionTest(unittest.TestCase):
         alone = self.ask('Alone?')
         self.assertEqual({item['id'] for item in self.status('?project=shop')['needsYou']['items']}, {by_hand, by_tool, kept, alone['id']})
         self.assertEqual(self.from_a_terminal('answer', by_hand, EXACT).returncode, 0)
-        path = '/v1/teams/%s/questions/' % team
-        self.request('POST', path + by_tool, {'answer': 'localhost'})
-        self.request('POST', path + alone['id'], {'answer': 'x'}, 404)
-        self.assertEqual(self.request('POST', path + by_tool, {'answer': 'x'}, 409)['error'], 'question_resolved')
+        self.use_tool('settle_decision', id=by_tool, answer='localhost')
         self.assertEqual(self.lead_inbox(team), [EXACT, 'localhost'])
         recorded = {item['title']: item.get('reportedBy') for item in self.status()['decided']['items']}
-        self.assertEqual(recorded, {'Port?': None, 'Host?': 'lead'})
-        self.assertIn('reported by lead', ' '.join(self.from_a_terminal('status').stdout.split()))
+        self.assertEqual(recorded, {'Port?': None, 'Host?': 'codex'})
+        self.assertIn('reported by codex', ' '.join(self.from_a_terminal('status').stdout.split()))
         token = self.request('POST', '/v1/teams/%s/credentials' % team, {'participantId': 'writer'})['token']
         view = self.relay.request('GET', '/v1/teams/' + team, token=token)[1]['team']
         self.assertEqual([event['body'] for event in view['events'] if event['kind'] == 'user_answer'], [EXACT, 'localhost'])
@@ -327,6 +361,103 @@ class DecisionTest(unittest.TestCase):
         self.assertEqual(self.lead_inbox(team)[-1], 'Relay')
         surfaces = {item['body'] for item in self.request('GET', '/v1/history/conversations')['messages']}
         self.assertNotIn('Alone?', surfaces)
+
+    def test_an_agent_asks_waits_and_passes_on_the_words_of_the_owner(self):
+        asked = self.use_tool('request_decision', question='Keep it?', choices=['yes', 'no'])
+        self.assertEqual((asked['askedBy'], asked['project']['name'], asked['choices'], asked['answer']), ('codex', 'shop', ['yes', 'no'], None))
+        self.assertEqual(self.use_tool('request_decision', question='Keep it?', choices=['yes', 'no'])['id'], asked['id'])
+        self.assertIsNone(self.use_tool('request_decision', id=asked['id'], waitMs=100)['answer'])
+        heard = []
+        waiter = threading.Thread(target=lambda: heard.append(self.use_tool('request_decision', id=asked['id'], waitMs=15000)))
+        waiter.start()
+        settled = self.use_tool('settle_decision', client='claude-code', id=asked['id'], answer=EXACT)
+        waiter.join(20)
+        self.assertEqual((settled['answer'], settled['recordedBy'], heard), (EXACT, 'claude-code', [settled]))
+        self.assertEqual(self.status()['decided']['items'][0]['reportedBy'], 'claude-code')
+        self.assertIn('as reported by claude-code: "%s"' % EXACT, self.refusal('settle_decision', id=asked['id'], answer='no'))
+        self.assertEqual(self.decisions()[0]['answer'], EXACT)
+
+    def test_no_client_can_pass_for_the_owner(self):
+        for client in ('owner', '', 'a\nb', 7, 'x' * 129):
+            asked = self.use_tool('request_decision', client=client, question='Ship %r?' % client)
+            settled = self.use_tool('settle_decision', client=client, id=asked['id'], answer='yes')
+            self.assertEqual((asked['askedBy'], settled['recordedBy']), ('an agent', 'an agent'))
+        asked = self.use_tool('request_decision', question='Last?')
+        self.assertIn('Unknown argument', self.refusal('settle_decision', id=asked['id'], answer='yes', by='owner'))
+        self.assertIsNone(self.decisions()[0]['answer'])
+
+    def test_the_lead_asks_for_its_team_and_finds_the_answer_in_its_inbox(self):
+        team = self.team()
+        asked = self.use_tool('request_decision', question='Which port?', teamId=team)
+        self.assertEqual((asked['teamId'], asked['askedBy']), (team, 'lead'))
+        self.assertEqual(self.request('GET', '/v1/teams/' + team)['team']['questions'][0]['id'], asked['id'])
+        self.use_tool('settle_decision', id=asked['id'], answer=EXACT)
+        self.assertEqual(self.lead_inbox(team), [EXACT])
+        for unknown in ('nobody', '', 7):
+            self.refusal('request_decision', question='Which host?', teamId=unknown)
+            self.request('POST', '/v1/decisions', {'question': 'Which host?', 'teamId': unknown}, (400, 404))
+        self.assertEqual(len(self.decisions()), 1)
+
+    def test_a_worker_asks_with_the_tool_and_cannot_settle(self):
+        blog = self.ask('For the blog?', folder='blog')
+        def called(name, **arguments):
+            return ['tools/call', {'name': name, 'arguments': arguments}]
+        listed, asked, other, led, settled = self.work('shopper', ['mcp', ['tools/list', {}]], *(['mcp', call] for call in (
+            called('request_decision', question='Keep it?'), called('request_decision', id=blog['id']),
+            called('request_decision', question='Keep it?', teamId='x'), called('settle_decision', id=blog['id'], answer='yes'))))
+        tools = {tool['name']: tool for tool in listed[0]['result']['tools']}
+        self.assertNotIn('settle_decision', tools)
+        documented = (ROOT / 'skills/agent-relay/references/api.md').read_text().split('### Worker credentials')[1].split('###')[0]
+        self.assertEqual([name for name in tools if '`%s`' % name not in documented], [])
+        self.assertNotIn('teamId', tools['request_decision']['inputSchema']['properties'])
+        mine = asked[0]['result']['structuredContent']['decision']
+        self.assertEqual((mine['askedBy'], mine['project']['name']), ('shopper', 'shop'))
+        self.assertIn('no question to the owner with this ID', other[0]['result']['content'][0]['text'])
+        self.assertEqual((led[0]['error']['code'], settled[0]['error']['message']), (-32602, 'Unknown tool'))
+        self.assertEqual({item['id'] for item in self.decisions('?state=open')}, {blog['id'], mine['id']})
+
+    def test_a_worker_in_codex_stays_a_worker_with_every_printed_registration(self):
+        printed = self.from_an_agent('setup').stdout
+        entries = [text.split('[mcp_servers.agent-relay]')[1].split('env = ')[0] for text in (
+            printed, (ROOT / 'README.md').read_text())]
+        named, = {''.join(re.findall('env_vars = (.*)', entry)) for entry in entries}
+        codex = ['codex', json.loads(named or '[]')]
+        listing = [*codex, ['tools/list', {}]]
+        listed, asked = self.work('shopper', listing, [*codex, ['tools/call', {'name': 'request_decision', 'arguments': {'question': 'Keep it?'}}]])
+        as_member, = self.team(listing)[1]
+        for reply, own in ((listed, 'delegate'), (as_member, 'post_team_message')):
+            tools = {tool['name'] for tool in reply[0]['result']['tools']}
+            self.assertNotIn('settle_decision', tools)
+            self.assertIn(own, tools)
+        self.assertEqual(asked[0]['result']['structuredContent']['decision']['askedBy'], 'shopper')
+        self.assertEqual(self.work('shopper', listing, readOnly=True), [[]])
+
+    def test_a_wrong_call_says_what_to_give(self):
+        asked = self.use_tool('request_decision', question='Keep it?')
+        for arguments in ({}, {'choices': ['yes']}, {'question': 'Keep it?', 'id': asked['id']}, {'id': asked['id'], 'choices': ['yes']},
+                          {'question': 'Keep it?', 'waitMs': 5}):
+            self.assertIn('either question', self.refusal('request_decision', **arguments))
+        self.assertIn('waitMs', self.refusal('request_decision', id=asked['id'], waitMs=0))
+        for name in ('request_decision', 'settle_decision'):
+            for unknown in ('nobody', '../status', 'a/b', ''):
+                self.assertIn('no question', self.refusal(name, id=unknown, **({'answer': 'yes'} if name == 'settle_decision' else {})).lower())
+        self.assertIn('answer is required', self.refusal('settle_decision', id=asked['id']))
+        self.assertIn('1 to 2000', self.refusal('settle_decision', id=asked['id'], answer=' '))
+        self.relay.stop()
+        self.assertIn('agent-relay diagnose', self.refusal('request_decision', id=asked['id']))
+
+    def test_an_older_client_is_told_the_new_tools(self):
+        team = self.team()
+        asked = self.lead_asks(team, 'Which port?')
+        for name, now, arguments in (('ask_team_user_question', 'request_decision', {'question': 'x'}),
+                                     ('get_team_questions', 'get_relay_status', {}),
+                                     ('answer_team_user_question', 'settle_decision', {'questionId': asked, 'answer': 'x'})):
+            self.assertIn(now, self.refusal(name, teamId=team, **arguments))
+        for path, now in (('questions', 'request_decision'), ('questions/' + asked, 'settle_decision')):
+            gone = self.request('POST', '/v1/teams/%s/%s' % (team, path), {'question': 'x', 'answer': 'x'}, 410)
+            self.assertIn(now, gone['error'])
+            self.assertRegex(gone['message'], 'Register agent-relay mcp.*' + now)
+        self.assertEqual([item['answer'] for item in self.decisions()], [None])
 
     def test_an_answer_counts_as_reported_unless_a_person_typed_it(self):
         for question, by, shown in (('A?', None, 'an agent'), ('B?', 'codex', 'codex'), ('C?', 'owner', None)):
@@ -387,7 +518,7 @@ class DecisionTest(unittest.TestCase):
     def test_questions_from_before_are_in_the_same_list(self):
         team = self.team()
         kept, told = (self.lead_asks(team, question) for question in ('Which port?', 'Which name?'))
-        self.request('POST', '/v1/teams/%s/questions/%s' % (team, told), {'answer': 'Relay'})
+        self.request('POST', '/v1/decisions/%s/answer' % told, {'answer': 'Relay', 'by': 'lead'})
         self.relay.stop()
         with sqlite3.connect(self.relay.state / 'teams.sqlite3') as db:
             for column in ('project_id', 'task_id', 'choices', 'request_id'):

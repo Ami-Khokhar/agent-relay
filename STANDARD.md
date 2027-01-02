@@ -37,6 +37,9 @@ different tools work together. Never trade away the owner's authority or privacy
 - **The right path is the easy path.** The normal command is the safe one, and nobody needs to
   know a trick. Make a mistake impossible. If you cannot, make the safe way the default, or stop
   at once and name the next step. A rule in a guide is the last resort.
+- **The experience of agents comes right after the experience of the owner.** One bad habit in this
+  repository is copied by ten agents. So when the owner or an agent makes a mistake here, the
+  structure changes. If that is not possible, a check catches it. A written rule comes last.
 - **Work outlives the chat.** The owner can close every chat and come back the next day. Relay
   shows what finished, what is blocked and what needs a decision.
 

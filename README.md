@@ -46,7 +46,7 @@ a state directory that you set into the service.
 `agent-relay rollback` goes back one version, and a second one undoes it. For an older
 version, check out its commit and run `bash scripts/install-service.sh` again. It shows
 both commits and asks for your `yes`. The earlier commit must have
-`rust/relay/src/install.rs`, and there is no way back to the Python relay.
+`rust/relay/src/install/mod.rs`, and there is no way back to the Python relay.
 
 ### You still run the Python relay
 
@@ -86,7 +86,7 @@ program that you built when you check a separate relay.
 
 For longer projects, [agent teams](docs/team-board.md) add a lead-managed roster,
 durable assignments and addressed discussions, separate editing worktrees, and a
-read-only browser board at `/board/`. The user continues talking to the lead in
+read-only browser board that `agent-relay open` links to. The user continues talking to the lead in
 their existing client; worker discussions are available in the board's side panel.
 
 ## Owner delivery inbox
@@ -151,15 +151,27 @@ wait longest. A workflow is one item, and a failed team task that waits for your
 appears only under Needs you. Stuck, done and decided cover the last 72 hours;
 `--since 12h` changes that, and `--project NAME` shows one project. The answer repeats what Relay recorded and shows no prompt or output of a task.
 
-The command never starts a service. When Relay does not run, it says so and ends with
+`agent-relay open` opens the same answer as a page in your browser. It stays current while you
+look at it, shows the choices of each open question as buttons and records your answer as
+`agent-relay answer` does. You enter no token: the command gets a code that works once within
+one minute, and the page trades it for a session that reads the status and the teams and
+answers questions, and does nothing else. The session ends after twelve hours or when Relay
+restarts. Then run the command again. When no browser can be opened, the command prints the
+address and the code, and the page has a field for the code.
+
+Neither command starts a service. When Relay does not run, they say so and end with
 exit code 1. Workers and team participants do not receive this answer.
 
-An agent that needs you to decide something runs `agent-relay ask "Question?" -o yes -o no`.
-You answer with `agent-relay answer ID "your answer"`, also when the agent, its team or
-Relay has stopped in the meantime. The choices are only an offer: your words count, and the
-first answer stays. `--wait` waits for the answer and prints it. In a worker,
-`agent-relay status` shows the open questions and the 20 newest answers of its project, so
-the next worker knows what you decided.
+An agent that needs you to decide something asks with the MCP tool `request_decision`, or with
+`agent-relay ask "Question?" -o yes -o no` in a shell, where `--wait` waits for the answer and
+prints it. In a team, a worker asks its lead, and the lead asks you. You answer with
+`agent-relay answer ID "your answer"`, also when the agent, its team or Relay has stopped in
+the meantime. The choices are only an offer: your words count, and the first answer stays.
+When you answer in a chat instead, the agent there records your exact words with
+`settle_decision`, and Relay shows them as reported by that agent. A worker cannot do this. In
+Codex, Relay knows a worker only by the `env_vars` line of the registration below. In a worker,
+`agent-relay status` shows the open questions and the 20 newest answers of its project, so the
+next worker knows what you decided.
 
 Use the status to orient first, then consult [delegation preferences](docs/delegation-preferences.md)
 before multi-step delegation. Use [agent teams](docs/team-board.md) for lead-managed
@@ -192,8 +204,11 @@ claude mcp add --scope user agent-relay \
 [mcp_servers.agent-relay]
 command = "/absolute/home/.local/bin/agent-relay"
 args = ["mcp"]
+env_vars = ["AGENT_RELAY_URL", "AGENT_RELAY_WORKER_TOKEN", "AGENT_RELAY_PARENT_TASK_ID", "AGENT_RELAY_TEAM_TOKEN"]
 env = { A2A_RELAY_URL = "http://127.0.0.1:43124" }
 ```
+
+Codex gives this server no variable of Relay that `env_vars` does not name. Without that line, a worker that Relay starts in Codex gets your tools and can answer your questions. An update does not change `~/.codex/config.toml`, so add the line to a registration from before.
 
 ```json
 // omp: ~/.omp/agent/mcp.json
@@ -506,7 +521,7 @@ arbitrary prose is private. A report does not authorize repairs or updates.
 
 ## Authentication
 
-Every `/v1/` route — listing agents, submitting, reading and cancelling tasks, reloading the registry — requires `Authorization: Bearer <token>`; `/healthz` needs none. The relay takes the token from `AGENT_RELAY_TOKEN`, else from the file named by `AGENT_RELAY_TOKEN_FILE` (default `~/.config/agent-relay/token`), which it creates with mode `0600` on first start. The MCP interface and `scripts/smoke.sh` read that same file or variable, so a client that starts through MCP needs no separate setup.
+Every `/v1/` route — listing agents, submitting, reading and cancelling tasks, reloading the registry — requires `Authorization: Bearer <token>`; `/healthz` needs none, and `POST /v1/page/sessions` takes a code instead. The relay takes the token from `AGENT_RELAY_TOKEN`, else from the file named by `AGENT_RELAY_TOKEN_FILE` (default `~/.config/agent-relay/token`), which it creates with mode `0600` on first start. The MCP interface and `scripts/smoke.sh` read that same file or variable, so a client that starts through MCP needs no separate setup.
 
 ```bash
 AUTH="authorization: Bearer $(cat ~/.config/agent-relay/token)"
@@ -735,15 +750,15 @@ name. Like every other warn reason, temperature alone does not stop work.
 
 The relay is a **single-user local service**. Its trust boundary is one bearer token:
 
-- Every `/v1/` route (agents, task submission, reads, listing, cancellation, reload) requires `Authorization: Bearer <token>`; otherwise it returns `401`. `/healthz` stays open and returns no task data. The token comes from `AGENT_RELAY_TOKEN`, else the file at `AGENT_RELAY_TOKEN_FILE` (default `~/.config/agent-relay/token`). If you set `AGENT_RELAY_TOKEN`, the relay writes no token file, so give every client the same value: the MCP server's environment and, for agents that delegate, `"inheritEnv": ["AGENT_RELAY_TOKEN"]`. The relay creates the file with mode `0600` on first start and refuses a symlinked file or, on POSIX, one other users can read. The token is read once at startup: after rotating it, restart the relay. `scripts/smoke.sh` accepts only the letters, digits, `-` and `_` the relay generates. The MCP client sends the token only to a relay on this computer. The token is never returned by the API or logged. `curl -H` puts it in the process list, so on a shared machine pass it with `curl -K` instead (as `scripts/smoke.sh` does).
+- Every `/v1/` route (agents, task submission, reads, listing, cancellation, reload) requires `Authorization: Bearer <token>`; otherwise it returns `401`. `POST /v1/page/sessions` takes the code of `agent-relay open` instead, and the page session that it returns is a second, narrower credential ([D160](docs/decisions/a-page-session-reads-the-status-and-the-teams-answers-questions-and-does-nothing.md)). `/healthz` stays open and returns no task data. The token comes from `AGENT_RELAY_TOKEN`, else the file at `AGENT_RELAY_TOKEN_FILE` (default `~/.config/agent-relay/token`). If you set `AGENT_RELAY_TOKEN`, the relay writes no token file, so give every client the same value: the MCP server's environment and, for agents that delegate, `"inheritEnv": ["AGENT_RELAY_TOKEN"]`. The relay creates the file with mode `0600` on first start and refuses a symlinked file or, on POSIX, one other users can read. The token is read once at startup: after rotating it, restart the relay. `scripts/smoke.sh` accepts only the letters, digits, `-` and `_` the relay generates. The MCP client sends the token only to a relay on this computer. The token is never returned by the API or logged. `curl -H` puts it in the process list, so on a shared machine pass it with `curl -K` instead (as `scripts/smoke.sh` does).
 - Anyone holding the token is the owner: they can run every registered agent and read every stored task's `input`, `output`, `error`, and `cwd`. A `sessionId` is a filter, not an access-control boundary. There is no per-client task ownership; do not share the token with clients that must not see each other's prompts and results.
-- Browser requests are refused. A request with an `Origin` header gets `403 forbidden` unless that origin is listed in `AGENT_RELAY_ALLOWED_ORIGINS` (comma-separated). The list is for non-browser clients that happen to send `Origin`: the relay sends no CORS headers and does not answer preflight `OPTIONS`, so a browser page cannot use the API even when its origin is listed.
+- Requests from other sites are refused. The only browser origin that Relay accepts without a setting is its own address, where only the built-in pages run. Any other `Origin` header gets `403 forbidden` unless that origin is listed in `AGENT_RELAY_ALLOWED_ORIGINS` (comma-separated). The list is for non-browser clients that happen to send `Origin`: the relay sends no CORS headers and does not answer preflight `OPTIONS`, so the page of another site cannot use the API even when its origin is listed.
 - The listener binds to loopback (`A2A_RELAY_HOST`, default `127.0.0.1`), which still lets other local processes connect, so they need the token too. The relay has no TLS and refuses to start on any other address.
 - An `http` adapter receives the complete task prompt. It must listen on this computer, and register only endpoints you trust. The relay never follows adapter redirects: a `3xx` response fails the task, so the prompt only reaches the configured URL.
 
 ## Recursive delegation
 
-An agent the relay started can delegate further. For local `command` and `stdio` workers, Relay injects a short lived `AGENT_RELAY_WORKER_TOKEN` and `AGENT_RELAY_URL`. The credential binds API access to the live parent task. The worker MCP tools are `list_agents`, `delegate`, `get_task`, `list_tasks`, `wait_task`, `cancel_task`, `get_usage`, and `get_delegation_policy`. Task reads and cancellation are limited to direct children, and submissions are attached to the parent automatically. Supplying another `parentTaskId` is refused. Finished or cancelled parents lose authority. Delegated tasks report `parentTaskId` and `depth`.
+An agent the relay started can delegate further. For local `command` and `stdio` workers, Relay injects a short lived `AGENT_RELAY_WORKER_TOKEN` and `AGENT_RELAY_URL`. The credential binds API access to the live parent task. The [API reference](skills/agent-relay/references/api.md#worker-credentials-and-child-task-apis) lists the worker MCP tools. Task reads and cancellation are limited to direct children, and submissions are attached to the parent automatically. Supplying another `parentTaskId` is refused. Finished or cancelled parents lose authority. Delegated tasks report `parentTaskId` and `depth`.
 - `delegateTo` on an agent lists the agent IDs its tasks may delegate to and `*` allows all. Otherwise, and without `delegateTo`, the relay answers `403 delegation_not_allowed`.
 - A target already in the chain (`a > b > a`, or `a > a`) is refused with `409 delegation_cycle`.
 - `AGENT_RELAY_MAX_DELEGATION_DEPTH` (default `2`; `0` forbids delegation) caps levels below the root task (`409 delegation_depth_exceeded`), and `AGENT_RELAY_MAX_DELEGATED_TASKS` (default `20`) caps the tasks one root's tree can create (`429 delegation_budget_exhausted`).

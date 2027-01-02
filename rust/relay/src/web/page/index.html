@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Relay</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="page.css">
+</head>
+<body>
+  <header><h1>Relay</h1><a href="/board/">Team board</a></header>
+  <main>
+    <p class="notice" id="notice" role="status"></p>
+    <form id="entry" hidden>
+      <label for="code">Or enter the code that the command printed</label>
+      <div class="row"><input id="code" autocomplete="off" autocapitalize="none" spellcheck="false" required><button class="choice">Open</button></div>
+    </form>
+    <p class="notice" id="gaps"></p>
+    <div id="groups"></div>
+  </main>
+  <script src="session.js" defer></script>
+  <script src="page.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+# Service inspection validates the executable the manager launches
+
+- Status: superseded
+- Number until January 2027: D039
+
+Finding the relay script anywhere in an argument list did not prove the service ran it: a wrapper could precede Python, and launchd could override the executable with `Program`. Inspection now accepts the script only at position zero or immediately after the validated Python interpreter. When launchd supplies `Program`, it must be absolute and exactly match the first program argument; conflicting definitions are refused rather than rewritten. Systemd inspection checks an absolute `XDG_CONFIG_HOME` and the installer's `~/.config` location, ignores relative XDG values, deduplicates candidates by their resolved location while preserving receipt paths, and refuses distinct definitions as ambiguous. This preserves existing installer output while accepting a configured unit location. Repeated systemd `Environment` directives are retained in order (an empty directive resets them), matching installer output, while other duplicate directives remain refused. Quoted assignments are parsed before checking for configuration inside the checkout. Existing direct service definitions and their bytes remain unchanged.
