@@ -44,10 +44,18 @@ Use it when the user wants to:
   `tools/list` is authoritative.
 - see what needs the owner, what is stuck, what runs, what is done and what was decided with
   `agent-relay status` or owner MCP `get_relay_status { project?, since? }`; look there first.
-- ask the owner for a decision with `agent-relay ask "Question?" -o yes -o no` in a shell, also as a
-  worker. Add `--wait` only when nothing else can go on. In a worker, `agent-relay status` shows what
-  was decided in its project. In the owner's chat, record the owner's answer with
-  `agent-relay answer ID "exact words"`.
+  `agent-relay open` shows the owner the same in a browser, where the owner also answers.
+- ask the owner for a decision with MCP `request_decision { question, choices?, references? }`, also as a
+  worker or a member of a team. Give links, files or task IDs as `references`, so that the owner can look
+  without asking you. If your open question is badly worded, ask again with its ID as `revises`.
+  As the lead of a team, add `teamId`. Call it again with only the `id` to read the answer, and add
+  `waitMs` only when nothing else can go on. In the owner's chat, record the owner's exact words with
+  `settle_decision { id, answer }`, and never your own view. What you take them to mean goes into
+  `interpretation`, and where they were said into `source`. Clear up what is unclear in normal
+  conversation first, and settle only what the owner really answered. An agent that the owner added
+  to a project can do that too, an agent that Relay started cannot. In a team, ask your lead about the work with
+  `post_team_message`. Without MCP, `agent-relay ask "Question?" -o yes -o no` in a shell does the
+  same. In a worker, `agent-relay status` shows what was decided in its project.
 
 Handle small, clear requests directly without extra calls unless the user explicitly asks for
 delegation. For work that may benefit from delegation, read `get_delegation_policy` and
@@ -662,16 +670,18 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
 - Single-user local service. Every `/v1/` route needs the bearer token from
   `~/.config/agent-relay/token` (created `0600` on first start; the MCP tools send it). Anyone
   with the token can run every agent and read every stored task; `sessionId` is not access
-  control. Browser `Origin`s are rejected.
+  control. Only the page that `agent-relay open` starts works without the token: it trades a code
+  for a narrower session. Browser `Origin`s other than Relay's own address are rejected.
 - Binds to loopback (`A2A_RELAY_HOST`, default `127.0.0.1`) with no TLS. Any other
   address is refused.
 - `http` adapters receive the full prompt and must listen on a loopback address; redirects are
   never followed.
 - Recursive delegation is supported under a policy. Local command and stdio workers receive
   task-bound `AGENT_RELAY_WORKER_TOKEN` and `AGENT_RELAY_URL` values. Their worker MCP access
-  is limited to eligible agent discovery, delegation, direct-child task operations, and policy
-  and usage for their own task. The relay enforces per-agent `delegateTo`, rejects cycles, and
-  caps depth (`AGENT_RELAY_MAX_DELEGATION_DEPTH`, 2) and descendant tasks
+  is limited to eligible agent discovery, delegation, direct-child task operations, policy
+  and usage for their own task, and questions to the owner. The relay enforces per-agent
+  `delegateTo`, rejects cycles, and caps depth (`AGENT_RELAY_MAX_DELEGATION_DEPTH`, 2) and
+  descendant tasks
   (`AGENT_RELAY_MAX_DELEGATED_TASKS`, 20). This scopes API access, not same-user filesystem
   access. HTTP adapters receive no worker credential.
 - Every stored task keeps its full prompt, output, error, and cwd in memory, readable by any
@@ -699,9 +709,10 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
 
 | Symptom | Cause / fix |
 | --- | --- |
-| Relay exits with `Configuration error: ...` | Invalid registry; the message names the agent. |
-| Relay exits with `Address already in use` | Another relay is running; set `A2A_RELAY_PORT`. |
-| `404 unknown_agent` | `agentId` not in the registry, or reload after editing. |
+| Relay exits with `Configuration error: ...` | Invalid registry; the message names the file and the agent. |
+| Relay exits with `a relay already runs at ...` or `another program uses ...` | The port is taken. Use the relay that runs, or set `AGENT_RELAY_PORT`. |
+| `Relay is not running at ...` | Nothing answers there. The message names the command that starts Relay. |
+| `404 unknown_agent` | `agentId` not in the registry, or reload after editing; the message lists the agents that you can use. |
 | `400 cwd_not_allowed` | Per-task `cwd` is outside the agent's `allowedRoots`/`cwd`; add the root. |
 | `400 invalid_wait` | `waitMs` is not an integer from 1 to `A2A_RELAY_MAX_WAIT_MS`; the message names the range. The MCP `wait_task` and `delegate` clamp instead. |
 | `400 unknown_field` | A request field is misspelled or unsupported; the message names it. |

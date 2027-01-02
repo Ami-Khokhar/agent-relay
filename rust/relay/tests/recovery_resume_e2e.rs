@@ -3,12 +3,13 @@
 //! native relay process. No provider calls, no paid work, no live state.
 
 mod ending;
+mod ports;
 
 use serde_json::{json, Value};
 use std::{
     fs,
     io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -173,11 +174,7 @@ struct Server {
 }
 impl Server {
     fn start(root: &Path, registry: &Path) -> Server {
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = ports::free_port();
         let log = root.join("server.log");
         let log_out = fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
         let log_err = log_out.try_clone().unwrap();

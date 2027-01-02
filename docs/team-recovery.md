@@ -52,7 +52,7 @@ of authorization never claims the remote process stopped.
 
 ## Only the current attempt can commit
 
-`team_dispatch::persist_with_generation` is the atomic compare-and-set
+`teams::dispatch::persist_with_generation` is the atomic compare-and-set
 commit path (used by `persist_with_timeout` with no generation, and by the
 engine's team writer). Its single `UPDATE` in an `IMMEDIATE` transaction
 lands only when all of these hold:
@@ -64,7 +64,7 @@ lands only when all of these hold:
 
 A late result from a superseded or stale-generation attempt changes zero
 rows, emits no `attempt` event, and returns `Ok` so engine writer queues
-drop it instead of retrying forever. `team_recovery::recover` applies the
+drop it instead of retrying forever. `teams::recovery::recover` applies the
 same guard and outcome mapping when it settles orphaned attempts at
 startup. Any future commit path for team attempt outcomes must go through
 the same CAS (or replicate its guards in the same transaction); a bare
@@ -72,7 +72,7 @@ the same CAS (or replicate its guards in the same transaction); a bare
 
 ## Creating a successor
 
-`team_recovery::create_successor` creates the single authorized successor for a
+`teams::recovery::create_successor` creates the single authorized successor for a
 prior attempt:
 
 - Runs in one `IMMEDIATE` transaction, so racing recovery requests
@@ -109,7 +109,7 @@ assignment/revision still yields `request_id_conflict`.
   ambiguous `submission_unknown`/`uncertain` attempt is never dispatched
   again automatically. Recovery policy (#879) decides, with owner
   authority, when an uncertain attempt may be superseded, and then
-  `team_recovery::create_successor` does it.
+  `teams::recovery::create_successor` does it.
 - Restart between supersession and dispatch: the successor row is durable
   before dispatch, so after reopen the successor remains the single
   authorized attempt, a delivered old result is rejected by the CAS, and
@@ -118,23 +118,23 @@ assignment/revision still yields `request_id_conflict`.
 
 ## Migration
 
-`team_db::open_write` runs an additive, idempotent migration
+`teams::db::open_write` runs an additive, idempotent migration
 (`ensure_attempt_columns`): missing columns are added, `worker` is
 backfilled from the assignment participant where possible,
 `authorization_generation` defaults to 1, `outcome` is derived from
 `status` per the table above, and the unique partial index is created.
 Prompt, result and status of old rows are untouched. Fresh databases get
-the same columns from `team_schema.sql`. Running the migration twice is a
+the same columns from `teams/schema.sql`. Running the migration twice is a
 no-op (covered by `write_open_migrates_legacy_attempts_idempotently`).
 
 ## Fixtures for downstream PRs
 
 Tests set up disposable state the same way existing team tests do:
-`team_schema.sql` into a temp `teams.sqlite3`, insert run/participant/
-assignment/attempt rows, then drive module APIs (`team_attempt::prepare`,
-`team_dispatch::persist`, `team_dispatch::persist_with_generation`,
-`team_recovery::recover`, `team_recovery::decide_with_policy`).
-See `recovery_fixture()` in `team_recovery.rs` tests for a ready-made
+`teams/schema.sql` into a temp `teams.sqlite3`, insert run/participant/
+assignment/attempt rows, then drive module APIs (`teams::attempt::prepare`,
+`teams::dispatch::persist`, `teams::dispatch::persist_with_generation`,
+`teams::recovery::recover`, `teams::recovery::decide_with_policy`).
+See `recovery_fixture()` in `teams/recovery.rs` tests for a ready-made
 fixture (interrupted prior attempt, one assignment, its source and worktree
 folders, a process that has ended). No paid calls, network or live workers
 are needed.
@@ -145,7 +145,7 @@ relay refuses symlinked database paths.
 
 ## Structured periodic checkpoints (#880, E6)
 
-`team_checkpoint` persists structured checkpoints in a lazily created
+`teams::checkpoint` persists structured checkpoints in a lazily created
 `structured_checkpoints` table in the existing `teams.sqlite3` (no schema
 file changes; created idempotently on first use, including old DBs):
 
@@ -198,9 +198,9 @@ insert), so a partial checkpoint is never visible and no sequence is
 consumed.
 ## Lead loss, independent continuation and owner notices (#882, E9)
 
-`team_lead_loss.rs` owns durable lead lifecycle on top of the attempt
+`teams/lead_loss.rs` owns durable lead lifecycle on top of the attempt
 ledger above. Lazy tables (created idempotently by the module, not in
-`team_schema.sql`): `e9_lead_state(run_id, lead, generation, status,
+`teams/schema.sql`): `e9_lead_state(run_id, lead, generation, status,
 previous_lead, abandoned_expires_at)` with status `active` /
 `disconnected` / `lead_failed` / `owner_cancelled`;
 `e9_assignment_authority(assignment_id, independent_completion)`;
@@ -212,7 +212,9 @@ token works only for the current lead's `disconnect`/`fail`/`reconnect`):
 
 - `GET /v1/teams/{id}/lead` — lead status, continuations, remote stops,
   notices (ids only).
-- `POST /v1/teams/{id}/lead/{disconnect,fail,reconnect,cancel,replace}` —
+- `POST /v1/teams/{id}/lead/disconnect`, `POST /v1/teams/{id}/lead/fail`,
+  `POST /v1/teams/{id}/lead/reconnect`, `POST /v1/teams/{id}/lead/cancel` and
+  `POST /v1/teams/{id}/lead/replace` —
   `replace` needs `{"ownerOptIn":true,"newLeadId":<existing participant>,
   "expectedGeneration":N}` and transfers authority atomically
   (generation + 1, previous lead recorded and its token revoked).
@@ -228,11 +230,11 @@ Assignment bodies accept `"independentCompletion":true` (default false,
 stored at assignment time and never widened by recovery) and an optional
 integer `"leadGeneration"`. Stale generations, lead absence and cancelled
 runs refuse new assignment/dispatch (`stale_lead_generation`,
-`lead_unavailable`, `lead_cancelled`); `team_lifecycle` lead actions
+`lead_unavailable`, `lead_cancelled`); `teams::lifecycle` lead actions
 apply the same generation check when supplied.
 
 On lead disconnect/failure, and at startup (`service.rs` calls
-`team_lead_loss::reconcile` after `team_recovery::recover`), healthy
+`teams::lead_loss::reconcile` after `teams::recovery::recover`), healthy
 attempts whose original authority allows independent completion and whose
 parent authority has not expired are left running untouched — one durable
 `lead_loss_continuation` event per attempt, results preserved through the
@@ -248,8 +250,8 @@ stopped. Notice/event bodies carry run/task/attempt/notice ids and the
 next action (`#737` workspace-inbox contract), never prompts or results.
 ## Owner-controlled recovery (#879, E8)
 
-`team_recovery` adds a lazy ledger table `team_recovery_offers` (created
-idempotently by the recovery module, not in `team_schema.sql`) keyed by the
+`teams::recovery` adds a lazy ledger table `team_recovery_offers` (created
+idempotently by the recovery module, not in `teams/schema.sql`) keyed by the
 prior attempt id. Each row records `state`
 (`needs_owner`, `paused`, `successor_created`, `cancelled`, `declined`, `exhausted`,
 `reconciled_completed`), `stop_status` (`unknown`, `confirmed_stopped`,
@@ -269,8 +271,8 @@ start `ambiguous`. A cancelled attempt's offer stays `cancelled` across
 restarts.
 
 When an offer is first recorded -- at startup recovery or live via
-`team_dispatch::persist_with_generation` calling
-`team_recovery::on_attempt_settled` after a terminal
+`teams::dispatch::persist_with_generation` calling
+`teams::recovery::on_attempt_settled` after a terminal
 failed/cancelled/timed_out/submission_unknown/interrupted commit -- the
 owner (or the lead, when a lead participant with an agent exists and is not
 disconnected/failed) is notified exactly once. Startup recovery also
@@ -370,7 +372,7 @@ no substitute target is ever used. No rule leaves the offer asking the
 owner. The legacy `auto_resume` limit/policy behavior is unchanged.
 
 The legacy `POST /v1/teams/{run}/resume` route keeps its behavior when no
-recovery offer exists, and is gated by `team_recovery::resume_gate` when
+recovery offer exists, and is gated by `teams::recovery::resume_gate` when
 one does. With an existing offer for an editing attempt, resume instead
 verifies the writer stopped and continues the same workspace through the
 recovery path (no checkpoint rewind); without an offer it still checks recorded

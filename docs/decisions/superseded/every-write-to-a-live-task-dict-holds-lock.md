@@ -1,0 +1,6 @@
+# Every write to a live task dict holds LOCK
+
+- Status: superseded
+- Number until January 2027: D050
+
+A task's dict is read for every listing, single-task read, long poll, replay, submission answer and cancellation (`visible()`), and it is written from the worker side as the task starts and finishes: `_drain` stamps `_extra_args`, `_sandbox`, `_adapter`, `startedAt` and the deadline, `_spawn` records `_proc`, and `_finish`/`_release`/`cancel_task` add or remove the terminal fields. Rendering outside the lock meant a poll that overlapped a start or a finish raised `RuntimeError: dictionary changed size during iteration` and answered `500 request_failed` (#334), and the same class of bug came back when the worker thread stamped `_deadline` after `_drain` had already published the running task. The relay therefore holds one rule: a write to a task dict that `TASKS` holds is performed while `LOCK` is held — the dispatch fields are stamped before the worker thread exists, and `visible()` builds its whole snapshot inside the lock (`LOCK` is reentrant, so a caller that already holds it stays correct). Consequence: a new task field must be written under `LOCK`, or set before the task is published to `TASKS`, and no reader may render a task dict outside it; a worker-side insert outside the lock is a bug even when the window looks too small to hit.

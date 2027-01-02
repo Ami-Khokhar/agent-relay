@@ -1,9 +1,9 @@
 mod ending;
+mod ports;
 
 use serde_json::{json, Value};
 use std::{
     fs,
-    net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -49,7 +49,7 @@ fn req(port: u16, method: &str, path: &str, token: Option<&str>, body: &Value) -
     (status, text, value)
 }
 fn start() -> Server {
-    let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let port = ports::free_port();
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().subsec_nanos();
     let raw = std::env::temp_dir().join(format!("relay-continuations-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&raw).unwrap();

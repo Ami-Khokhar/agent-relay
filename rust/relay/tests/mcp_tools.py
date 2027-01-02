@@ -1,4 +1,3 @@
-import errno
 import json
 import os
 import queue
@@ -399,7 +398,7 @@ class ArtifactTools(Tools):
         seen = [self.refusal(name, args) for name, args in cases]
         seen.append(self.refusal('list_artifacts', {}, {'AGENT_ARTIFACTS_URL': 'http://127.0.0.1:1'}))
         self.assertEqual(seen[-1]['error'], 'relay_unreachable')
-        assert_recorded_answer(self, 'artifact refusals', seen, TMP=self.tmp, ECONNREFUSED=f'Errno {errno.ECONNREFUSED}')
+        assert_recorded_answer(self, 'artifact refusals', seen, TMP=self.tmp)
 
     def test_no_credential_is_sent_and_odd_replies_read(self):
         replies = {'status': 200, 'body': b'{}'}
@@ -533,7 +532,7 @@ class Autostart(unittest.TestCase):
         replies = [json.loads(line)['result'] for line in out.splitlines()]
         self.assertEqual([bool(r.get('isError')) for r in replies], [False] * 8, out)
         # A second daemon would have failed to bind and said so in the shared log.
-        self.assertNotIn('in use', self.log.read_text().lower())
+        self.assertNotIn('already runs at', self.log.read_text())
         self.assertEqual(len(self.daemons()), 1)
 
     def assert_nothing_started(self, name, env=None):

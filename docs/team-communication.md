@@ -74,6 +74,8 @@ Only the lead assigns work and changes scope. A participant may ask, propose, ch
 | Answer a needs-answer item | Yes | Yes | Yes, when addressed to it |
 | Reopen a needs-answer item | Yes | Yes | Yes, if it asked |
 | Acknowledge an item | Yes | Yes | Yes |
+| Ask the owner for a decision | Yes | Yes | Yes, and the lead gets a copy of the answer |
+| Record what the owner answered in a chat | Yes | Yes, as reported | No |
 | Read the board | Yes | Yes | Read-only view of its run |
 
 A participant credential is scoped to one run and one participant. It cannot list runs or perform lead operations. The human owner remains final authority and can stop, close, or overrule any run. No message, approval, or acknowledgment transfers authority; only the owner's explicit act does.
@@ -106,7 +108,7 @@ The blocking `wait_team_messages` tool is removed. No agent should block in a wa
 
 ## Sandbox boundary
 
-A read-only team task may reach only the relay's team-message surface: its own filtered team view, team messages, its inbox, and acknowledgment. It may not reach the task API, workflows, the board, artifacts, other participants' records, or any write route. Every existing write denial stays.
+A read-only team task may reach only the relay's team-message surface: its own filtered team view, team messages, its inbox, acknowledgment, and the questions to the owner. It may not reach the task API, workflows, the board, artifacts, other participants' records, or any write route. Every existing write denial stays.
 
 This is a narrowing of the relay surface, not a new general sandbox. The file and git protections for read-only tasks remain as described in [README.md](../README.md#read-only-tasks). The team-message rule exists so a review can read what it was asked and answer it without gaining the ability to assign, dispatch, publish, or mutate run state.
 

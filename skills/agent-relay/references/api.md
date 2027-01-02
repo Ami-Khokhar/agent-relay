@@ -5,10 +5,12 @@ The HTTP service is the source of truth. MCP tools are a thin proxy over it.
 Every `/v1/` route requires `Authorization: Bearer <token>`. The token is
 `AGENT_RELAY_TOKEN`, else the file `~/.config/agent-relay/token` (override with
 `AGENT_RELAY_TOKEN_FILE`), which the relay creates with mode `0600` on first start. A request
-without the token gets `401 unauthorized`. Requests
-carrying an `Origin` header are refused unless that origin is listed in
-`AGENT_RELAY_ALLOWED_ORIGINS` (meant for non-browser clients; the relay sends no CORS
-headers). Error responses close the connection. `GET /healthz` needs no token.
+without the token gets `401 unauthorized`. `POST /v1/page/sessions` takes a
+code instead of the token and returns a second, narrower credential (see [The page](#the-page)).
+Requests carrying an `Origin` header are refused unless it names Relay's own address, where
+only the built-in pages run, or is listed in `AGENT_RELAY_ALLOWED_ORIGINS` (meant for
+non-browser clients; the relay sends no CORS headers). Error responses close the connection.
+`GET /healthz` needs no token.
 
 ## HTTP endpoints
 
@@ -129,7 +131,7 @@ then) says whether the relay also runs it under a sandbox that blocks writes und
 `cwd`, the agent's `allowedRoots` and the git metadata of the `cwd` (a worktree's too), renaming or
 deleting any directory above those trees, reading the relay token, and — for an ordinary task —
 connecting to the relay port. A team task with a communicable participant capability may reach only
-its own filtered team view, team messages, inbox, and acknowledgment on that port; if the relay
+its own filtered team view, team messages, inbox, acknowledgment, and the questions to the owner on that port; if the relay
 process carries an owner token in `AGENT_RELAY_TOKEN`/`A2A_RELAY_TOKEN`, that dispatch is refused
 with `409 team_owner_token_exposed` instead. The sandbox does not block reads, other network access, or
 writes made for the agent by other local services; see the README section "What the sandbox blocks,
@@ -176,11 +178,13 @@ Body:
 Local `command` and `stdio` workers receive `AGENT_RELAY_WORKER_TOKEN` and
 `AGENT_RELAY_URL` while their task is running. The credential is bound to that live
 parent and revoked when the task finishes or is cancelled. Worker MCP exposes
-`list_agents`, `delegate`, `get_task`, `list_tasks`, `wait_task`, `cancel_task`,
-`get_usage`, and `get_delegation_policy`. Worker task reads and cancellation address
-direct children only. `delegate` attaches the current parent automatically. A submitted
-`parentTaskId` cannot override it. Policy and usage use the current worker task scope.
-It can also ask the owner and read the [decisions](#decisions) of its project.
+`list_agents`, `preview_task`, `delegate`, `get_task`, `list_tasks`, `wait_task`,
+`cancel_task`, `inspect_output`, `read_output_page`, `get_usage`,
+`get_delegation_policy`, and `request_decision`. Worker task reads and
+cancellation address direct children only. `delegate` attaches the current parent
+automatically. A submitted `parentTaskId` cannot override it. Policy and usage use the
+current worker task scope. It can ask the owner and read the [decisions](#decisions) of its
+project.
 Other `/v1/` routes are denied, including owner-level task, workflow, team, admin,
 artifact, and preference mutation routes. Requests without a worker credential fail
 closed and do not fall back to the owner token or start a relay service.
@@ -236,8 +240,9 @@ ten `items`: the newest first, but in `needsYou` the ones that wait longest firs
 has `kind`, `id`, `project` (`{id, name}` or `null`), `agent` and `at`. Where they apply it
 also has `teamId`, `title`, `status` (`queued` or `running`), `why` (the reason that Relay recorded, without text from the worker) and
 `next` (a command, or words for the agent with the tool or route). A question to the owner
-can have `choices`, `answer` and `reportedBy` (who recorded the answer, when it was not the
-owner). It and its answer are cut after 2000 characters, which only older ones exceed. Other
+can have `choices`, `revision`, and `references` while it is open. Then it has `answer`, and `reportedBy`,
+`source` and `interpretation` from the agent that recorded the answer, when it was not the owner. It and
+its answer are cut after 2000 characters, which only older ones exceed. Other
 text is cut after 200 characters.
 
 | Group | Kinds |
@@ -253,30 +258,57 @@ store could not be read, and names it.
 
 ### Decisions
 
-One list of the questions to the owner, from workers, team leads and the owner's own agents.
-`agent-relay ask` and `agent-relay answer` use these routes.
+One list of the questions to the owner, from workers, teams, agents of a project and the owner's
+own agents.
+The MCP tools `request_decision` and `settle_decision` and the commands `agent-relay ask` and
+`agent-relay answer` use these routes.
 
 | Route | Who | What |
 |---|---|---|
-| `POST /v1/decisions` | owner, worker | Ask: `question`, and optionally `choices` (at most 10) and `requestId`. The owner also sends `cwd`, the folder whose project it belongs to, and `by`. Returns `201`, or `200` with the same question for the same `requestId` or the same open question of the same asker. For a worker that also holds after the answer, which is then in the reply. |
-| `GET /v1/decisions` | owner, worker | `count` and `decisions`, open ones first and then the 100 settled last. `state=open` or `settled` narrows it, and so does `project=ID` for the owner. |
-| `GET /v1/decisions/:id` | owner, worker | One question. `waitMs` waits for its answer, with the limits of `GET /v1/tasks/:id`. |
-| `POST /v1/decisions/:id/answer` | owner | `answer`, and `by`: your name when you pass an answer on, also when the owner typed it in a chat. Only `agent-relay answer` in a terminal sends `owner`, and Relay believes it. Returns the `decision` and a `message` that says who hears it. |
+| `POST /v1/decisions` | everyone | Ask: `question`, and optionally `choices` (at most 10), `references` (at most 10 links, files or task IDs that show the background), and `requestId` or `revises`. The owner also sends `cwd`, the folder whose project it belongs to, and `by`, or only `teamId` to ask as the lead of that team, whose inbox then gets the answer. Returns `201`, or `200` with the same question for the same `requestId`. Without a `requestId`, the same words, choices and references of the same asker are the same question while it is open. For a worker that also holds after the answer, which is then in the reply. |
+| `GET /v1/decisions` | everyone | `count` and `decisions`, open ones first and then the 100 settled last. `state=open` or `settled` narrows it, and so does `project=ID` for the owner. |
+| `GET /v1/decisions/:id` | everyone | One question. `waitMs` waits for its answer or its change, with the limits of `GET /v1/tasks/:id`. |
+| `POST /v1/decisions/:id/answer` | owner, agent of the project | `answer`. An agent that passes it on can add `source`, where the owner said it, and `interpretation`, what it takes the words to mean. An agent of the project is recorded by its own name. The owner also sends `by`: your name when you pass an answer on, also when the owner typed it in a chat. Only the page and `agent-relay answer` in a terminal send `owner`, and Relay believes it. Returns the `decision` and a `message` that says who hears it. |
 
-A worker sees the questions of its task's project. A team participant gets
-`403 lead_required`, and the message says how to ask its lead. A question and an answer have
-at most 2000 characters. `409 question_resolved` carries the first answer,
-`409 request_id_conflict` means that the `requestId` belongs to another question, and
-`429 too_many_open_questions` that five questions of this worker are open.
+A worker sees the questions of its task's project, a team participant those of its team and its
+project, and an agent of a project those of this project. An answer to a team participant goes to
+its inbox and to the lead's. A worker and a team participant get `403 owner_required` when they
+answer. A question, an answer and an `interpretation` have at most 2000 characters, a reference and a
+`source` at most 500. Relay does not look whether a link works. `409 question_resolved` carries the first answer. The same answer, `source` and
+`interpretation` from the same recorder are a repeat with `200`.
+`409 request_id_conflict` names the other question that the `requestId` belongs to, and
+`429 too_many_open_questions` means that five questions of this agent are open. The former
+`/v1/teams/{teamId}/questions` answers `410` and names the tool that took its place.
+
+An ID names exact words. `revises` with the ID of your own open question puts new words, choices and
+references in its place, under a new ID. Give all of them again. Whoever answers, reads or waits with the
+earlier ID then gets `409 question_changed`, or `409 question_resolved` once there is an answer, with the
+changed question in `decision`. Nothing is recorded, and a wait ends at once. A question can change ten
+times, and then it is `429 too_many_changes`.
 
 A decision has `id`, `project`, `teamId`, `taskId`, `askedBy`, `askedAt`, `question`,
-`choices`, `answer`, `recordedBy` and `answeredAt`.
+`choices`, `answer`, `recordedBy` and `answeredAt`. Only when there is one, it also has `references`,
+`revision` (2 after the first change), `source` and `interpretation`. `GET /v1/decisions/:id` also has
+`earlier`, the words before with their IDs. The tools leave that out.
+
+### The page
+
+`agent-relay open` uses these routes. An agent has no use for them.
+
+| Route | Who | What |
+|---|---|---|
+| `POST /v1/page/codes` | owner | `201` with a `code` that works once, for one minute. |
+| `POST /v1/page/sessions` | anyone with a code | Trades `code` for a `session`, a bearer token for twelve hours or until Relay restarts. `401 invalid_code` means that the code was used or is too old. |
+
+A session may use `GET /v1/status`, `GET /v1/teams`, `GET /v1/teams/:id` and
+`POST /v1/decisions/:id/answer`. Every other route is `403 forbidden`.
 
 ### `GET /v1/tasks/:id`
 
 Returns the current task. Terminal tasks additionally include `startedAt`, `finishedAt`,
 and usually `output` / `error` / `outputTruncated`. A terminal task that was evicted to make
-room returns `404 unknown_task`, and its `requestId` is released.
+room returns `404 unknown_task`. Its `requestId` stays taken for seven days: the same request
+again returns the earlier task without its output.
 
 Add `?waitMs=<ms>` to long-poll: the server holds the request until the task is terminal or
 the wait elapses (maximum `A2A_RELAY_MAX_WAIT_MS`). A value that is not an integer from 1 to
@@ -523,6 +555,9 @@ Workflows: `queued`, `running`, `completed`, `failed`, `cancelled`. Workflow ste
 
 ## Error responses
 
+`message` says in a sentence what failed and what to do next, where Relay knows it. Programs
+compare `error` and the status, never `message`.
+
 | Status | `error` | Meaning |
 | --- | --- | --- |
 | 400 | `invalid_json`, `invalid_request`, `input_required`, `invalid_session_id`, `invalid_request_id`, `invalid_timeout`, `invalid_cwd`, `cwd_not_allowed`, `unknown_field`, `invalid_options`, `unknown_option`, `invalid_option_value`, `invalid_read_only`, `read_only_unsupported`, `cwd_required`, `invalid_input`, `invalid_wait`, `invalid_after`, `configuration_error` | Malformed request or registry. |
@@ -534,7 +569,7 @@ Workflows: `queued`, `running`, `completed`, `failed`, `cancelled`. Workflow ste
 | 413 | `command_input_too_large`, `role_input_too_large` (and body-too-large) | Input plus a role's instructions, or the body, exceeds a limit. |
 | 429 | `delegation_budget_exhausted` | The root task's tree already created `AGENT_RELAY_MAX_DELEGATED_TASKS` tasks. |
 | 500 | `request_failed` | Unexpected server error (includes `message`). |
-| 503 | `agent_not_launchable` | A new direct task targeted the still-current local worker entry with a known blocked command or effective cwd. Includes a blocked `launchability` object. No task is created; an otherwise valid idempotent replay takes precedence. Admission checks run outside the shared lock and may become stale; dispatch repeats the check before actual process startup. |
+| 503 | `agent_not_launchable` | A new direct task targeted the still-current local worker entry with a known blocked command or effective cwd. Includes a blocked `launchability` object. No task is created; an otherwise valid idempotent replay takes precedence. Admission checks run outside the shared lock and may become stale. The start of the process is the final check: when it fails, the task ends as `failed` and names the reason. |
 | 429 | `queue_full` | The store is full of tasks that are not finished. |
 | 503 | `workflow_capacity_reached`, `device_pressure` | 100 runs are unfinished (submissions and resumes alike); or a workflow submission while the host verdict is at or above the relay's admitBelow line, with the reading attached. |
 
@@ -597,6 +632,8 @@ the underlying Relay task.
 | `get_delegation_policy` | `{ workspace?, sessionId?, taskId? }` | Effective preference policy for a scope. |
 | `get_usage` | `{ workspace?, sessionId?, taskId? }` | Current concurrency and optional task-tree usage. |
 | `propose_policy_change` | `{ changes, reason, workspace?, sessionId?, taskId? }` | Creates a pending suggestion for an owner; it does not apply the change. |
+| `request_decision` | `{ question, choices?, references?, revises?, requestId?, teamId? }` or `{ id, waitMs? }` | Asks the owner, or reads one question. Returns the [decision](#decisions). `answer` is null until the owner answered, also when `waitMs` ended first. A `waitMs` above the relay limit is clamped to it. A lead gives `teamId`; otherwise the question belongs to the project of the folder that the MCP server runs in, and for a worker to that of its task. |
+| `settle_decision` | `{ id, answer, source?, interpretation? }` | Records the exact words that the owner gave in the chat, and apart from them where that was and what you take them to mean. Only with the owner's credential, or as an agent of the project. The name of the MCP client, or of that agent, is recorded with them, and every reader sees the answer as reported by it. |
 | `list_policy_changes` | `{}` | Global delegation preference change history. |
 
 Each result is returned as `content: [{ type: "text", text: "<json>" }]` plus

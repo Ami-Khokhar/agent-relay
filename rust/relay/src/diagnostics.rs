@@ -5,7 +5,7 @@
 //! not used), never creates a task or retries a submission, and never copies
 //! a token or registry secret into the report.
 use serde_json::{json, Value};
-use crate::service_definition::RELAY_LOG;
+use crate::install::service_definition::RELAY_LOG;
 use std::{io::{Read, Seek, SeekFrom}, path::PathBuf, time::Duration};
 
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -134,8 +134,7 @@ fn caller_layer(reachable: bool, endpoint: Value, reason: &str, message: &str) -
 fn daemon_layer(reachable: bool, healthy: Option<bool>, answer: Value, versions: &Value, reason: &str) -> Value {
     json!({"reachable":reachable,"healthy":healthy,"revision":answer["revision"],"startedAt":answer["startedAt"],"installedVersion":versions["installedVersion"],"runningMcpVersion":versions["runningMcpVersion"],"mcpRestartRequired":versions["mcpRestartRequired"],"reason":reason})
 }
-/// Probe the unauthenticated health route. Only called from a caller that
-/// already reached the relay, so an unreachable caller never claims health.
+/// Probe the health route, which needs no token.
 fn daemon_probe(base: &url::Url, versions: &Value, stale: bool) -> (Value, Option<bool>) {
     match probe(base, "GET", "/healthz", None, None) {
         Probe::Answered(200, Some(body)) if body["ok"] == true =>
@@ -147,13 +146,13 @@ fn daemon_probe(base: &url::Url, versions: &Value, stale: bool) -> (Value, Optio
 }
 fn service_layer() -> Value {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let Some(job) = crate::service_definition::defined_relay(&home) else {
+    let Some(job) = crate::install::service_definition::defined_relay(&home) else {
         return match crate::stores::folder() {
             Ok(state) => json!({"definition":null,"state":state,"log":Some(state.join(RELAY_LOG)).filter(|log| log.exists())}),
             Err(problem) => json!({"definition":null,"problem":problem}),
         };
     };
-    let installed = crate::service_definition::installed_relay(&home, &job.kind)
+    let installed = crate::install::service_definition::installed_relay(&home, &job.kind)
         .and_then(|relay| relay.ok_or_else(|| "the Python relay is installed; `agent-relay install` says how to replace it".into()))
         .and_then(|relay| Ok((crate::install::kept(&relay)?, relay)));
     match installed {
@@ -172,18 +171,27 @@ fn last_line(log: &str) -> Option<String> {
     text.lines().rev().find(|line| !line.trim().is_empty()).map(|line| line.trim().chars().take(300).collect())
 }
 
+fn another_port(service: &Value, base: &url::Url) -> Option<String> {
+    let (port, asked) = (service["port"].as_u64()?, base.port_or_known_default()?);
+    (port != u64::from(asked)).then(|| format!("The relay service listens on port {port}, and this asks port {asked}: fix or remove AGENT_RELAY_URL and AGENT_RELAY_PORT."))
+}
+
+pub(crate) fn service_on_another_port(base: &url::Url) -> Option<String> {
+    another_port(&service_layer(), base)
+}
+
 fn service_that_does_not_answer(service: &Value, base: Option<&url::Url>) -> Option<String> {
     let definition = service["definition"].as_str()?;
     if let Some(problem) = service["problem"].as_str() {
         return Some(format!("The relay service {definition} cannot be used: {problem}."));
     }
-    let (port, asked) = (service["port"].as_u64()?, base?.port_or_known_default()?);
-    if port != u64::from(asked) {
-        return Some(format!("The relay service listens on port {port}, and this asks port {asked}: fix or remove AGENT_RELAY_URL and AGENT_RELAY_PORT."));
+    if let Some(step) = another_port(service, base?) {
+        return Some(step);
     }
     let log = service["log"].as_str()?;
     let last = last_line(log).map_or("Its log is empty.".into(), |line| format!("The last line of its log is: {line}"));
-    Some(format!("The relay service is installed and does not answer. {last} `agent-relay install` starts it again, and `agent-relay rollback` returns to the version before."))
+    let back = if service["rollback"].is_object() { ", and `agent-relay rollback` returns to the version before" } else { "" };
+    Some(format!("The relay service is installed and does not answer. {last} `agent-relay install` starts it again{back}."))
 }
 
 fn identity_of(detail: &Value) -> Value {
@@ -196,9 +204,13 @@ fn null_worker(id: &str, require: Option<&str>) -> Value {
     worker_layer(id, Value::Null, json!({"harness":null,"provider":null,"model":null}), Caps::default(), require)
 }
 fn fetch_worker(base: &url::Url, token: &str, id: &str, require: Option<&str>, check: bool) -> (Value, Option<Diag>) {
-    let path = format!("/v1/agents/{}", crate::owner_tools::segment(id));
+    let path = format!("/v1/agents/{}", crate::mcp::owner_tools::segment(id));
     match probe(base, "GET", &path, Some(token), None) {
-        Probe::Answered(404, _) => (null_worker(id, require), Some(diag("worker_unknown_agent", "No agent with this id; list agents and use an exact id.", true, false))),
+        Probe::Answered(404, reply) => {
+            let mut layer = null_worker(id, require);
+            layer["message"] = json!(reply.as_ref().and_then(|r| r["message"].as_str()).filter(|m| !m.contains(token)));
+            (layer, Some(diag("worker_unknown_agent", "No agent with this id; list agents and use an exact id.", true, false)))
+        }
         Probe::Answered(200, Some(body)) => {
             let detail = &body["agent"];
             let mut readiness = detail["readiness"].clone();
@@ -219,7 +231,7 @@ fn fetch_worker(base: &url::Url, token: &str, id: &str, require: Option<&str>, c
 /// The shared report. `agent`/`require`/`check` mirror the CLI flags and the
 /// MCP `get_relay_status` diagnostic arguments.
 pub(crate) fn diagnose(agent: Option<&str>, require: Option<&str>, check: bool) -> Value {
-    let versions = crate::owner_tools::version_evidence();
+    let versions = crate::mcp::owner_tools::version_evidence();
     let stale = versions["mcpRestartRequired"] == true;
     let agent = agent.filter(|s| !s.is_empty());
     let require = require.filter(|r| REQUIREMENTS.contains(r));
@@ -233,9 +245,10 @@ pub(crate) fn diagnose(agent: Option<&str>, require: Option<&str>, check: bool) 
     if let Ok(base) = crate::client::base_url() {
         let endpoint = json!(base.origin().ascii_serialization());
         match crate::client::token() {
-            Err(_) => {
+            Err(problem) => {
                 caller_reason = "token_unavailable";
-                caller = caller_layer(false, endpoint, "token_unavailable", "No owner token is available from AGENT_RELAY_TOKEN or the token file.");
+                (daemon, daemon_healthy) = daemon_probe(&base, &versions, stale);
+                caller = caller_layer(daemon["reachable"] == true, endpoint, "token_unavailable", &problem);
             }
             Ok(token) => {
                 let (reason, reachable, message) = match probe(&base, "GET", "/v1/agents", Some(&token), None) {
@@ -267,8 +280,16 @@ pub(crate) fn diagnose(agent: Option<&str>, require: Option<&str>, check: bool) 
     let verdict = decide(caller_reason, daemon_healthy, stale, found);
     let service = service_layer();
     let base = crate::client::base_url().ok();
-    let silent = Some(&service).filter(|_| verdict.reason == "caller_cannot_reach_relay");
-    let next = silent.and_then(|service| service_that_does_not_answer(service, base.as_ref())).unwrap_or(verdict.next.into());
+    let no_token_yet = crate::client::token_path().is_some_and(|path| std::fs::symlink_metadata(path).is_err());
+    let next = match verdict.reason {
+        "caller_cannot_reach_relay" => service_that_does_not_answer(&service, base.as_ref()),
+        "caller_token_unavailable" if !no_token_yet => caller["message"].as_str().map(|problem| format!("{problem}.")),
+        "caller_token_unavailable" if caller["reachable"] == false => service_that_does_not_answer(&service, base.as_ref())
+            .or(Some("Start Relay with `agent-relay serve`, or as a service with `agent-relay install`. The first start creates the token file.".into())),
+        "worker_unknown_agent" => worker["message"].as_str().map(str::to_owned),
+        _ => None,
+    };
+    let next = next.unwrap_or(verdict.next.into());
     let ok = verdict.reason == "ok";
     json!({"ok":ok,"diagnosis":{"ok":ok,"reason":verdict.reason,"nextAction":next,"ownerInputRequired":verdict.owner,"retrySafe":verdict.retry},"layers":{"caller":caller,"daemon":daemon,"worker":worker,"service":service}})
 }
@@ -373,6 +394,16 @@ mod tests {
         assert_eq!(decide("ok", Some(true), true, Some(worker)).reason, "worker_busy");
         assert_eq!(decide("ok", Some(true), true, None).reason, "mcp_stale");
         assert_eq!(decide("ok", Some(true), false, None).reason, "ok");
+    }
+
+    #[test]
+    fn a_silent_service_names_rollback_only_when_a_version_is_kept() {
+        let base = url::Url::parse("http://127.0.0.1:43999").unwrap();
+        let mut service = json!({"definition":"relay.plist","port":43999,"log":"/nonexistent/relay.log","rollback":null});
+        let without = service_that_does_not_answer(&service, Some(&base)).unwrap();
+        assert!(without.contains("`agent-relay install`") && !without.contains("rollback"), "{without}");
+        service["rollback"] = json!({"revision":{"version":"0.4.0"},"replacedAt":1});
+        assert!(service_that_does_not_answer(&service, Some(&base)).unwrap().contains("`agent-relay rollback`"));
     }
 
     #[test]

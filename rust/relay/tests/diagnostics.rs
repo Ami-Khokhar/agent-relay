@@ -1,4 +1,5 @@
 mod ending;
+mod ports;
 
 use serde_json::{json, Value};
 use std::{fs, io::{Read, Write}, net::TcpListener, os::unix::fs::PermissionsExt, path::{Path, PathBuf}, process::{Child, Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
@@ -35,7 +36,7 @@ fn make_dir() -> PathBuf {
     fs::canonicalize(&dir).unwrap()
 }
 fn start(dir: &Path, registry_text: &str) -> Server {
-    let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let port = ports::free_port();
     fs::create_dir_all(dir.join("state")).unwrap();
     let agents = dir.join("agents.json");
     fs::write(&agents, registry_text).unwrap();
@@ -178,7 +179,10 @@ fn diagnostics_report_separates_caller_daemon_and_worker() {
     assert_diag(&web, "worker_capability_unsupported", false, false);
     assert!(!web.to_string().contains("planted-diagnose-secret"), "{web}");
     assert_diag(&cli_json(&dir, BIN, &url, Some(TOKEN), &["--agent", "web", "--json"]), "worker_unknown", false, true);
-    assert_diag(&cli_json(&dir, BIN, &url, Some(TOKEN), &["--agent", "nope", "--json"]), "worker_unknown_agent", true, false);
+    let unknown = cli_json(&dir, BIN, &url, Some(TOKEN), &["--agent", "nope", "--json"]);
+    assert_diag(&unknown, "worker_unknown_agent", true, false);
+    let next = unknown["diagnosis"]["nextAction"].as_str().unwrap();
+    assert!(next.contains("\"nope\"") && next.contains("echo"), "{next}");
 
     let unknown_auth = cli_json(&dir, BIN, &url, Some(TOKEN), &["--agent", "pi", "--json"]);
     assert_diag(&unknown_auth, "worker_auth_unknown", false, true);

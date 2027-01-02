@@ -1,0 +1,6 @@
+# A prefilled feedback link must fit the measured URL ceiling of the issue page
+
+- Status: accepted
+- Number until January 2027: D064
+
+The first entry here derived the field caps' consequence from the encoder alone ("under 26 kB, which browsers and GitHub carry") without checking GitHub. Opening this repository's prefilled `issues/new` link answered `200` at a total URL length of 6838 characters and `500` from 6900 — the boundary moves with the content between about 6828 and 6900, and the independent 8191-passes/8192-fails measurement of a different prefilled form (and the `414` seen above that) does not protect this route — while the previous maximum encoded to 24,427 characters, so the largest accepted draft produced a link that could not open and the tool gave no warning. The ceiling is now a fixed `MAX_FORM_URL = 6500` and the narrative field cap is 250 (the version stays 80): the largest accepted draft encodes to 6427 characters, so the field caps remain the only length bound, every accepted draft opens, and `LIMIT`/`VERSION_LIMIT` cannot grow without the guard test failing. This supersedes the "under 26 kB, which browsers and GitHub carry" clause of "Feedback drafts have one length bound: the published field caps".

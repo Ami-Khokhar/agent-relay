@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import os
 from pathlib import Path
 import re
@@ -6,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 from helper import ROOT
 
@@ -91,8 +94,8 @@ class Checks(unittest.TestCase):
 
     def test_changed_paths_name_the_checks_that_they_need(self):
         both = 'fast artifactd relay'
-        for paths, needed in ((['GLOSSARY.md'], 'fast'), (['docs/decisions.md', '../elsewhere'], 'fast'),
-                              (['rust/relay/src/mcp.rs'], 'fast relay'), (['rust/relay/tests/helper.py'], 'fast relay'),
+        for paths, needed in ((['GLOSSARY.md'], 'fast'), (['docs/decisions.md', '../elsewhere'], 'fast'), (['docs/what-relay-offers.txt'], 'fast relay'),
+                              (['rust/relay/src/mcp/mod.rs'], 'fast relay'), (['rust/relay/tests/helper.py'], 'fast relay'),
                               (['rust/relay/build.rs'], 'fast relay'), (['rust/src/web/view.html'], both), (['rust/Cargo.lock'], both),
                               (['rust/build_revision.rs'], both), (['rust/development_build.rs'], both),
                               (['.github/workflows/agent-checks.yml'], both)):
@@ -119,29 +122,181 @@ class Documents(unittest.TestCase):
     def problems(self, **documents):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            (root / 'rust/relay/src').mkdir(parents=True)
-            (root / 'rust/relay/src/delivery.rs').write_text('pub(crate) fn claim(id: &str) -> [&str; 2] { ["queue_full", "unknown_task"] }\n')
+            (root / 'rust/relay/src/messages').mkdir(parents=True)
+            (root / 'rust/relay/src/service.rs').touch()
+            (root / 'rust/relay/src/messages/delivery.rs').write_text('pub(crate) fn claim(id: &str) -> [&str; 2] { ["queue_full", "unknown_task"] }\n')
+            places = {'AGENTS': 'AGENTS.md', 'skill': '.agents/skills/check-it/SKILL.md', 'decision': 'docs/decisions/keep-it.md',
+                      'replaced': 'docs/decisions/superseded/keep-it.md'}
             for name, text in {'AGENTS': 'ok\n', **documents}.items():
-                path = root / {'AGENTS': 'AGENTS.md', 'skill': '.agents/skills/check-it/SKILL.md'}[name]
+                path = root / places[name]
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text)
             return load_verify().check_docs(root)
 
     def test_a_missing_file_a_missing_link_and_a_missing_function_are_named_with_their_document(self):
-        self.assertEqual(self.problems(skill='Read `rust/relay/src/delivery.rs` and `delivery.rs`.\n'
-                                             '- `rust/relay/src/delivery.rs`: `claim`, `a value`\n'), [])
+        self.assertEqual(self.problems(skill='Read `rust/relay/src/messages/delivery.rs` and `service.rs`.\n'
+                                             '- `rust/relay/src/messages/delivery.rs`: `claim`, `a value`\n'), [])
         self.assertEqual(self.problems(AGENTS='See [gone](docs/gone.md), [out](../out.md) and `rust/relay/src/gone.rs`.\n'), [
             'AGENTS.md: missing link target docs/gone.md', 'AGENTS.md: link escapes the repository: ../out.md',
             'AGENTS.md: missing path rust/relay/src/gone.rs'])
-        for listed in ('- `rust/relay/src/delivery.rs`: `claim`, `renamed`\n', '| `rust/relay/src/delivery.rs` | `renamed` |\n'):
+        self.assertEqual(self.problems(skill='```sh\ngit log -- rust/relay/src/gone.rs\n```\n'), ['.agents/skills/check-it/SKILL.md: missing path rust/relay/src/gone.rs'])
+        self.assertEqual(self.problems(skill='```sh\ngit status\n```\nThen read `rust/relay/src/gone.rs` and not rust/relay/src/prose.rs.\n'), [
+            '.agents/skills/check-it/SKILL.md: missing path rust/relay/src/gone.rs'])
+        for listed in ('- `rust/relay/src/messages/delivery.rs`: `claim`, `renamed`\n', '| `rust/relay/src/messages/delivery.rs` | `renamed` |\n'):
             self.assertEqual(self.problems(skill=listed), [
-                '.agents/skills/check-it/SKILL.md: no function renamed in rust/relay/src/delivery.rs'])
+                '.agents/skills/check-it/SKILL.md: no function renamed in rust/relay/src/messages/delivery.rs'])
+
+    def test_a_decision_names_code_that_exists_until_another_one_replaces_it(self):
+        named = '# Keep it\n\n- Status: accepted\n- Code: `rust/relay/src/%s`\n'
+        self.assertEqual(self.problems(decision=named % 'messages/', replaced=named % 'gone.rs'), [])
+        self.assertEqual(self.problems(decision=named % 'gone.rs'), ['docs/decisions/keep-it.md: missing path rust/relay/src/gone.rs'])
+        for text in ('The updater (src/gone.py) did this.\n', 'Only `src/gone.py` did this.\n', '- Code: `src/gone.py`\n\nRead src/gone.py.\n'):
+            self.assertEqual(self.problems(decision=text, replaced=text), ['docs/decisions/keep-it.md: missing path src/gone.py'])
 
     def test_an_error_code_or_a_setting_that_no_program_knows_is_named(self):
         text = 'A full store answers `429 queue_full`.\n\n| Status | `error` |\n| --- | --- |\n| 404 | `unknown_task`, `{}` |\n'
         self.assertEqual(self.problems(AGENTS=text.format('queue_full')), [])
         self.assertEqual(self.problems(AGENTS=text.format('task_gone')), ['AGENTS.md: no program answers task_gone'])
         self.assertEqual(self.problems(AGENTS='Raise `A2A_RELAY_MAX_ROOMS`.\n'), ['AGENTS.md: no program reads A2A_RELAY_MAX_ROOMS'])
+
+
+class Offers(unittest.TestCase):
+    YES = 'https://github.com/Ami-Khokhar/agent-relay/issues/7#issuecomment-1'
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root, self.verify = Path(folder.name), load_verify()
+        self.git('init', '-q', '-b', 'main')
+
+    def git(self, *args):
+        subprocess.run(['git', '-c', 'user.name=x', '-c', 'user.email=x@example.com', *args], cwd=self.root, check=True, capture_output=True)
+
+    def offers(self, *lines):
+        path = self.root / self.verify.OFFERS
+        path.parent.mkdir(exist_ok=True)
+        path.write_text('\n'.join(lines) + '\n')
+        self.git('add', '.')
+        self.git('commit', '-q', '--allow-empty', '-m', 'x')
+
+    def on_main(self, *lines):
+        self.git('checkout', '-q', '-B', 'main')
+        self.offers(*lines)
+        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        self.git('checkout', '-q', '-B', 'work')
+
+    def taken(self):
+        before = self.verify.offers_on_main(self.root)
+        self.assertIsNotNone(before)
+        return ' '.join(self.verify.check_offers(self.root, before))
+
+    def test_what_main_offers_goes_only_with_a_link_to_the_yes_of_the_owner(self):
+        self.on_main('command agent-relay ask', 'tool of worker: wait_task')
+        self.offers('tool of owner: new_tool', 'tool of worker: wait_task', 'command agent-relay ask')
+        self.assertEqual(self.taken(), '')
+        self.offers('command agent-relay ask')
+        example = re.search('gone .*', self.taken())[0]
+        gone = 'gone tool of worker: wait_task '
+        for record in ((), (example,), (gone.strip(),), (gone + 'yes#1',), (gone + self.YES.split('#')[0],), (gone + self.YES.split('#')[0] + '#design',),
+                       (gone + self.YES.replace('agent-relay', 'another'),), (gone.replace('worker', 'owner') + self.YES,)):
+            with self.subTest(record=record):
+                self.offers('command agent-relay ask', *record)
+                self.assertIn('takes it away:\n  tool of worker: wait_task\nAsk the owner', self.taken())
+        self.offers('command agent-relay ask', gone + self.YES)
+        self.assertEqual(self.taken(), '')
+        (self.root / self.verify.OFFERS).unlink()
+        self.assertIn('command agent-relay ask\n  tool of worker: wait_task', self.taken())
+
+    def test_an_old_yes_does_not_count_again(self):
+        old = 'gone tool of worker: wait_task ' + self.YES
+        self.on_main('tool of worker: wait_task', old)
+        self.offers(old)
+        self.assertIn('takes it away:\n  tool of worker: wait_task', self.taken())
+        self.offers(old, old.replace('comment-1', 'comment-2'))
+        self.assertEqual(self.taken(), '')
+        self.offers('tool of worker: wait_task')
+        self.assertEqual(self.taken(), '')
+
+    def test_a_branch_behind_main_takes_nothing_away(self):
+        self.on_main('command agent-relay ask')
+        self.git('checkout', '-q', 'main')
+        self.offers('command agent-relay ask', 'command agent-relay new')
+        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        self.git('checkout', '-q', 'work')
+        self.assertEqual(self.taken(), '')
+
+    def test_a_merge_is_compared_with_main_and_a_checkout_without_main_says_so(self):
+        self.assertIsNone(self.verify.offers_on_main(self.root))
+        self.offers('command agent-relay ask')
+        self.git('checkout', '-q', '-b', 'work')
+        self.offers()
+        self.offers()
+        self.assertIsNone(self.verify.offers_on_main(self.root))
+        self.git('checkout', '-q', 'main')
+        self.git('commit', '-q', '--allow-empty', '-m', 'main goes on')
+        self.git('merge', '-q', '--no-ff', '-m', 'merge', 'work')
+        self.assertIn('takes it away:\n  command agent-relay ask', self.taken())
+        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        self.assertIn('takes it away:\n  command agent-relay ask', self.taken())
+        with unittest.mock.patch.dict(os.environ, PATH=str(self.root)):
+            self.assertIsNone(self.verify.offers_on_main(self.root))
+
+    def test_the_fast_check_stops_for_it_and_names_a_comparison_that_it_could_not_make(self):
+        self.verify.ROOT, self.verify.commands = self.root, lambda check: []
+        self.assertEqual(self.verify.run('fast'), ([], ['what this branch takes away: found no docs/what-relay-offers.txt on main']))
+        self.on_main('command agent-relay ask')
+        self.assertEqual(self.verify.run('fast'), ([], []))
+        self.offers()
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            problems, _ = self.verify.run('fast')
+        self.assertEqual(len(problems), 1)
+        self.assertIn('takes it away:\n  command agent-relay ask', said.getvalue())
+
+    def test_the_list_holds_each_address_that_a_guide_names(self):
+        (self.root / 'docs/decisions').mkdir(parents=True)
+        (self.root / 'docs/decisions/old.md').write_text('`POST /v1/of-the-past`\n')
+        (self.root / 'docs/guide.md').write_text('`GET /v1/teams/{id}/inbox?unread=1`, `POST /v1/teams/:id` and `DELETE /v1/tasks/TASK_ID`\n')
+        self.offers('address DELETE /v1/tasks/x', 'address GET /v1/teams/x/inbox', 'address POST /v1/not-in-a-guide', 'address POST /v1/teams/x')
+        self.assertEqual(self.verify.check_offers(self.root, ''), [])
+        self.offers('address DELETE /v1/tasks/x', 'address POST /v1/teams/x/inbox')
+        problem, = self.verify.check_offers(self.root, '')
+        self.assertTrue(problem.endswith('so add it:\n  address GET /v1/teams/x/inbox\n  address POST /v1/teams/x'), problem)
+
+
+class Commands(unittest.TestCase):
+    def problems(self, place, command):
+        files = {'rust/relay/src/releases/mod.rs': 'mod swap;\n', 'rust/relay/src/releases/swap.rs': '#[test]\nfn swaps() {}\n',
+                 'rust/relay/src/setup.rs': 'fn run() {}\n', 'rust/relay/tests/helper.py': 'def free_port(): pass\n',
+                 'rust/relay/tests/projects.py': 'class Projects:\n    def test_the_owner_moves_a_folder(self): pass\n',
+                 'rust/relay/tests/status.py': 'class Status:\n    def test_it_is_short(self): pass\n', place: command}
+        with tempfile.TemporaryDirectory() as folder:
+            for name, text in files.items():
+                path = Path(folder) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            return load_verify().check_commands(Path(folder))
+
+    def test_a_command_for_rust_tests_names_a_module_that_has_some(self):
+        for place, command in (('.github/workflows/checks.yml', '      - run: %s\n'), ('AGENTS.md', 'Run `%s`.\n'), ('docs/guide.md', '```sh\n%s\n```\n')):
+            command %= 'cargo test --locked --manifest-path rust/relay/Cargo.toml %s'
+            for name in ('', '--bin agent-relay', 'releases::swap', 'releases::', '<substring>', '--bin agent-relay \\\n  swap:: -- --list'):
+                with self.subTest(place=place, name=name):
+                    self.assertEqual(self.problems(place, command % name), [])
+            for name in ('release_swap', 'releases::gone', 'setup::'):
+                with self.subTest(place=place, name=name):
+                    self.assertEqual(self.problems(place, command % name), [f'{place}: no module with a test is named {name}'])
+
+    def test_a_command_for_python_tests_names_a_file_and_a_test_that_exist(self):
+        command = '```sh\npython3 scripts/ci_tests.py %s   # one file, one name\n```\n'
+        for args in ('', 'projects', '--jobs 2 projects status', 'projects -k moves', '-k moves', '<file> -k <substring>'):
+            with self.subTest(args=args):
+                self.assertEqual(self.problems('AGENTS.md', command % args), [])
+        for args, reason in (('projects -k moved', 'no test in projects has moved in its name'),
+                             ('status -k moves', 'no test in status has moves in its name'),
+                             ('-k moved', 'no test in any file has moved in its name'),
+                             ('projects gone', 'no test file is named gone'), ('helper projects', 'no test file is named helper')):
+            with self.subTest(args=args):
+                self.assertEqual(self.problems('AGENTS.md', command % args), [f'AGENTS.md: {reason}'])
 
 
 class RelayTests(unittest.TestCase):

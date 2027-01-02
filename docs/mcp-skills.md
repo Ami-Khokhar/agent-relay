@@ -52,7 +52,7 @@ the bundled `SKILL.md` and three reference files. There is no directory
 browsing, resource template, archive, script, or arbitrary filesystem mapping.
 The optional `resources/directory/read` feature is not advertised.
 
-The [`FILES` list in `rust/relay/src/skills.rs`](../rust/relay/src/skills.rs)
+The [`FILES` list in `rust/relay/src/mcp/skills.rs`](../rust/relay/src/mcp/skills.rs)
 is the authoritative list of published files. No other file under `skills/` is
 published.
 
