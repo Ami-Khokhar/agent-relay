@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Exercise the native client against an isolated live relay."""
 import http.client
 import json
 import os
@@ -19,12 +18,12 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from helper import (BINARY, PYTHON, ROOT, TOKEN, Doorway, Relay, Service, assert_python_answer, call, free_port,
-                    python_answers, send_json, start_http_server, stop_http_server)
+from helper import (BINARY, PYTHON, ROOT, TOKEN, Doorway, Relay, Service, assert_recorded_answer, call, free_port,
+                    recorded_answers, send_json, start_http_server, stop_http_server)
 from sandbox import SANDBOX
 
 
-class Parity(unittest.TestCase):
+class CommandsAndTools(unittest.TestCase):
     def setUp(self):
         self.relay = Relay({'id': 'echo', 'command': PYTHON, 'args': ['-c', "print('done')"]})
         self.addCleanup(self.relay.close)
@@ -36,7 +35,7 @@ class Parity(unittest.TestCase):
         return json.loads(p.stdout)
 
     def test_live_and_offline(self):
-        created = self.cli('sessions', 'create', 'parity')
+        created = self.cli('sessions', 'create', 'work')
         sid = created['sessionId']
         self.assertEqual(self.cli('sessions', 'list'), self.relay.request('GET', '/v1/sessions')[1])
         renamed = self.cli('sessions', 'rename', sid, 'renamed')
@@ -104,7 +103,7 @@ class Parity(unittest.TestCase):
         task_id = task['id']
         clamped = self.mcp_tool('wait_task', {'taskId': task_id, 'maxWaitMs': 900000})
         self.assertEqual((clamped['waitMs'], clamped['waitClamped']), (600000, True))
-        args = {'agentId': 'echo', 'input': 'replay', 'requestId': 'parity-replay'}
+        args = {'agentId': 'echo', 'input': 'replay', 'requestId': 'replay-once'}
         first = self.mcp_tool('delegate', args)
         second = self.mcp_tool('delegate', args)
         self.assertEqual(first['id'], second['id'])
@@ -213,7 +212,7 @@ class Parity(unittest.TestCase):
         self.assertEqual(replies[3]['result']['structuredContent'], self.relay.request('POST', '/v1/inbox/peek', {'recipient': 'owner'})[1])
 
 
-class LocalhostParity(unittest.TestCase):
+class Localhost(unittest.TestCase):
     """`localhost` relay URLs, which the command line and the MCP server accept."""
 
     def env(self, url, **extra):
@@ -272,7 +271,7 @@ class LocalhostParity(unittest.TestCase):
         self.assertEqual(self.sessions(self.env(f'http://localhost:{relay.port}'))[0], 0)
 
 
-class BoardParity(unittest.TestCase):
+class BoardPage(unittest.TestCase):
     """The team board page under /board/, which needs no credential of its own."""
 
     def fetch(self, relay, method, path, headers):
@@ -283,7 +282,7 @@ class BoardParity(unittest.TestCase):
         kept = {name: response.getheader(name) for name in ('content-type', 'cache-control', 'location')}
         return response.status, kept, response.read()
 
-    def test_the_board_is_served_like_python(self):
+    def test_the_board_is_served(self):
         relay = Relay({'id': 'echo', 'command': 'x'})
         self.addCleanup(relay.close)
         paths = ('/board', '/board/', '/board/index.html', '/board/board.css', '/board/board.js',
@@ -300,14 +299,14 @@ class BoardParity(unittest.TestCase):
                         self.assertEqual(body, (assets / name).read_bytes(), path)
                     served[method + ' ' + path] = [status, kept] if status in (200, 301) else [status, json.loads(body)]
             with self.subTest(headers=headers):
-                assert_python_answer(self, 'board', served)
+                assert_recorded_answer(self, 'board', served)
         self.assertEqual(self.fetch(relay, 'GET', '/board/', {'Origin': 'http://evil.example'})[0], 403)
 
 
 RELEASES = 'https://github.com/Ami-Khokhar/agent-relay/releases/tag/'
 
 
-class ReleaseDiscoveryParity(unittest.TestCase):
+class ReleaseCheck(unittest.TestCase):
     KEYS = ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID')
 
     def test_check_refuses_worker_and_invalid_version(self):
@@ -330,7 +329,7 @@ ADAPTER = ['-c', 'import json, sys; request = json.load(sys.stdin); request["tas
            '"status": "completed", "output": json.dumps(request, sort_keys=True)}))']
 
 
-class RegistryParity(unittest.TestCase):
+class Registry(unittest.TestCase):
     maxDiff = None
 
     def start(self, document, **options):
@@ -364,7 +363,7 @@ class RegistryParity(unittest.TestCase):
         relay = self.start(agent, port=port, env={'AGENT_RELAY_PORT': '', 'A2A_RELAY_PORT': port, 'AGENT_RELAY_HOST': ''})
         self.assertEqual(relay.run_task(agentId='echo', input='x')['output'].strip(), relay.base)
 
-    def test_full_registry_lists_and_runs_like_python(self):
+    def test_full_registry_lists_and_runs(self):
         registry = self.registry()
         relay = self.start(registry, files={'planner.md': 'Plan first.\n'})
         seen = {query: relay.request('GET', '/v1/agents' + query)[1]['agents']
@@ -373,12 +372,12 @@ class RegistryParity(unittest.TestCase):
         for agent in ('reviewer~1', 'planner', 'slow'):
             task = relay.run_task(agentId=agent, input='synthetic')
             seen[agent] = {key: task.get(key) or None for key in ('status', 'role', 'rolePromptSha256', 'timeoutMs', 'output')}
-        assert_python_answer(self, 'full registry', seen, HOME=registry['agents'][0]['cwd'])
+        assert_recorded_answer(self, 'full registry', seen, HOME=registry['agents'][0]['cwd'])
         status, refused = relay.submit(agentId='reviewer~1', input='x' * 65530)
         self.assertEqual((status, refused['error']), (413, 'role_input_too_large'))
         self.assertGreater(refused['actualBytes'], refused['allowedBytes'])
 
-    def test_invalid_registries_are_refused_like_python(self):
+    def test_invalid_registries_are_refused(self):
         role = {'description': 'd', 'prompt': 'p'}
         cases = [{'model': ' '}, {'tags': 'a'}, {'tags': ['a', 1]}, {'role': 1}, {'role': 'absent'},
                  {'roles': []}, {'role': 'r', 'roles': ['r']}, {'roles': ['r', 'r']},
@@ -397,7 +396,7 @@ class RegistryParity(unittest.TestCase):
         self.assert_refused(documents, 'refused registries')
 
     def assert_refused(self, documents, answers):
-        answers = python_answers()[answers]
+        answers = recorded_answers()[answers]
         self.assertEqual(len(documents), len(answers))
         for document, answer in zip(documents, answers):
             with self.subTest(document=str(document)[:200]):
@@ -440,7 +439,7 @@ DELEGATE = ['-c', 'import json, os, sys, urllib.request, urllib.error\n'
             'print(json.dumps([reply.status, json.load(reply)]))']
 
 
-class FirstRunParity(unittest.TestCase):
+class FirstRun(unittest.TestCase):
     """`serve` in an empty HOME."""
 
     def setUp(self):
@@ -488,7 +487,7 @@ class FirstRunParity(unittest.TestCase):
         self.assertIn('cannot create the token file', done.stderr)
         self.assertFalse(self.token.exists())
 
-    def test_an_empty_token_file_is_named_with_what_to_do_like_python(self):
+    def test_an_empty_token_file_is_named_with_what_to_do(self):
         self.checkout()
         self.token.parent.mkdir(parents=True)
         self.token.touch(mode=0o600)
@@ -551,8 +550,8 @@ class FirstRunParity(unittest.TestCase):
         self.assertFalse(self.token.exists())
 
 
-class TaskFieldParity(unittest.TestCase):
-    start, maxDiff = RegistryParity.start, None
+class TaskFields(unittest.TestCase):
+    start, maxDiff = Registry.start, None
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -574,7 +573,7 @@ class TaskFieldParity(unittest.TestCase):
              'readOnly': {'args': ['--ro']}},
         ]
 
-    def test_cwd_and_read_only_are_enforced_like_python(self):
+    def test_cwd_and_read_only_are_enforced(self):
         relay = self.start(self.agents)
         allowed = self.root / 'allowed'
         cases = [{'cwd': str(allowed / 'inner')}, {'cwd': str(allowed / 'inner/..')}, {'cwd': None},
@@ -594,7 +593,7 @@ class TaskFieldParity(unittest.TestCase):
                 task = relay.wait_task(task['id'])
                 task = {key: task.get(key) for key in ('status', 'output', 'cwd', 'readOnly')}
             seen.append([status, task])
-        assert_python_answer(self, 'cwd and readOnly', seen, RELAY=relay.folder, ROOT=self.root)
+        assert_recorded_answer(self, 'cwd and readOnly', seen, RELAY=relay.folder, ROOT=self.root)
         replay = {'agentId': 'guarded', 'input': 'once', 'requestId': 'replay', 'readOnly': False}
         first = relay.submit(**replay)[1]['id']
         del replay['readOnly']
@@ -613,7 +612,7 @@ class TaskFieldParity(unittest.TestCase):
                 'error': 'read_only_unsupported',
                 'message': 'agent sandboxed runs read-only tasks under sandbox-exec, which is available on macOS only'}))
 
-    def test_read_only_and_restricted_parents_get_what_python_gives(self):
+    def test_children_of_read_only_and_restricted_parents_stay_restricted(self):
         relay = self.start(self.agents)
         seen = []
         for read_only, child in ((True, {}), (False, {}), (False, {'readOnly': True}),
@@ -622,7 +621,7 @@ class TaskFieldParity(unittest.TestCase):
             body = json.dumps({'agentId': 'plain', 'input': 'child', **child})
             status, answer = json.loads(relay.run_task(agentId='parent', readOnly=read_only, input=body)['output'])
             seen.append([status, answer.get('error')])
-        assert_python_answer(self, 'children of read-only and restricted parents', seen)
+        assert_recorded_answer(self, 'children of read-only and restricted parents', seen)
 
     def test_approved_doorway_job_runs_once_on_the_native_relay(self):
         relay = self.start(self.agents)
@@ -651,9 +650,9 @@ class TaskFieldParity(unittest.TestCase):
         self.assertEqual(json.loads(parent['output'])[1].get('notify'), 'all', parent)
 
 
-class TeamRoleParity(unittest.TestCase):
+class TeamRoles(unittest.TestCase):
     """A team uses agents that declare roles, composed once. Stored approvals depend on the exact prompts."""
-    start, maxDiff = RegistryParity.start, None
+    start, maxDiff = Registry.start, None
 
     def registry(self):
         tmp = tempfile.TemporaryDirectory()
@@ -731,9 +730,9 @@ class TeamRoleParity(unittest.TestCase):
         self.assertEqual((seen[0][0], seen[0][2]['instructions']), ('planner', 'PLAN FIRST'))
         self.assertIn('REVIEW ONLY', seen[2][3])
         self.assertTrue(seen[1].startswith('team_communication_changed: '), seen[1])
-        assert_python_answer(self, 'queued team tasks after a reload', seen)
+        assert_recorded_answer(self, 'queued team tasks after a reload', seen)
 
-    def test_team_roles_are_chosen_refused_and_composed_like_python(self):
+    def test_team_roles_are_chosen_refused_and_composed(self):
         relay = self.start(self.registry())
         refused = [self.team(relay, [item]) for item in (
             {'id': 'reviewer', 'role': 'planner'}, {'id': 'plain', 'role': 'absent'}, {'id': 'plain', 'role': 'planner'},
@@ -746,7 +745,7 @@ class TeamRoleParity(unittest.TestCase):
         prompts = {item['id']: self.dispatch(relay, run, item['id']) for item in roster}
         for name, (_, _, _, prompt) in prompts.items():
             self.assertEqual(prompt.count('REVIEW ONLY') + prompt.count('DEFAULT WORKER'), 0 if name == 'both' else 1, prompt)
-        assert_python_answer(self, 'team roles', [refused, roles, view, prompts])
+        assert_recorded_answer(self, 'team roles', [refused, roles, view, prompts])
 
     def test_a_message_wakes_the_worker_with_its_role_once(self):
         relay = self.start(self.registry())
@@ -757,9 +756,9 @@ class TeamRoleParity(unittest.TestCase):
         self.assertEqual(body['wake'][0]['status'], 'dispatched', body['wake'])
         woken = self.outcome(relay, body['wake'][0]['attempt']['task_id'])
         self.assertEqual(woken[3].count('REVIEW ONLY'), 1)
-        assert_python_answer(self, 'team worker woken by a message', woken)
+        assert_recorded_answer(self, 'team worker woken by a message', woken)
 
-    def test_a_role_that_left_the_registry_is_reported_like_python(self):
+    def test_a_role_that_left_the_registry_is_reported(self):
         relay = self.start(self.registry())
         run = self.team(relay, [{'id': 'plain'}, {'id': 'reviewer'}])[0]
         db = sqlite3.connect(relay.state / 'teams.sqlite3')
@@ -769,11 +768,11 @@ class TeamRoleParity(unittest.TestCase):
         seen = self.view(relay, run), self.dispatch(relay, run, 'plain'), self.dispatch(relay, run, 'reviewer')
         self.assertIn('roleUnresolved.\n', seen[1][3])
         self.assertEqual((seen[2][0], seen[2][1]['error']), (409, 'role_not_supported'))
-        assert_python_answer(self, 'team role that left the registry', seen)
+        assert_recorded_answer(self, 'team role that left the registry', seen)
 
 
-class OptionParity(unittest.TestCase):
-    start, refusal, assert_refused = RegistryParity.start, RegistryParity.refusal, RegistryParity.assert_refused
+class Options(unittest.TestCase):
+    start, refusal, assert_refused = Registry.start, Registry.refusal, Registry.assert_refused
     maxDiff = None
 
     def agents(self):
@@ -791,7 +790,7 @@ class OptionParity(unittest.TestCase):
                  '"output": json.dumps(sys.argv[1:])}))']},
                 {'id': 'none', 'command': PYTHON, 'args': ARGV, 'options': {}}]
 
-    def test_options_are_validated_listed_and_placed_like_python(self):
+    def test_options_are_validated_listed_and_placed(self):
         agents = self.agents()
         relay = self.start(agents)
         seen = [relay.request('GET', '/v1/agents')[1]['agents']]
@@ -808,14 +807,14 @@ class OptionParity(unittest.TestCase):
                 task = relay.wait_task(task['id'])
                 task = {key: task.get(key) for key in ('status', 'output', 'options')}
             seen.append([status, task])
-        assert_python_answer(self, 'options', seen, HOME=agents[0]['cwd'], RELAY=relay.folder)
+        assert_recorded_answer(self, 'options', seen, HOME=agents[0]['cwd'], RELAY=relay.folder)
         replay = {'agentId': 'command', 'input': 'once', 'requestId': 'replay', 'options': {}}
         first = relay.submit(**replay)[1]['id']
         del replay['options']
         self.assertEqual(relay.submit(**replay)[1].get('id'), first)
         self.assertEqual(relay.submit(**replay, options={'alpha': 'on'})[0], 409)
 
-    def test_invalid_options_are_refused_like_python(self):
+    def test_invalid_options_are_refused(self):
         cases = [[], {'': {'a': []}}, {'a': []}, {'a': {}}, {'a': {'': []}}, {'a': {'v': 'x'}},
                  {'a': {'v': [1]}}]
         documents = [{'agents': [{'id': 'a', 'command': 'x', 'options': case}]} for case in cases]
@@ -823,7 +822,7 @@ class OptionParity(unittest.TestCase):
         self.assert_refused(documents, 'refused options')
 
 
-class SetupParity(unittest.TestCase):
+class Setup(unittest.TestCase):
     """`agent-relay setup` for someone who has only the binary, in a HOME with a space in it."""
 
     def setUp(self):
@@ -950,7 +949,7 @@ class SetupParity(unittest.TestCase):
         self.assertIn('nothing changed', out)
 
 
-class InfoParity(unittest.TestCase):
+class Info(unittest.TestCase):
     maxDiff = None
 
     def info(self, command, env):
@@ -958,7 +957,7 @@ class InfoParity(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         return dict(line.split(': ', 1) for line in p.stdout.splitlines())
 
-    def test_info_answers_like_python(self):
+    def test_info_answers(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             # A build inside a checkout, and the same binary installed on its own.
@@ -979,7 +978,7 @@ class InfoParity(unittest.TestCase):
                     self.assertEqual(seen[-1].pop('checkout'), str(root / 'checkout'))
                     self.assertTrue(urllib.parse.urlsplit(seen[-1]['relay']).port, seen[-1]['relay'])
                     self.assertEqual(self.info(installed, env)['checkout'], f'none (this binary is {installed})')
-            assert_python_answer(self, 'info', seen, HOME=root, **{':43124': ':43134'})
+            assert_recorded_answer(self, 'info', seen, HOME=root, **{':43124': ':43134'})
             self.assertFalse((root / '.config').exists(), 'info must not create a token')
 
 

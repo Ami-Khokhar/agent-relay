@@ -439,7 +439,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             return db.execute('SELECT status, stale, acknowledgedAt, delegator FROM task_outcomes WHERE taskId=?',
                               (task_id,)).fetchone()
 
-    def set_python_policy(self, changes, scope='global'):
+    def set_policy(self, changes, scope='global'):
         path = Path(self.env['AGENT_RELAY_PREFERENCES_FILE'])
         document = json.loads(path.read_text()) if path.exists() else {
             'version': 1, 'revision': 0, 'policies': {}, 'history': [], 'proposals': []}
@@ -596,11 +596,11 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(steps['dependent']['status'], 'skipped')
         self.assertEqual(steps['dependent']['taskIds'], [])
 
-    def test_python_preferences_enforce_timeout_and_concurrency(self):
+    def test_preferences_enforce_timeout_and_concurrency(self):
         self.env['AGENT_RELAY_MAX_ACTIVE'] = '2'
         self.stop()
         self.start()
-        self.set_python_policy({'concurrency': 1, 'timeoutMs': 500})
+        self.set_policy({'concurrency': 1, 'timeoutMs': 500})
         self.assertEqual(self.request('POST', '/v1/tasks',
                                      {'agentId': 'slow', 'input': 'x', 'timeoutMs': 501})[0], 400)
         first = self.submit('slow')
@@ -610,8 +610,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(self.wait(first)['status'], 'timed_out')
         self.assertEqual(self.wait(second)['status'], 'timed_out')
 
-    def test_python_depth_policy_and_worker_owner_restrictions(self):
-        self.set_python_policy({'maxDepth': 0})
+    def test_depth_policy_and_worker_owner_restrictions(self):
+        self.set_policy({'maxDepth': 0})
         root = self.submit('lead', 'expect-depth-rejection')
         self.assertEqual(self.wait(root)['status'], 'completed')
         info = json.loads(self.worker_result.read_text())
@@ -623,8 +623,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                                                '?taskId=' + info['parent']: 200,
                                                '?taskId=wrong': 403, '?sessionId=other': 403})
 
-    def test_proposal_round_trip_with_python(self):
-        self.set_python_policy({'concurrency': 1})
+    def test_proposal_round_trip(self):
+        self.set_policy({'concurrency': 1})
         status, proposal = self.request('POST', '/v1/delegation/proposals',
                                         {'changes': {'timeoutMs': 250}, 'reason': 'test'})
         self.assertEqual(status, 201)
@@ -637,16 +637,16 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(self.wait(self.submit('slow'))['status'], 'timed_out')
 
     def test_replay_after_timeout_cap_tightens(self):
-        self.set_python_policy({'timeoutMs': 2000})
+        self.set_policy({'timeoutMs': 2000})
         original = self.submit('slow', requestId='policy-replay', timeoutMs=1500)
-        self.set_python_policy({'timeoutMs': 100})
+        self.set_policy({'timeoutMs': 100})
         replay = self.submit('slow', requestId='policy-replay', timeoutMs=1500)
         self.assertEqual(replay['id'], original['id'])
 
     def test_workspace_and_session_policy_overrides(self):
-        self.set_python_policy({'timeoutMs': 900})
-        self.set_python_policy({'timeoutMs': 600}, 'workspace:' + self.tmp.name)
-        self.set_python_policy({'timeoutMs': 300}, 'session:scope-test')
+        self.set_policy({'timeoutMs': 900})
+        self.set_policy({'timeoutMs': 600}, 'workspace:' + self.tmp.name)
+        self.set_policy({'timeoutMs': 300}, 'session:scope-test')
         from urllib.parse import urlencode
         path = '/v1/delegation/policy?'
         status, value = self.request('GET', path + urlencode({'workspace': self.tmp.name}))
@@ -2773,7 +2773,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(self.wait(task)['status'], 'timed_out')
 
 
-    def test_history_pages_match_python_for_missing_empty_and_equal_timestamps(self):
+    def test_history_pages_keep_their_order_for_missing_empty_and_equal_timestamps(self):
         from urllib.parse import urlencode
         early, late = '2026-01-01T00:00:01Z', '2026-01-01T00:00:02Z'
         created = {'a': None, 'b': '', 'c': early, 'd': None, 'e': '', 'f': late,
@@ -2788,7 +2788,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             self.assertEqual(status, 200, page)
             return page
 
-        def python_cursor(ident, value):
+        def cursor_after(ident, value):
             return base64.urlsafe_b64encode(json.dumps([value or '', ident], separators=(',', ':')).encode()).decode()
 
         for filters, idents in (({}, 'abcdefghijk'), ({'agentId': 'even'}, 'bdfhj'), ({'agentId': 'odd'}, 'acegik')):
@@ -2803,11 +2803,11 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                         cursor = page['nextCursor']
                         if cursor is None:
                             break
-                        self.assertEqual(cursor, python_cursor(*seen[-1]))
+                        self.assertEqual(cursor, cursor_after(*seen[-1]))
                     self.assertEqual(seen, expected)
         for position, (ident, value) in enumerate(reference, 1):
             with self.subTest(after=ident):
-                page = native({'cursor': python_cursor(ident, value)})
+                page = native({'cursor': cursor_after(ident, value)})
                 self.assertEqual([(row['id'], row['createdAt']) for row in page['tasks']], reference[position:])
 
     def test_restart_history(self):
@@ -4317,9 +4317,9 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             ['git', '-C', str(self.source_repo), 'worktree', 'list', '--porcelain'], text=True)
         self.assertEqual(sum(line.startswith('worktree ') for line in linked_worktrees.splitlines()), 2,
                          linked_worktrees)
-        python_attempts = store.list_attempts(run_id)
-        self.assertEqual(len(python_attempts), 1, python_attempts)
-        self.assertEqual(python_attempts[0]['id'], attempt_id)
+        attempts = store.list_attempts(run_id)
+        self.assertEqual(len(attempts), 1, attempts)
+        self.assertEqual(attempts[0]['id'], attempt_id)
 
     def test_owner_inspects_checkpoint_without_changing_assignment(self):
         self.init_dispatch_repo()
@@ -4348,7 +4348,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
 
     def test_native_team_dispatch_applies_source_workspace_policy(self):
         self.init_dispatch_repo()
-        self.set_python_policy({'timeoutMs': 200}, 'workspace:' + str(self.source_repo))
+        self.set_policy({'timeoutMs': 200}, 'workspace:' + str(self.source_repo))
         store = Teams(self.relay)
         run = store.create_run('Scoped dispatch', [{'id': 'codex', 'agentId': 'slow-team-worker'}])
         run_id = run['id']

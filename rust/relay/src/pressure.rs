@@ -442,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn swap_and_thermal_parsers_read_python_fixture_text() {
+    fn swap_and_thermal_parsers_read_the_text_of_the_system() {
         let (used, total) = parse_swap("total = 2048.00M  used = 100.00M  free = 1948.00M  (encrypted)");
         assert_eq!(used, Some(100 * 1024 * 1024));
         assert_eq!(total, Some(2048 * 1024 * 1024));

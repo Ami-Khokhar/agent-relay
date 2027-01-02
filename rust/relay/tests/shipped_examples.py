@@ -52,7 +52,6 @@ class SkillFrontmatterTests(unittest.TestCase):
     def test_wait_example_stops_only_after_a_terminal_response(self):
         with open(USE_CASES, encoding="utf-8") as handle:
             text = handle.read()
-        # Check the actual loop instead of unrelated words elsewhere in the guide.
         self.assertRegex(text, r"wait_task\(taskId=task.id, maxWaitMs=110000\)\s+"
                                r"if not task\.waitExpired:\s+break")
         self.assertNotIn("waitMs=600000", text)

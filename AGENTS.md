@@ -15,10 +15,10 @@ substitute for a type, test, or lint.
 
 | Part | Code | Closest tests |
 |---|---|---|
-| Commands | `rust/relay/src/main.rs`, `rust/relay/src/client.rs` | `client::`; `parity.py`, `access.py` |
+| Commands | `rust/relay/src/main.rs`, `rust/relay/src/client.rs` | `client::`; `registry_and_commands.py`, `access.py` |
 | Tasks, queue, adapters, pressure | `rust/relay/src/engine.rs`, `rust/relay/src/engine/task_state.rs`, `rust/relay/src/tasks.rs`, `rust/relay/src/adapter.rs`, `rust/relay/src/pressure.rs` | `engine::`; `lifecycle.py`, `service.py`, `sandbox.py`, `device_pressure.py` |
 | Workflows | `rust/relay/src/workflows.rs`, `rust/relay/src/workflow_*.rs` | `workflow_`; `workflow_runs.py` |
-| MCP | `rust/relay/src/mcp.rs`, `rust/relay/src/skills.rs` | `mcp::`; `tool_parity.py` |
+| MCP | `rust/relay/src/mcp.rs`, `rust/relay/src/skills.rs` | `mcp::`; `mcp_tools.py` |
 | Teams, worktrees, wake, board | `rust/relay/src/teams.rs`, `rust/relay/src/team_*.rs`, `rust/relay/src/web/board/` | `team_`; `service.py`, `team_limits.py` |
 | Projects, decisions and status | `rust/relay/src/projects.rs`, `rust/relay/src/project_folders.rs`, `rust/relay/src/decisions.rs`, `rust/relay/src/decision_cli.rs`, `rust/relay/src/status.rs` | `project`, `decision`; `projects.py`, `decisions.py`, `status.py` |
 | Inbox and delivery | `rust/relay/src/delivery.rs` | `delivery::`; `delivery_peers.py`, `failed_claim_cases.py` |

@@ -25,6 +25,8 @@ updates, drains and the installer fail. Commit before you run them.
 - Wait for a signal with a limit, not for a fixed time. Keep real time only where the
   time is the behavior under test.
 - Report skipped cases. A test on Linux says nothing about the sandbox of a Mac.
+- `fixtures/recorded-answers.json` holds whole answers of the relay. When you change one on
+  purpose, change it there too. `assert_recorded_answer` in `helper.py` compares them.
 - `fixtures/python-state` holds files that the earlier Python service wrote. They prove
   that old data opens. Do not regenerate them.
 - `python3 scripts/ci_tests.py native_update -k schema_rollback` tests an update to another

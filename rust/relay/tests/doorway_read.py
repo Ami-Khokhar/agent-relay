@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Native read-only Doorway inspection matches the Python lab."""
 import json
 import sqlite3
 import tempfile
@@ -15,7 +14,7 @@ APPROVAL_DIGEST = '282871976902e88b57b54b2dedb3e4436b08c5a6f33ce2be8a8b8f4addb60
 
 
 class DoorwayRead(unittest.TestCase):
-    def test_python_parity_unicode_and_refusals_leave_state_unchanged(self):
+    def test_unicode_and_refusals_leave_state_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fiction = {'agentId': 'reader', 'cwd': '/tmp/fiction', 'input': 'café, 😀, 雪, and DEL \x7f'}

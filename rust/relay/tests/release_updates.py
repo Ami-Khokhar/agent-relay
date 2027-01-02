@@ -37,7 +37,6 @@ EXAMPLE = TARGET / 'debug/examples/release_metadata_fixture'
 SEED = '07' * 32
 T0 = calendar.timegm((2026, 12, 24, 12, 0, 0, 0, 0, 0))
 DAY = 86400
-# What Python, the console and MCP report; the crate version differs.
 
 
 def read_pty(master, timeout=0.2):

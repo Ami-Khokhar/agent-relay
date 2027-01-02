@@ -237,15 +237,15 @@ def copy_python_state(folder):
 
 
 @functools.lru_cache(maxsize=None)
-def python_answers():
-    return json.loads((FIXTURES / 'python-answers.json').read_text())
+def recorded_answers():
+    return json.loads((FIXTURES / 'recorded-answers.json').read_text())
 
 
-def assert_python_answer(test, name, actual, **places):
+def assert_recorded_answer(test, name, actual, **places):
     text = json.dumps(actual)
     for place, value in places.items():
         text = text.replace(str(value), place)
-    test.assertEqual(json.loads(text), python_answers()[name])
+    test.assertEqual(json.loads(text), recorded_answers()[name])
 
 
 def steps_from_python():

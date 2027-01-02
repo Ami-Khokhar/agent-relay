@@ -1,4 +1,3 @@
-"""Each MCP tool and route still answers what the Python service answered, frozen in fixtures/python-answers.json."""
 import errno
 import json
 import os
@@ -15,7 +14,7 @@ import unittest
 from pathlib import Path
 from urllib.request import urlopen
 
-from helper import (BINARY, PYTHON, ROOT, TOKEN, VERSION, Artifactd, Relay, assert_python_answer, free_port, send_json,
+from helper import (BINARY, PYTHON, ROOT, TOKEN, VERSION, Artifactd, Relay, assert_recorded_answer, free_port, send_json,
                     start_http_server, stop_http_server)
 
 MACHINE = {
@@ -32,7 +31,7 @@ echo "Note: No thermal warning level has been recorded"
 """}
 
 
-class ToolParity(unittest.TestCase):
+class Tools(unittest.TestCase):
     """One disposable daemon, driven by its own MCP server."""
 
     agent = {'id': 'echo', 'command': PYTHON, 'args': ['-c', "print('done')"]}
@@ -72,7 +71,7 @@ class ToolParity(unittest.TestCase):
         actual = self.listed()
         for name in names:
             with self.subTest(tool=name):
-                assert_python_answer(self, 'tool ' + name, actual.get(name))
+                assert_recorded_answer(self, 'tool ' + name, actual.get(name))
 
     def assert_refused_to_credentials(self, name, args):
         worker = {'AGENT_RELAY_WORKER_TOKEN': 'synthetic', 'AGENT_RELAY_PARENT_TASK_ID': 'synthetic'}
@@ -91,20 +90,20 @@ def stable(value):
     return json.loads(re.sub(r'\d{4}-\d\d-\d\dT[0-9:.]+Z', 'TIME', text))
 
 
-class ServerVersion(ToolParity):
-    def test_initialize_reports_the_installed_version_like_python(self):
+class ServerVersion(Tools):
+    def test_initialize_reports_the_installed_version(self):
         params = {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '1'}}
         self.assertEqual(self.rpc('initialize', params)['result']['serverInfo'],
                          {'name': 'agent-relay', 'version': VERSION})
 
 
-class SessionPressureTools(ToolParity):
+class SessionPressureTools(Tools):
     NAMES = ('create_session', 'list_sessions', 'rename_session', 'get_pressure')
 
-    def test_definitions_match_python(self):
+    def test_definitions_are_as_recorded(self):
         self.assert_same_definitions(self.NAMES)
 
-    def test_session_tools_answer_like_python(self):
+    def test_session_tools_answer(self):
         seen = [self.call('create_session', {'name': ' First '})]
         first = seen[0][1]['sessionId']
         # Several sessions, so an order other than creation order shows.
@@ -127,13 +126,13 @@ class SessionPressureTools(ToolParity):
             ('rename_session', {'sessionId': 'x' * 129, 'name': 'x'}),
             ('rename_session', {'sessionId': first}),
         )]
-        assert_python_answer(self, 'session tools', stable(seen))
+        assert_recorded_answer(self, 'session tools', stable(seen))
 
-    def test_a_session_id_with_a_dot_is_refused_like_python(self):
+    def test_a_session_id_with_a_dot_is_refused(self):
         self.assertEqual(self.relay.request('POST', '/v1/sessions/a.b/rename', {'name': 'x'}),
                          (400, {'error': 'invalid_session_id'}))
 
-    def test_pressure_answers_like_python(self):
+    def test_pressure_answers(self):
         probes = {}
         for name, text in MACHINE.items():
             (self.tmp / name).write_text(text)
@@ -142,7 +141,7 @@ class SessionPressureTools(ToolParity):
         self.relay.stop()
         self.relay = Relay(self.agent, env=dict(probes, AGENT_RELAY_PRESSURE_GUARD='0'))
         self.addCleanup(self.relay.close)
-        assert_python_answer(self, 'pressure', stable(self.call('get_pressure')))
+        assert_recorded_answer(self, 'pressure', stable(self.call('get_pressure')))
         self.assertEqual(self.call('get_pressure', {'extra': 1}), (-32602, None))
 
     def test_credentials_are_refused(self):
@@ -151,10 +150,9 @@ class SessionPressureTools(ToolParity):
         self.assertEqual(self.call('get_pressure', env={'AGENT_RELAY_TEAM_TOKEN': 'synthetic'}), (-32602, None))
 
 
-class WorkflowEventTools(ToolParity):
-    """The change feed: same events, order, parameters and refusals as the Python service."""
+class WorkflowEventTools(Tools):
 
-    agent = [ToolParity.agent,
+    agent = [Tools.agent,
              {'id': 'fail', 'command': PYTHON, 'args': ['-c', 'raise SystemExit(1)']},
              {'id': 'slow', 'command': PYTHON, 'args': ['-c', 'import time; time.sleep(30)']}]
 
@@ -189,10 +187,10 @@ class WorkflowEventTools(ToolParity):
         return [{key: value for key, value in event.items() if key not in ('seq', 'workflowId')}
                 for event in events]
 
-    def test_definitions_match_python(self):
+    def test_definitions_are_as_recorded(self):
         self.assert_same_definitions(['wait_workflow_events'])
 
-    def test_feed_lists_changes_like_python(self):
+    def test_feed_lists_changes(self):
         run = self.run_workflow('chain', ('a', 'echo'), ('b', 'echo', {'needs': ['a']}))
         events = self.feed('chain')['events']
         self.assertEqual({event['workflowId'] for event in events}, {run})
@@ -201,9 +199,9 @@ class WorkflowEventTools(ToolParity):
         self.assertEqual(self.feed('chain', after=2 ** 63), {'events': []})
         self.run_workflow('broken', ('a', 'fail', {'retries': 1}),
                           ('b', 'echo', {'needs': ['a']}))
-        assert_python_answer(self, 'workflow feed', [self.changes(events), self.changes(self.feed('broken')['events'])])
+        assert_recorded_answer(self, 'workflow feed', [self.changes(events), self.changes(self.feed('broken')['events'])])
 
-    def test_feed_reports_a_cancelled_run_like_python(self):
+    def test_feed_reports_a_cancelled_run(self):
         run = self.run_workflow('stop', ('a', 'slow'), ('b', 'echo', {'needs': ['a']}),
                                 wait=False)
         first = self.feed('stop', maxWaitMs=10000)['events']
@@ -212,9 +210,9 @@ class WorkflowEventTools(ToolParity):
             time.sleep(.05)
         self.assertFalse(self.call('cancel_workflow', {'workflowId': run})[0])
         self.assertTrue(first)
-        assert_python_answer(self, 'feed of a cancelled workflow', self.changes(self.feed_until_run_ends('stop')))
+        assert_recorded_answer(self, 'feed of a cancelled workflow', self.changes(self.feed_until_run_ends('stop')))
 
-    def test_wait_blocks_for_the_next_change_and_clamps_like_python(self):
+    def test_wait_blocks_for_the_next_change_and_clamps(self):
         started = time.monotonic()
         self.assertEqual(self.feed('late', maxWaitMs=600), {'events': []})
         self.assertGreaterEqual(time.monotonic() - started, .6)
@@ -232,7 +230,7 @@ class WorkflowEventTools(ToolParity):
         clamped = self.feed('late', maxWaitMs=900000)
         self.assertEqual((clamped['waitMs'], clamped['waitClamped']), (600000, True))
 
-    def test_route_and_tool_refusals_match_python(self):
+    def test_the_route_and_the_tool_refuse_the_same_requests(self):
         paths = ['', '?sessionId=', '?sessionId=' + 'x' * 129, '?sessionId=s&after=-1',
                  '?sessionId=s&after=x', '?sessionId=s&after=', '?sessionId=s&waitMs=0',
                  '?sessionId=s&waitMs=abc', '?sessionId=s&waitMs=600001', '?sessionId=s']
@@ -242,7 +240,7 @@ class WorkflowEventTools(ToolParity):
             {}, {'sessionId': 'x' * 129}, {'sessionId': 's', 'after': -1},
             {'sessionId': 's', 'after': True}, {'sessionId': 's', 'maxWaitMs': 0},
             {'sessionId': 's', 'extra': 1})]
-        assert_python_answer(self, 'workflow feed refusals', seen)
+        assert_recorded_answer(self, 'workflow feed refusals', seen)
 
     def test_credentials_are_refused(self):
         self.assert_refused_to_credentials('wait_workflow_events', {'sessionId': 's'})
@@ -250,7 +248,7 @@ class WorkflowEventTools(ToolParity):
 
 RELEASE_TAG = 'https://github.com/Ami-Khokhar/agent-relay/releases/tag/'
 
-class UpdateFeedbackTools(ToolParity):
+class UpdateFeedbackTools(Tools):
     DRAFT = {'category': 'crash', 'operation': 'delegate', 'system': 'macOS', 'version': '1.2.3',
              'blockedAction': 'Relay dropped the call ~ * + & = # \u00e9 \U0001f600',
              'workaround': 'Ran it again'}
@@ -266,10 +264,10 @@ class UpdateFeedbackTools(ToolParity):
         return {'tag_name': tag, 'draft': False, 'prerelease': prerelease,
                 'html_url': RELEASE_TAG + tag, 'body': body}
 
-    def test_definitions_match_python(self):
+    def test_definitions_are_as_recorded(self):
         self.assert_same_definitions(['check_updates', 'prepare_feedback'])
 
-    def test_check_updates_answers_like_python(self):
+    def test_check_updates_answers(self):
         seen = []
         for releases in ([], [self.release('v0.0.1')],
                          [self.release('v99.0.0', body='a\u200b\x1b\n' + 'x' * 2100),
@@ -278,9 +276,9 @@ class UpdateFeedbackTools(ToolParity):
             seen += [self.call('check_updates', args, self.feed_env) for args in (
                 {}, {'includePrereleases': True}, {'includePrereleases': 'yes'}, {'extra': 1})]
         installed = self.rpc('initialize')['result']['serverInfo']['version']
-        assert_python_answer(self, 'update checks', seen, INSTALLED=installed)
+        assert_recorded_answer(self, 'update checks', seen, INSTALLED=installed)
 
-    def test_prepare_feedback_answers_like_python(self):
+    def test_prepare_feedback_answers(self):
         cases = [{}, {'extra': 1}, {'category': 'nope'}, {'operation': 'nope'},
                  {'system': 'BeOS'}, {'blockedAction': None}, {'workaround': '   '},
                  {'blockedAction': '  padded  '}, {'blockedAction': 'x' * 250},
@@ -304,7 +302,7 @@ class UpdateFeedbackTools(ToolParity):
         for change in ({'version': 'latest'}, {'blockedAction': 'Bearer abc123'}, {'category': 'no'}):
             params = {'name': 'prepare_feedback', 'arguments': dict(self.DRAFT, **change)}
             seen.append(self.rpc('tools/call', params)['error'])
-        assert_python_answer(self, 'feedback drafts', seen)
+        assert_recorded_answer(self, 'feedback drafts', seen)
 
     def test_workers_are_refused(self):
         worker = {'AGENT_RELAY_WORKER_TOKEN': 'synthetic', 'AGENT_RELAY_PARENT_TASK_ID': 'synthetic'}
@@ -314,7 +312,7 @@ class UpdateFeedbackTools(ToolParity):
                 self.assertEqual(self.call(name, args, dict(credential, **self.feed_env)), (-32602, None))
 
 
-class ArtifactTools(ToolParity):
+class ArtifactTools(Tools):
     """The six artifact tools against a disposable artifact service."""
 
     NAMES = ('publish_artifact', 'list_artifacts', 'get_artifact', 'artifact_inbox',
@@ -333,10 +331,10 @@ class ArtifactTools(ToolParity):
                          {'AGENT_ARTIFACTS_URL': self.service.base, **(env or {})})
         return reply.get('error') or reply['result']['structuredContent']
 
-    def test_definitions_match_python(self):
+    def test_definitions_are_as_recorded(self):
         self.assert_same_definitions(self.NAMES)
 
-    def test_a_review_answers_like_python(self):
+    def test_a_review_answers(self):
         (self.tmp / 'page.html').write_bytes(b'<h1>caf\xc3\xa9 \xff</h1>')
 
         seen = []
@@ -370,10 +368,10 @@ class ArtifactTools(ToolParity):
             seen.append(page.read().decode())
         text = re.sub(r'"(c[0-9a-f]{16}|r[0-9a-f]{6}|s-[0-9a-f]{8})"', '"ID"', json.dumps(seen))
         text = re.sub(r'"(leaseUntil|until)": [0-9.]+', r'"\1": 0', text)
-        assert_python_answer(self, 'artifact review', stable(json.loads(text)),
+        assert_recorded_answer(self, 'artifact review', stable(json.loads(text)),
                              BASE=self.service.base, CONTENT=self.service.content)
 
-    def test_refusals_match_python(self):
+    def test_a_wrong_argument_or_an_unknown_id_is_refused(self):
         big = self.tmp / 'big.html'
         big.write_bytes(b'x' * (8 * 1024 * 1024 + 1))
         publish = [{}, {'html': 'a', 'file': 'b'}, {'html': '  '}, {'html': 7}, {'file': ''},
@@ -401,9 +399,9 @@ class ArtifactTools(ToolParity):
         seen = [self.refusal(name, args) for name, args in cases]
         seen.append(self.refusal('list_artifacts', {}, {'AGENT_ARTIFACTS_URL': 'http://127.0.0.1:1'}))
         self.assertEqual(seen[-1]['error'], 'relay_unreachable')
-        assert_python_answer(self, 'artifact refusals', seen, TMP=self.tmp, ECONNREFUSED=f'Errno {errno.ECONNREFUSED}')
+        assert_recorded_answer(self, 'artifact refusals', seen, TMP=self.tmp, ECONNREFUSED=f'Errno {errno.ECONNREFUSED}')
 
-    def test_no_credential_is_sent_and_odd_replies_read_like_python(self):
+    def test_no_credential_is_sent_and_odd_replies_read(self):
         replies = {'status': 200, 'body': b'{}'}
         seen = []
 
@@ -424,7 +422,7 @@ class ArtifactTools(ToolParity):
                              (302, b''), (500, b'[1]'), (409, b'{"message":"busy"}')):
             replies.update(status=status, body=body)
             answers.append(self.call('resolve_comment', {'commentId': 'c1'}, env))
-        assert_python_answer(self, 'odd artifact service replies', answers, PORT=port)
+        assert_recorded_answer(self, 'odd artifact service replies', answers, PORT=port)
         self.assertEqual(set(seen), {(None, '1')})
 
     def test_credentials_are_refused(self):
@@ -451,7 +449,7 @@ class Autostart(unittest.TestCase):
         self.config.mkdir(parents=True)
         (self.config / 'token').write_text(TOKEN)
         (self.config / 'token').chmod(0o600)
-        (self.config / 'agents.json').write_text(json.dumps({'agents': [ToolParity.agent]}))
+        (self.config / 'agents.json').write_text(json.dumps({'agents': [Tools.agent]}))
         self.url = 'http://127.0.0.1:%d' % free_port()
         self.log = self.home / '.local/state/agent-relay-native/relay.log'
         self.addCleanup(self.stop_daemons)
@@ -678,7 +676,7 @@ class McpParallel(unittest.TestCase):
         # The running call is answered even though stdin ends first.
         self.assertEqual([r['id'] for r in self.rest(proc, lines, reader)], [1])
 
-    def test_a_cancelled_modern_call_is_not_answered_like_python(self):
+    def test_a_cancelled_modern_call_is_not_answered(self):
         proc, lines, reader = self.start()
         self.send(proc, 'modern', task='held', _meta=self.META)
         self.send(proc, 'legacy', task='held')
@@ -742,7 +740,7 @@ class McpParallel(unittest.TestCase):
                          [(None, 'MCP input line too large')] * 2 + [(2, None)])
 
 
-class AdminReload(ToolParity):
+class AdminReload(Tools):
     """POST /v1/admin/reload: the next registry takes over, or the old one keeps serving."""
 
     relay_env = {'AGENT_RELAY_MAX_ACTIVE': '1'}
@@ -750,7 +748,7 @@ class AdminReload(ToolParity):
         '-c', 'import os,sys,time\nwhile not os.path.exists(sys.argv[-1]): time.sleep(.02)', '--']}
 
     def setUp(self):
-        self.agent = [self.blocker, ToolParity.agent]
+        self.agent = [self.blocker, Tools.agent]
         super().setUp()
 
     def rewrite(self, relay, *agents):
@@ -766,9 +764,9 @@ class AdminReload(ToolParity):
         running = relay.submit(agentId='blocker', input=gate)[1]
         queued = {agent: relay.submit(agentId=agent, input='x')[1]['id']
                   for agent in ('echo', 'blocker')}
-        late = dict(ToolParity.agent, id='late')
+        late = dict(Tools.agent, id='late')
         # echo changes, blocker goes away while one of its tasks runs and another waits.
-        loaded = self.rewrite(relay, dict(ToolParity.agent, args=['-c', "print('new')"]), late)
+        loaded = self.rewrite(relay, dict(Tools.agent, args=['-c', "print('new')"]), late)
         listed = [agent['id'] for agent in relay.request('GET', '/v1/agents')[1]['agents']]
         Path(gate).touch()
         done = [relay.wait_task(task) for task in (running['id'], queued['echo'], queued['blocker'])]
@@ -776,7 +774,7 @@ class AdminReload(ToolParity):
         seen = loaded, listed, [(task['status'], task.get('output', '').strip(),
                                  task.get('error'), 'startedAt' in task) for task in done]
         self.assertEqual(seen[2][2][:3], ('failed', '', 'unknown_agent'))
-        assert_python_answer(self, 'queued tasks after a reload', seen)
+        assert_recorded_answer(self, 'queued tasks after a reload', seen)
 
     def test_a_queued_task_is_checked_again_against_the_new_entry(self):
         relay = self.relay
@@ -805,12 +803,11 @@ class AdminReload(ToolParity):
         relay.wait_task(running['id'])
         seen = [(task['status'], task.get('output', '').strip(), task.get('error'), task.get('rolePromptSha256'))
                 for task in map(relay.wait_task, [task['id'] for task in queued])]
-        # The Python service did not look at the folder again; this relay holds it to the new roots.
         self.assertEqual(seen.pop()[:3], ('failed', '', 'cwd_not_allowed: cwd is not inside an allowed root for agent placed'))
         self.assertEqual([task[0] for task in seen], ['completed', 'failed', 'completed', 'failed'])
         self.assertIn('--higher', seen[0][1])
         self.assertIn('NEW RULES', seen[2][1])
-        assert_python_answer(self, 'queued tasks checked again after a reload', seen)
+        assert_recorded_answer(self, 'queued tasks checked again after a reload', seen)
 
     def test_cancelling_reports_how_the_task_was_launched(self):
         listener = socket.socket()
@@ -821,9 +818,9 @@ class AdminReload(ToolParity):
 
         self.rewrite(self.relay, remote)
         task = self.relay.submit(agentId='echo', input='x')[1]
-        self.rewrite(self.relay, ToolParity.agent)
+        self.rewrite(self.relay, Tools.agent)
         cancelled = self.relay.request('DELETE', '/v1/tasks/' + task['id'])[1]
-        assert_python_answer(self, 'cancellation of a task for a remote agent', cancelled.get('cancellation'))
+        assert_recorded_answer(self, 'cancellation of a task for a remote agent', cancelled.get('cancellation'))
 
     def test_an_invalid_registry_leaves_the_old_one_serving(self):
         relay = self.relay
@@ -841,7 +838,7 @@ class AdminReload(ToolParity):
 
         def agents():
             return [agent['id'] for agent in relay.request('GET', '/v1/agents')[1]['agents']]
-        relay.write_registry([ToolParity.agent, dict(ToolParity.agent, id='late')])
+        relay.write_registry([Tools.agent, dict(Tools.agent, id='late')])
         relay.proc.send_signal(signal.SIGHUP)
         deadline = time.monotonic() + 10
         while 'late' not in agents() and time.monotonic() < deadline:
@@ -875,8 +872,7 @@ class AdminReload(ToolParity):
         self.assertEqual(seen, [403, 401, 401, 405])
 
 
-class WorkflowStepFields(ToolParity):
-    """A step's `options`, `cwd` and `readOnly` reach its task, or are refused, as in Python."""
+class WorkflowStepFields(Tools):
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -904,30 +900,30 @@ class WorkflowStepFields(ToolParity):
             time.sleep(.05)
         self.fail('the run never ended: %s' % run)
 
-    def test_step_fields_reach_the_task_like_python(self):
+    def test_step_fields_reach_the_task(self):
         relay = self.relay
         spec = {'steps': [self.step(cwd=str(self.root / 'link'), options={'mode': 'fast'}, readOnly=True),
                           self.step(id='b', options={}, readOnly=False)]}
         seen = self.finish(relay, *relay.request('POST', '/v1/workflows', spec))
         self.assertIn("work ['--fast', '--ro', '--', 'x']", seen[1][0][2])
-        assert_python_answer(self, 'workflow step fields', seen, RELAY_FOLDER=self.relay.folder.name)
+        assert_recorded_answer(self, 'workflow step fields', seen, RELAY_FOLDER=self.relay.folder.name)
 
-    def test_bad_step_fields_refuse_the_run_like_python(self):
+    def test_bad_step_fields_refuse_the_run(self):
         cases = [{'cwd': ''}, {'cwd': 1}, {'cwd': 'a\0b'}, {'cwd': '/'}, {'cwd': str(self.root / 'missing')},
                  {'options': []}, {'options': {'mode': 1}}, {'options': {'': 'fast'}},
                  {'readOnly': 'yes'}, {'readOnly': None}]
 
         seen = [self.relay.request('POST', '/v1/workflows', {'steps': [self.step(**case)]}) for case in cases]
-        assert_python_answer(self, 'bad workflow step fields', seen, ROOT=self.root)
+        assert_recorded_answer(self, 'bad workflow step fields', seen, ROOT=self.root)
 
-    def test_a_step_its_agent_cannot_honor_fails_without_running_like_python(self):
+    def test_a_step_its_agent_cannot_honor_fails_without_running(self):
         relay = self.relay
         seen = [self.finish(relay, *relay.request('POST', '/v1/workflows', {'steps': [step]}))
                 for step in (self.step('plain', readOnly=True), self.step(options={'mode': 'slow'}))]
         self.assertEqual(relay.request('GET', '/v1/tasks')[1]['tasks'], [])
-        assert_python_answer(self, 'workflow steps an agent cannot honor', seen)
+        assert_recorded_answer(self, 'workflow steps an agent cannot honor', seen)
 
-    def test_a_null_cwd_or_options_replays_as_an_absent_one_like_python(self):
+    def test_a_null_cwd_or_options_replays_as_an_absent_one(self):
         relay = self.relay
         seen = []
         for number, field in enumerate(('cwd', 'options')):
@@ -940,7 +936,7 @@ class WorkflowStepFields(ToolParity):
                 self.finish(relay, *runs[0])
         self.assertEqual(seen, [(200, True)] * 4)
 
-    def test_replay_and_resume_keep_the_step_fields_like_python(self):
+    def test_replay_and_resume_keep_the_step_fields(self):
         relay = self.relay
         # The pattern fails the step, so the resume has to run it again.
         step = self.step(cwd=str(self.root / 'work'), readOnly=True, failIfOutputMatches='ro')
@@ -956,24 +952,24 @@ class WorkflowStepFields(ToolParity):
         seen.append((status, again['id'] == first))
         seen.append(self.finish(relay, *relay.request('POST', '/v1/workflows/%s/resume' % run['id'])))
         self.assertIn("'--ro'", seen[-1][1][0][2])
-        assert_python_answer(self, 'workflow replay and resume', seen)
+        assert_recorded_answer(self, 'workflow replay and resume', seen)
 
 
-class Limits(ToolParity):
+class Limits(Tools):
     """/healthz `limits`, and the owner's wait limit on every route that takes a wait."""
 
     relay_env = {'A2A_RELAY_MAX_WAIT_MS': '1500', 'AGENT_RELAY_MAX_COMMAND_INPUT_BYTES': '2000',
                  'AGENT_RELAY_MAX_TIMEOUT_MS': '1200000', 'AGENT_RELAY_MAX_ACTIVE': '3',
                  'AGENT_RELAY_MAX_DELEGATION_DEPTH': '4'}
 
-    agent = [ToolParity.agent,
+    agent = [Tools.agent,
              {'id': 'slow', 'command': PYTHON, 'args': ['-c', 'import time; time.sleep(4)']},
              {'id': 'worker', 'command': PYTHON, 'delegateTo': ['echo', 'slow'], 'args': [
                  '-c', 'import json,os,sys,time\np=sys.argv[-1]\nopen(p+".tmp","w").write(json.dumps('
                  '{k:os.environ[k] for k in ("AGENT_RELAY_WORKER_TOKEN","AGENT_RELAY_PARENT_TASK_ID")}))\n'
                  'os.rename(p+".tmp",p)\ntime.sleep(30)', '--']}]
 
-    def test_a_longer_task_wait_is_clamped_like_python(self):
+    def test_a_longer_task_wait_is_clamped(self):
         def flow(env=None):
             def call(name, args):
                 failed, value = self.call(name, args, env)
@@ -998,14 +994,14 @@ class Limits(ToolParity):
             time.sleep(.02)
         self.assertEqual(flow(json.loads(out.read_text())), clamped)
 
-    def test_healthz_reports_the_limits_like_python(self):
+    def test_healthz_reports_the_limits(self):
         self.assertEqual(self.relay.request('GET', '/healthz')[1]['limits'], {
             'maxActive': 3, 'maxBodyBytes': 1048576, 'maxCommandInputBytes': 2000, 'maxDelegatedTasks': 20,
             'maxDelegationDepth': 4, 'maxForEach': 32, 'maxOutputBytes': 1048576, 'maxRolePromptBytes': 32768,
             'maxSteps': 64, 'maxTasks': 1000, 'maxTimeoutMs': 1200000, 'maxWaitMs': 1500, 'maxWorkflows': 100,
             'taskRetentionMs': None, 'timeoutMs': 900000})
 
-    def test_waits_above_the_limit_are_refused_like_python(self):
+    def test_waits_above_the_limit_are_refused(self):
         relay = self.relay
         task = relay.run_task(agentId='echo', input='x')['id']
         run = relay.request('POST', '/v1/workflows', {'steps': [{'id': 'a', 'agentId': 'echo', 'input': 'x'}]})[1]['id']
@@ -1017,9 +1013,9 @@ class Limits(ToolParity):
                      relay.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'x', 'waitMs': wait})[0]]
         seen.append(relay.request('GET', '/v1/workflows/%s?waitMs=1501' % run)[1])
         self.assertEqual(seen[4:8], [400] * 4)
-        assert_python_answer(self, 'waits above the limit', seen)
+        assert_recorded_answer(self, 'waits above the limit', seen)
 
-    def test_a_longer_tool_wait_is_clamped_like_python(self):
+    def test_a_longer_tool_wait_is_clamped(self):
         failed, run = self.call('run_workflow', {'waitMs': 9000, 'spec': {
             'steps': [{'id': 'a', 'agentId': 'echo', 'input': 'x'}]}})
         self.assertFalse(failed, run)
@@ -1027,14 +1023,14 @@ class Limits(ToolParity):
         self.assertEqual((failed, seen['status'], seen.get('waitMs'), seen.get('waitClamped')),
                          (False, 'completed', 1500, True))
 
-    def test_an_invalid_wait_limit_stops_the_daemon_like_python(self):
+    def test_an_invalid_wait_limit_stops_the_daemon(self):
         for value in ('0', '-1', 'soon'):
             with self.subTest(value=value), self.assertRaisesRegex(
                     RuntimeError, 'AGENT_RELAY_MAX_WAIT_MS must be a positive integer'):
                 Relay(self.agent, env={'A2A_RELAY_MAX_WAIT_MS': value})
 
 
-class PostTeamMessageKindParity(ToolParity):
+class TeamMessageKinds(Tools):
     """#962: post_team_message advertises the kinds that it accepts."""
 
     def test_tools_list_and_tools_call_align(self):
@@ -1042,7 +1038,7 @@ class PostTeamMessageKindParity(ToolParity):
         self.assertEqual(advertised, ['message', 'question', 'proposal', 'challenge', 'request', 'advice',
                                       'blocker', 'review_request'])
         failed, created = self.call('create_team', {
-            'objective': 'Check post_team_message kind parity',
+            'objective': 'Check the kinds of post_team_message',
             'participants': [{'id': 'worker', 'agentId': 'echo'}],
         })
         self.assertFalse(failed, created)
