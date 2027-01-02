@@ -31,14 +31,13 @@ import tempfile
 import time
 import unittest
 
-from helper import BINARY, ROOT, TARGET, Doorway, Relay, free_port
+from helper import BINARY, ROOT, TARGET, VERSION, Doorway, Relay, free_port
 
 EXAMPLE = TARGET / 'debug/examples/release_metadata_fixture'
 SEED = '07' * 32
 T0 = calendar.timegm((2026, 12, 24, 12, 0, 0, 0, 0, 0))
 DAY = 86400
 # What Python, the console and MCP report; the crate version differs.
-INSTALLED = re.search(r'^version = "([^"]+)"', (ROOT / 'pyproject.toml').read_text(), re.M).group(1)
 
 
 def read_pty(master, timeout=0.2):
@@ -493,7 +492,7 @@ class ReleaseUpdates(unittest.TestCase):
         self.release('0.2.0', 12, installed='0.1.0')
         digest = self.pending(self.listing('--installed', '0.1.0'))[0]['identityDigest']
         listing = self.listing()
-        self.assertEqual(listing['installedVersion'], INSTALLED)
+        self.assertEqual(listing['installedVersion'], VERSION)
         self.assertEqual(listing['pending'], [])
         refused = self.cli('release', 'approve-release', '--identity-digest', digest,
                            '--installation', str(self.install), expect=None)

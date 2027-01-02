@@ -226,8 +226,7 @@ fn diagnostics_report_separates_caller_daemon_and_worker() {
     let root = dir.join("checkout");
     fs::create_dir_all(root.join("bin")).unwrap();
     fs::create_dir_all(root.join("rust/relay")).unwrap();
-    fs::write(root.join("rust/relay/Cargo.toml"), "").unwrap();
-    fs::write(root.join("pyproject.toml"), "[project]\nname = \"agent-relay\"\nversion = \"9.9.9\"\n").unwrap();
+    fs::write(root.join("rust/relay/Cargo.toml"), "[package]\nversion = \"9.9.9\"\n").unwrap();
     let copied = root.join("bin/agent-relay");
     fs::copy(BIN, &copied).unwrap();
     let stale = cli_json(&dir, copied.to_str().unwrap(), &url, Some(TOKEN), &["--agent", "echo", "--json"]);

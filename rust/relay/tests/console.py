@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 
-from helper import BINARY, ROOT, Doorway, free_port
+from helper import BINARY, ROOT, VERSION, Doorway, free_port
 
 
 class ConsoleTests(unittest.TestCase):
@@ -102,9 +102,7 @@ class ConsoleTests(unittest.TestCase):
                 status, _, body = request('GET', api + '/summary', headers={'Cookie': cookie})
                 self.assertEqual(status, 200, body)
                 data = json.loads(body)
-                pyproject = (ROOT / 'pyproject.toml').read_text()
-                self.assertEqual(data['release']['installedVersion'],
-                                 re.search(r'^version = "([^"]+)"', pyproject, re.M).group(1))
+                self.assertEqual(data['release']['installedVersion'], VERSION)
                 self.assertEqual(data['profiles'], ['safe'])
                 self.assertEqual(data['questions'], [{'id': 'q1', 'teamId': 'team1'}, {'id': 'q0', 'teamId': None}])
                 self.assertNotIn('Choose a release date', body.decode())

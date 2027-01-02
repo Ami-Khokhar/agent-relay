@@ -22,7 +22,7 @@ const TOTAL_LIMIT: Duration = Duration::from_secs(600);
 /// The exact release the owner has approved for this installation right now.
 fn approved(state: &Path, installation: &str) -> Result<String, String> {
     let now = notices::release_now();
-    let list = notices::list_notice(state, installation, crate::owner_tools::installed_version()?, now)?;
+    let list = notices::list_notice(state, installation, crate::revision::VERSION, now)?;
     let identity = list["approved"]["identityDigest"].as_str().ok_or(
         "not_approved: no release is approved for this installation; run `agent-relay release approve-release`",
     )?;
@@ -42,7 +42,7 @@ fn signed_release(identity: &str) -> Result<(notices::Candidate, u64), String> {
         &trust,
         notices::release_now(),
         &Default::default(),
-        crate::owner_tools::installed_version()?,
+        crate::revision::VERSION,
     )?;
     let release = candidates
         .into_iter()

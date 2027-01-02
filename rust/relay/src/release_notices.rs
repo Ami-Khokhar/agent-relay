@@ -856,10 +856,8 @@ pub(crate) fn run_signed_check(
 pub(crate) fn start_scheduled_checks() {
     let _ = std::thread::Builder::new().name("release-checks".into()).spawn(|| loop {
         if crate::release_metadata::TrustStore::from_env().is_ok_and(|trust| !trust.is_empty()) {
-            if let (Ok(state), Ok(installation), Ok(installed)) = (
-                owner_state_dir(), default_installation(), crate::owner_tools::installed_version(),
-            ) {
-                let _ = run_signed_check(&state, &installation, installed, "scheduled", release_now());
+            if let (Ok(state), Ok(installation)) = (owner_state_dir(), default_installation()) {
+                let _ = run_signed_check(&state, &installation, crate::revision::VERSION, "scheduled", release_now());
             }
         }
         std::thread::sleep(std::time::Duration::from_secs(60));
@@ -1276,7 +1274,7 @@ pub(crate) fn approval_for_activation(state: &Path, installation: &str, identity
     if notice_state == "superseded" { return Err("superseded".into()); }
     if notice_state != "approved" { return Err("not_approved".into()); }
     // Download, prepare and apply all pass here: none of them may downgrade.
-    let installed = crate::owner_tools::installed_version()?;
+    let installed = crate::revision::VERSION;
     if !is_newer(&approval.version, installed) {
         return Err(format!("not_newer: approved release {} is not newer than the installed version {installed}", approval.version));
     }

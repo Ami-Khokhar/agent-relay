@@ -497,8 +497,7 @@ fn maybe_hint() {
         return;
     }
     let (Ok(state), Ok(installation)) = (release_notices::owner_state_dir(), release_notices::default_installation()) else { return };
-    let Ok(installed) = owner_tools::installed_version() else { return };
-    let Ok(list) = release_notices::list_notice(&state, &installation, installed, release_now()) else { return };
+    let Ok(list) = release_notices::list_notice(&state, &installation, revision::VERSION, release_now()) else { return };
     let pending = list["pending"].as_array().cloned().unwrap_or_default();
     let first = pending.iter().find(|n| {
         hint_notice_eligible(
@@ -555,8 +554,8 @@ fn check_release(
     let releases = fetch()?;
     release_discovery::discover(installed, include_prereleases, &releases)
 }
-fn release_check_installed(installed: Option<String>) -> Result<String, String> {
-    installed.map_or_else(|| owner_tools::installed_version().map(str::to_owned), Ok)
+fn installed_or_this(installed: Option<String>) -> String {
+    installed.unwrap_or_else(|| revision::VERSION.to_owned())
 }
 fn run_with(c: Cli) -> Result<(), String> {
     let (value, pretty) = match c.command {
@@ -623,7 +622,7 @@ fn run_with(c: Cli) -> Result<(), String> {
                 },
         } => {
             owner()?;
-            let installed = release_check_installed(installed)?;
+            let installed = installed_or_this(installed);
             (
                 check_release(&installed, include_prereleases, release_discovery::fetch_releases)?,
                 false,
@@ -634,10 +633,7 @@ fn run_with(c: Cli) -> Result<(), String> {
         } => {
             owner()?;
             let installation = resolve_installation(&installation)?;
-            let installed = match installed {
-                Some(version) => version,
-                None => owner_tools::installed_version()?.to_string(),
-            };
+            let installed = installed_or_this(installed);
             let state = release_notices::owner_state_dir()?;
             let now = release_now();
             if check {
@@ -714,13 +710,13 @@ fn run_with(c: Cli) -> Result<(), String> {
             let digest = match identity_digest {
                 Some(d) => d,
                 None => {
-                    let list = release_notices::list_notice(&state, &installation, owner_tools::installed_version()?, now)?;
+                    let list = release_notices::list_notice(&state, &installation, revision::VERSION, now)?;
                     let first = list["pending"].as_array().and_then(|p| p.first())
                         .and_then(|n| n["identityDigest"].as_str().map(str::to_owned));
                     first.ok_or("no pending release to approve; run `release updates` first")?
                 }
             };
-            release_notices::require_newer(&state, &installation, &digest, owner_tools::installed_version()?)?;
+            release_notices::require_newer(&state, &installation, &digest, revision::VERSION)?;
             let cand = release_notices::pending_candidate(&state, &installation, &digest)?;
             let approval = release_consent::approve_release(&state, &installation, &cand, now)?;
             println!("Consent recorded for {} ({}). Nothing was installed.", approval.version, approval.identity_digest);
@@ -1074,7 +1070,7 @@ mod release_command_tests {
         let Command::Release { action: Release::Check { installed, .. } } = cli.command else {
             panic!("not a release check");
         };
-        assert_eq!(release_check_installed(installed).unwrap(), owner_tools::installed_version().unwrap());
+        assert_eq!(installed_or_this(installed), env!("CARGO_PKG_VERSION"));
     }
 
     #[test]

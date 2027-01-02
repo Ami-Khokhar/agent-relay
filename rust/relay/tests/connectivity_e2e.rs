@@ -667,8 +667,7 @@ else:
     let checkout = root.join("fake-checkout");
     fs::create_dir_all(checkout.join("bin")).unwrap();
     fs::create_dir_all(checkout.join("rust/relay")).unwrap();
-    fs::write(checkout.join("rust/relay/Cargo.toml"), "").unwrap();
-    fs::write(checkout.join("pyproject.toml"), "[project]\nname = \"agent-relay\"\nversion = \"99.0.0\"\n").unwrap();
+    fs::write(checkout.join("rust/relay/Cargo.toml"), "[package]\nversion = \"99.0.0\"\n").unwrap();
     let copied = checkout.join("bin/agent-relay");
     fs::copy(BIN, &copied).unwrap();
     let copied_bin = copied.to_str().unwrap().to_owned();

@@ -14,7 +14,6 @@ fn main() {
             "rust/relay/src",
             "skills/agent-relay",
             "config/agents.example.json",
-            "pyproject.toml",
         ],
     );
 }

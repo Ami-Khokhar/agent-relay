@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import signal
 import socket
@@ -30,6 +31,7 @@ RUN = 'RELAY_TEST_RUN'
 CHOSEN_BINARY = 'AGENT_RELAY_NATIVE_BIN'
 NOBODY = 'http://127.0.0.1:1'
 OWN_TOKEN = object()
+VERSION = re.search(r'^version = "([^"]+)"', (ROOT / 'rust/relay/Cargo.toml').read_text(), re.M).group(1)
 
 
 def bind_without_a_name_lookup(server):

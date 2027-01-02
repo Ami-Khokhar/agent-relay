@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from urllib.request import urlopen
 
-from helper import (BINARY, PYTHON, ROOT, TOKEN, Artifactd, Relay, assert_python_answer, free_port, send_json,
+from helper import (BINARY, PYTHON, ROOT, TOKEN, VERSION, Artifactd, Relay, assert_python_answer, free_port, send_json,
                     start_http_server, stop_http_server)
 
 MACHINE = {
@@ -94,9 +94,8 @@ def stable(value):
 class ServerVersion(ToolParity):
     def test_initialize_reports_the_installed_version_like_python(self):
         params = {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '1'}}
-        installed = re.search(r'^version = "([^"]+)"', (ROOT / 'pyproject.toml').read_text(), re.M).group(1)
         self.assertEqual(self.rpc('initialize', params)['result']['serverInfo'],
-                         {'name': 'agent-relay', 'version': installed})
+                         {'name': 'agent-relay', 'version': VERSION})
 
 
 class SessionPressureTools(ToolParity):

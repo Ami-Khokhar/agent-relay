@@ -59,10 +59,9 @@ fn catalog() -> Option<(Value, Value)> {
     ))
 }
 
-/// The `serverInfo` of every MCP reply, as `_installed_server_info` in src/mcp_server.py.
+/// The `serverInfo` of every MCP reply.
 pub(crate) fn server_info() -> Value {
-    let version = crate::owner_tools::installed_version().unwrap_or("unknown");
-    json!({"name":"agent-relay","version":version})
+    json!({"name":"agent-relay","version":crate::revision::VERSION})
 }
 
 pub fn handle(request: &Value, tools: &[Value], instructions: &str) -> Option<Result<Value, (i32, String)>> {

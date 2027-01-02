@@ -71,15 +71,7 @@ fn relay_within(
     })
 }
 
-/// The version of the source this binary was built from, which is what Python reports.
-pub(crate) fn installed_version() -> Result<&'static str, String> {
-    include_str!("../../../pyproject.toml")
-        .lines()
-        .find_map(|line| line.strip_prefix("version = \"")?.split('"').next())
-        .ok_or_else(|| "cannot determine installed version".into())
-}
-
-fn version_from_pyproject(text: &str) -> Option<&str> {
+fn version_in_manifest(text: &str) -> Option<&str> {
     let version = text
         .lines()
         .find_map(|line| line.strip_prefix("version = \"")?.split('"').next())?;
@@ -95,18 +87,16 @@ fn disk_version(embedded: &str) -> String {
     let Some(root) = crate::client::checkout(&executable) else {
         return embedded.to_owned();
     };
-    let Ok(text) = std::fs::read_to_string(root.join("pyproject.toml")) else {
+    let Ok(text) = std::fs::read_to_string(root.join("rust/relay/Cargo.toml")) else {
         return embedded.to_owned();
     };
-    version_from_pyproject(&text)
-        .unwrap_or(embedded)
-        .to_owned()
+    version_in_manifest(&text).unwrap_or(embedded).to_owned()
 }
 
 /// Installed vs running version evidence (#852), with no network use.
 /// Shared by `check_updates` and diagnostics so both report the same fields.
 pub(crate) fn version_evidence() -> Value {
-    let running = installed_version().unwrap_or("unknown");
+    let running = crate::revision::VERSION;
     let installed = disk_version(running);
     json!({"installedVersion":installed,"runningMcpVersion":running,"mcpRestartRequired":installed != running})
 }
