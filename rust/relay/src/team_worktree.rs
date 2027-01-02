@@ -401,7 +401,7 @@ mod tests {
     #[test]
     fn a_worktree_that_relay_cannot_trust_is_refused_and_nothing_is_lost() {
         type Case = (&'static str, fn(&Fixture) -> Result<(PathBuf, String), (u16, Value)>);
-        let cases: [Case; 18] = [
+        let cases: [Case; 21] = [
             ("invalid worktree identity", |f| f.provision("")),
             ("invalid worktree identity", |f| f.provision_from(&f.source, "HEAD", "one", 1, false)),
             ("invalid worktree identity", |f| f.provision_from(&f.source, &f.base, "one", 0, false)),
@@ -453,6 +453,25 @@ mod tests {
             }),
             ("existing worktree mismatch", |f| {
                 f.git(&f.provision("one").unwrap().0, &["switch", "-qc", "other"]);
+                f.provision("one")
+            }),
+            ("existing worktree mismatch", |f| {
+                let (target, branch) = f.owned("one");
+                f.git(&f.source, &["clone", "-q", ".", target.to_str().unwrap()]);
+                f.git(&target, &["switch", "-qc", &branch]);
+                f.provision("one")
+            }),
+            ("existing worktree mismatch", |f| {
+                f.git(&f.source, &["commit", "-qm", "second", "--allow-empty"]);
+                let second = f.git(&f.source, &["rev-parse", "HEAD"]);
+                let target = f.provision_from(&f.source, &second, "one", 1, false).unwrap().0;
+                f.git(&target, &["reset", "-q", "--hard", &f.base]);
+                f.provision_from(&f.source, &second, "one", 1, false)
+            }),
+            ("existing worktree mismatch", |f| {
+                let ((target, branch), trees) = (f.owned("one"), f.state.join("worktrees"));
+                f.git(&f.source, &["worktree", "add", "-qb", &branch, trees.to_str().unwrap()]);
+                fs::create_dir_all(target.join(".git")).unwrap();
                 f.provision("one")
             }),
             ("git worktree operation failed", |f| {
