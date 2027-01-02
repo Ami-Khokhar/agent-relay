@@ -29,6 +29,8 @@ ANSWER_RE = re.compile(r"`[45]\d\d (\w+_\w+)`")
 ANSWER_ROW_RE = re.compile(r"^\| [45]\d\d \|([^|]*)\|", re.M)
 SETTING_RE = re.compile(r"\b(?:AGENT_RELAY|A2A_RELAY|AGENT_ARTIFACTS)_[A-Z0-9_]*[A-Z0-9]\b")
 CODE_LINE_RE = re.compile(r"^- Code: (.*)$", re.MULTILINE)
+CARGO_TEST_RE = re.compile(r"cargo test((?: +[^\s`|#;&]+)+)")
+OPTIONS_WITH_A_VALUE = ("--manifest-path", "--bin", "--test")
 SKIP_LINK_PREFIXES = ("http://", "https://", "mailto:")
 
 
@@ -104,6 +106,33 @@ def check_docs(root):
     return errors
 
 
+def options_and_names(line):
+    options, names, words = {}, [], iter(line.split())
+    for word in words:
+        if word in OPTIONS_WITH_A_VALUE:
+            options[word] = next(words, "")
+        elif not word.startswith("-"):
+            names.append(word)
+    return options, names
+
+
+def tested_modules(source):
+    places = (path.relative_to(source).with_suffix("").parts for path in source.rglob("*.rs")
+              if "#[test]" in path.read_text(encoding="utf-8"))
+    return ["::".join(place[:-1] if place[-1] == "mod" else place) + "::" for place in places]
+
+
+def check_commands(root):
+    errors = []
+    for doc in sorted((root / ".github/workflows").glob("*.yml")):
+        for line in CARGO_TEST_RE.findall(doc.read_text(encoding="utf-8").replace("\\\n", " ")):
+            options, names = options_and_names(line)
+            source = (root / options.get("--manifest-path", "Cargo.toml")).parent / "src"
+            errors += [f"{doc.relative_to(root).as_posix()}: no module with a test is named {name}" for name in names
+                       if not any(name in module for module in tested_modules(source))]
+    return errors
+
+
 def check_python_syntax(root):
     errors = []
     for folder in PYTHON_FOLDERS:
@@ -143,10 +172,10 @@ def succeeds(command):
 
 def run(check):
     if check == "fast":
-        errors = check_python_syntax(ROOT) + check_docs(ROOT)
+        errors = check_python_syntax(ROOT) + check_docs(ROOT) + check_commands(ROOT)
         if errors:
             print("\n".join(errors), file=sys.stderr)
-            return [f"{len(errors)} problems in Python syntax or in what documents name"], []
+            return [f"{len(errors)} problems in Python syntax or in what documents and workflows name"], []
     skipped = []
     for command in commands(check):
         shown = shlex.join("python3" if part == sys.executable else part for part in command)

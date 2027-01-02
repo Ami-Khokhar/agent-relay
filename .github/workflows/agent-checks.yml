@@ -107,7 +107,7 @@ jobs:
         run: python3 rust/relay/tests/package.py
       - name: Test native package swap on macOS
         if: needs.fast.outputs.package_swap == 'true'
-        run: cargo test --locked --manifest-path rust/relay/Cargo.toml release_package_swap
+        run: cargo test --locked --manifest-path rust/relay/Cargo.toml releases::package_swap
 
   install:
     needs: fast

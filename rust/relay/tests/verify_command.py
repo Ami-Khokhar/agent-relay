@@ -153,6 +153,29 @@ class Documents(unittest.TestCase):
         self.assertEqual(self.problems(AGENTS='Raise `A2A_RELAY_MAX_ROOMS`.\n'), ['AGENTS.md: no program reads A2A_RELAY_MAX_ROOMS'])
 
 
+class Commands(unittest.TestCase):
+    def problems(self, **documents):
+        with tempfile.TemporaryDirectory() as folder:
+            places = {'workflow': '.github/workflows/checks.yml', 'parent': 'rust/relay/src/releases/mod.rs',
+                      'tested': 'rust/relay/src/releases/swap.rs', 'untested': 'rust/relay/src/setup.rs'}
+            files = {'parent': 'mod swap;\n', 'tested': '#[test]\nfn swaps() {}\n', 'untested': 'fn run() {}\n', **documents}
+            for name, text in files.items():
+                path = Path(folder) / places[name]
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            return load_verify().check_commands(Path(folder))
+
+    def test_a_workflow_that_runs_rust_tests_by_name_names_a_module_that_has_some(self):
+        step = '      - run: cargo test --locked --manifest-path rust/relay/Cargo.toml %s\n'
+        for name in ('', '--bin agent-relay', 'releases::swap', 'releases::', '--bin agent-relay \\\n          swap:: -- --list'):
+            with self.subTest(name=name):
+                self.assertEqual(self.problems(workflow=step % name), [])
+        for name in ('release_swap', 'releases::gone', 'setup::'):
+            with self.subTest(name=name):
+                self.assertEqual(self.problems(workflow=step % name), [
+                    f'.github/workflows/checks.yml: no module with a test is named {name}'])
+
+
 class RelayTests(unittest.TestCase):
     def run_tests(self, *args, relay='any file', cargo=None, seconds=None, **files):
         with tempfile.TemporaryDirectory() as folder:
