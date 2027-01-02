@@ -44,6 +44,7 @@ Use it when the user wants to:
   `tools/list` is authoritative.
 - see what needs the owner, what is stuck, what runs, what is done and what was decided with
   `agent-relay status` or owner MCP `get_relay_status { project?, since? }`; look there first.
+  `agent-relay open` shows the owner the same in a browser, where the owner also answers.
 - ask the owner for a decision with MCP `request_decision { question, choices? }`, also as a worker.
   As the lead of a team, add `teamId`. Call it again with only the `id` to read the answer, and add
   `waitMs` only when nothing else can go on. In the owner's chat, record the owner's exact words with

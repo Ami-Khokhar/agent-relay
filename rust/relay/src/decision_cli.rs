@@ -5,7 +5,7 @@ use std::{io::IsTerminal, thread, time::Duration};
 
 const WAIT_MS: u64 = 60_000;
 const RETRY: Duration = Duration::from_secs(1);
-const OLDER_RELAY: &str = "the running Relay is older than this command; restart it";
+pub(crate) const OLDER_RELAY: &str = "the running Relay is older than this command; restart it";
 
 #[derive(Args)]
 pub struct Ask {

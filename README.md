@@ -86,7 +86,7 @@ program that you built when you check a separate relay.
 
 For longer projects, [agent teams](docs/team-board.md) add a lead-managed roster,
 durable assignments and addressed discussions, separate editing worktrees, and a
-read-only browser board at `/board/`. The user continues talking to the lead in
+read-only browser board that `agent-relay open` links to. The user continues talking to the lead in
 their existing client; worker discussions are available in the board's side panel.
 
 ## Owner delivery inbox
@@ -151,7 +151,15 @@ wait longest. A workflow is one item, and a failed team task that waits for your
 appears only under Needs you. Stuck, done and decided cover the last 72 hours;
 `--since 12h` changes that, and `--project NAME` shows one project. The answer repeats what Relay recorded and shows no prompt or output of a task.
 
-The command never starts a service. When Relay does not run, it says so and ends with
+`agent-relay open` opens the same answer as a page in your browser. It stays current while you
+look at it, shows the choices of each open question as buttons and records your answer as
+`agent-relay answer` does. You enter no token: the command gets a code that works once within
+one minute, and the page trades it for a session that reads the status and the teams and
+answers questions, and does nothing else. The session ends after twelve hours or when Relay
+restarts. Then run the command again. When no browser can be opened, the command prints the
+address and the code, and the page has a field for the code.
+
+Neither command starts a service. When Relay does not run, they say so and end with
 exit code 1. Workers and team participants do not receive this answer.
 
 An agent that needs you to decide something asks with the MCP tool `request_decision`, or with

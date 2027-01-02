@@ -264,7 +264,7 @@ The MCP tools `request_decision` and `settle_decision` and the commands `agent-r
 | `POST /v1/decisions` | owner, worker | Ask: `question`, and optionally `choices` (at most 10) and `requestId`. The owner also sends `cwd`, the folder whose project it belongs to, and `by`, or only `teamId` to ask as the lead of that team, whose inbox then gets the answer. Returns `201`, or `200` with the same question for the same `requestId` or the same open question of the same asker. For a worker that also holds after the answer, which is then in the reply. |
 | `GET /v1/decisions` | owner, worker | `count` and `decisions`, open ones first and then the 100 settled last. `state=open` or `settled` narrows it, and so does `project=ID` for the owner. |
 | `GET /v1/decisions/:id` | owner, worker | One question. `waitMs` waits for its answer, with the limits of `GET /v1/tasks/:id`. |
-| `POST /v1/decisions/:id/answer` | owner | `answer`, and `by`: your name when you pass an answer on, also when the owner typed it in a chat. Only `agent-relay answer` in a terminal sends `owner`, and Relay believes it. Returns the `decision` and a `message` that says who hears it. |
+| `POST /v1/decisions/:id/answer` | owner | `answer`, and `by`: your name when you pass an answer on, also when the owner typed it in a chat. Only the page and `agent-relay answer` in a terminal send `owner`, and Relay believes it. Returns the `decision` and a `message` that says who hears it. |
 
 A worker sees the questions of its task's project. A team participant gets
 `403 lead_required`, and the message says how to ask its lead. A question and an answer have
@@ -275,6 +275,18 @@ at most 2000 characters. `409 question_resolved` carries the first answer,
 
 A decision has `id`, `project`, `teamId`, `taskId`, `askedBy`, `askedAt`, `question`,
 `choices`, `answer`, `recordedBy` and `answeredAt`.
+
+### The page
+
+`agent-relay open` uses these routes. An agent has no use for them.
+
+| Route | Who | What |
+|---|---|---|
+| `POST /v1/page/codes` | owner | `201` with a `code` that works once, for one minute. |
+| `POST /v1/page/sessions` | anyone with a code | Trades `code` for a `session`, a bearer token for twelve hours or until Relay restarts. `401 invalid_code` means that the code was used or is too old. |
+
+A session may use `GET /v1/status`, `GET /v1/teams`, `GET /v1/teams/:id` and
+`POST /v1/decisions/:id/answer`. Every other route is `403 forbidden`.
 
 ### `GET /v1/tasks/:id`
 

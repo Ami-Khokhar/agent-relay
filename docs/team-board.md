@@ -2,7 +2,7 @@
 
 The team board is a local coordination surface for a lead and configured Relay workers. The lead stays in the existing Claude Code, Codex, or other harness conversation. The board records the run, assignments, discussions, execution attempts, questions, and artifacts; it does not replace that conversation or provide a live agent transcript.
 
-Open `http://<relay-host>/board/` in a browser. The page is served by the Relay process. Enter the Relay owner bearer token to list and inspect runs. The page keeps the token in memory for that tab, sends it only to the same origin, and does not put it in a URL or save it. The board is a read-only view; use MCP or the HTTP API to change run records and dispatch work.
+Run `agent-relay open` and follow the link Team board. The page is served by the Relay process and uses the session of that tab ([D160](decisions.md)). The board is a read-only view; use MCP or the HTTP API to change run records and dispatch work.
 
 ## Form a team
 
