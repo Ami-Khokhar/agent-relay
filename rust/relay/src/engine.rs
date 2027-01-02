@@ -518,9 +518,9 @@ fn start_refusal(agent: &Value, cwd: Option<&str>) -> Option<Value> {
     (launch["status"] == "blocked").then(|| json!({"error":"agent_not_launchable","message":launch["message"],"launchability":launch}))
 }
 /// POST /v1/tasks/preview: same validation as admission, zero launches.
-fn preview_task(this: &Engine, body: &Value, worker_id: &Option<String>) -> RefError {
+pub(crate) fn preview_task(this: &Engine, body: &Value, worker_id: &Option<String>) -> RefError {
     // Returns (status, value); 200 with canRun=false for refusals that are
-    // the caller's to fix by choosing another delivery.
+    // the caller's to fix by choosing another delivery or fixing restrictions.
     let Some(obj) = body.as_object() else { return (400, json!({"error":"invalid_request"})); };
     for k in obj.keys() {
         if !["agentId","input","inputReferences","readOnly","options","cwd","sessionId","requestId","timeoutMs","parentTaskId","notify","urgency"].contains(&k.as_str()) {
@@ -545,6 +545,12 @@ fn preview_task(this: &Engine, body: &Value, worker_id: &Option<String>) -> RefE
     let limit_name = if kind == "command" { "AGENT_RELAY_MAX_COMMAND_INPUT_BYTES" } else { "" };
     let mut can_run = true;
     let mut refusal_v = Value::Null;
+    let mut set_refusal = |code: Value, message: Value| {
+        can_run = false;
+        if refusal_v.is_null() {
+            refusal_v = json!({"code": code, "message": message});
+        }
+    };
     if let Some((st, v)) = ref_err {
         // Authorization/expiry problems are hard errors, matching admission.
         if st == 410 || st == 403 {
@@ -555,24 +561,91 @@ fn preview_task(this: &Engine, body: &Value, worker_id: &Option<String>) -> RefE
             v["overBy"] = json!(allowed.map_or(0, |n| actual.saturating_sub(n)));
             return (st, v);
         }
-        can_run = false;
-        refusal_v = json!({"code": v["error"].clone(), "message": v["message"].clone()});
+        set_refusal(v["error"].clone(), v["message"].clone());
         let _ = st;
     }
-    if input.is_empty() && refusal_v.is_null() {
-        can_run = false;
-        refusal_v = json!({"code":"input_required","message":"input must be a non-empty string"});
+    if input.is_empty() {
+        set_refusal(json!("input_required"), json!("input must be a non-empty string"));
+    }
+    // Restrictions: readOnly, cwd, options, launchability — checked identically to admission.
+    let read_only_bad_type = body.get("readOnly").is_some_and(|v| !v.is_null() && !v.is_boolean());
+    let read_only_requested = body["readOnly"] == true;
+    if read_only_bad_type {
+        set_refusal(json!("invalid_read_only"), json!("readOnly must be a boolean"));
+    }
+    let cwd_requested = body.get("cwd").filter(|v| !v.is_null());
+    let mut cwd_resolved: Option<String> = None;
+    let mut cwd_allowed = true;
+    let mut cwd_reason: Option<String> = None;
+    if let Some(req_cwd) = cwd_requested {
+        match resolve_cwd(&agent, req_cwd) {
+            Ok(resolved) => cwd_resolved = Some(resolved),
+            Err((_, v)) => {
+                cwd_allowed = false;
+                let msg = v["message"].as_str().unwrap_or("cwd not allowed").to_owned();
+                cwd_reason = Some(msg.clone());
+                set_refusal(v["error"].clone(), json!(msg));
+            }
+        }
+    }
+    let read_only_supported = read_only_refusal(&agent).is_none();
+    let read_only_mode = if !read_only_supported {
+        "unsupported"
+    } else if agent["readOnly"]["sandbox"] == true {
+        "sandbox"
+    } else {
+        "args"
+    };
+    let mut read_only_enforceable = true;
+    let mut read_only_reason: Option<String> = None;
+    let mut cwd_is_required = false;
+    if read_only_requested {
+        if let Some(msg) = read_only_refusal(&agent) {
+            read_only_enforceable = false;
+            read_only_reason = Some(msg.clone());
+            set_refusal(json!("read_only_unsupported"), json!(msg));
+        } else if let Some(msg) = cwd_required(&agent, cwd_resolved.as_deref().or_else(|| body["cwd"].as_str())) {
+            read_only_enforceable = false;
+            cwd_is_required = true;
+            read_only_reason = Some(msg.clone());
+            if cwd_reason.is_none() {
+                cwd_reason = Some(msg.clone());
+                cwd_allowed = false;
+            }
+            set_refusal(json!("cwd_required"), json!(msg));
+        } else if let Some((_, v)) = option_like_input(&agent, role.as_ref(), input) {
+            read_only_enforceable = false;
+            let msg = v["message"].as_str().unwrap_or("invalid input").to_owned();
+            read_only_reason = Some(msg.clone());
+            set_refusal(v["error"].clone(), json!(msg));
+        }
+    } else if !read_only_supported {
+        read_only_reason = read_only_refusal(&agent);
+    }
+    let options_requested = body.get("options").is_some_and(|v| !v.is_null());
+    let mut options_valid = true;
+    let mut options_reason: Option<String> = None;
+    if options_requested {
+        if let Err((_, v)) = crate::agent_options::resolve(&agent, &body["options"]) {
+            options_valid = false;
+            let msg = v["message"].as_str().unwrap_or("invalid options").to_owned();
+            options_reason = Some(msg.clone());
+            set_refusal(v["error"].clone(), json!(msg));
+        }
+    }
+    if effective["launchability"]["status"] == "blocked" {
+        let code = effective["launchability"]["reason"].as_str().unwrap_or("worker_not_launchable");
+        let msg = effective["launchability"]["message"].as_str().unwrap_or("Worker cannot be launched.");
+        set_refusal(json!(code), json!(msg));
     }
     // Adapter-limit check with preview bindings injected (same sizes).
-    if refusal_v.is_null() {
+    {
         let mut probe = body.clone();
         if !preview_bindings.is_empty() {
             probe["inputReferenceBindings"] = json!(preview_bindings);
         }
-        if let Some((st, v)) = input_overflow(&agent, role.as_ref(), &probe) {
-            let _ = st;
-            can_run = false;
-            refusal_v = json!({"code": v["error"].clone(), "message": v.get("message").cloned().unwrap_or(Value::Null)});
+        if let Some((_, v)) = input_overflow(&agent, role.as_ref(), &probe) {
+            set_refusal(v["error"].clone(), v.get("message").cloned().unwrap_or(Value::Null));
         }
     }
     if refusal_v.is_null() {
@@ -587,7 +660,9 @@ fn preview_task(this: &Engine, body: &Value, worker_id: &Option<String>) -> RefE
         }
     }
     let over_by = allowed.map_or(0, |n| actual.saturating_sub(n));
-    if allowed.is_some_and(|n| actual > n) { can_run = false; }
+    if allowed.is_some_and(|n| actual > n) {
+        can_run = false;
+    }
     let has_refs = !preview_bindings.is_empty() || body.get("inputReferences").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
     let delivery = if kind == "http" {
         json!({"mode":"inline","transfer":"external","location":"http_adapter_request_body","externalTransfer":true,"externalApprovalRequired":true,"workerCredential":false,"note":"Input is sent to the remote HTTP adapter; no worker credential is issued and input references are not offered."})
@@ -598,12 +673,55 @@ fn preview_task(this: &Engine, body: &Value, worker_id: &Option<String>) -> RefE
     } else {
         json!({"mode":"inline","transfer":"local","location":"stdio_stdin_json","externalTransfer":false,"externalApprovalRequired":false,"workerCredential":true})
     };
+    let mut unknowns: Vec<&str> = Vec::new();
+    if effective["identity"]["provider"].is_null() { unknowns.push("provider"); }
+    if effective["identity"]["model"].is_null() { unknowns.push("model"); }
+    if effective["identity"]["harness"].is_null() { unknowns.push("harness"); }
+    if allowed.is_none() { unknowns.push("inputLimit"); }
+    if effective["launchability"]["status"] == "unverified" { unknowns.push("launchability"); }
+    if effective["communication"]["livePush"] == "unknown" { unknowns.push("livePush"); }
+    let restrictions = json!({
+        "readOnly": {
+            "requested": read_only_requested,
+            "supported": read_only_supported,
+            "enforceable": read_only_enforceable,
+            "mode": read_only_mode,
+            "reason": read_only_reason,
+        },
+        "cwd": {
+            "requested": cwd_requested.and_then(Value::as_str),
+            "resolved": cwd_resolved,
+            "allowed": cwd_allowed,
+            "required": cwd_is_required,
+            "reason": cwd_reason,
+        },
+        "options": {
+            "requested": options_requested,
+            "valid": options_valid,
+            "reason": options_reason,
+        },
+    });
+    let outbound = json!({
+        "externalTransfer": kind == "http",
+        "externalApprovalRequired": kind == "http",
+        "rawInputsLocal": kind != "http" && has_refs,
+        "fieldsForwarded": if kind == "http" {
+            json!(["input"])
+        } else if has_refs {
+            json!(["input", "inputReferenceManifest"])
+        } else {
+            json!(["input"])
+        },
+    });
     let mut out = json!({
         "canRun": can_run,
         "agentId": agent_id,
         "adapter": kind,
         "identity": effective["identity"].clone(),
         "effective": {"adapter": effective["adapter"].clone(), "identity": effective["identity"].clone(), "limits": effective["limits"].clone(), "policy": effective["policy"].clone(), "readOnly": effective["policy"]["readOnly"].clone(), "launchability": effective["launchability"].clone()},
+        "restrictions": restrictions,
+        "unknowns": unknowns,
+        "outbound": outbound,
         "actualBytes": actual,
         "allowedBytes": allowed.map_or(Value::Null, |n| json!(n)),
         "overBy": over_by,

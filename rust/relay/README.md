@@ -600,7 +600,10 @@ actual encoded bytes (role-prepended input plus manifest), `allowedBytes`,
 `overBy`, a stable refusal code when the task cannot run, the selected
 reference metadata only, the delivery plan (local vs external transfer; HTTP
 adapters are flagged external with approval required and are never offered
-reference delivery), and supported alternatives. Oversized submissions still
+reference delivery), `restrictions` (whether requested `readOnly`, `cwd`, and
+`options` are enforceable before launch), `unknowns` (explicitly flagging
+undeclared provider/model/harness or unverified launchability), `outbound`
+(what leaves the machine), and supported alternatives. Oversized submissions still
 fail with the old codes (`command_input_too_large` / `role_input_too_large`),
 now carrying `actualBytes`, `allowedBytes`, `overBy`, `limit`/`limitEnv` and
 `supportedAlternatives`. `includeOutput=false` on `GET /v1/tasks`,
