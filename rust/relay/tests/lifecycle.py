@@ -343,7 +343,7 @@ class Starting(RelayCase):
     def test_a_relay_that_cannot_start_says_why_in_one_line(self):
         worker = python('echo', 'print(1)')
         relay = self.start(worker)
-        cases = [([worker], {'AGENT_RELAY_PORT': relay.port}, 'in use'),
+        cases = [([worker], {'AGENT_RELAY_PORT': relay.port}, f'a relay already runs at {relay.base}'),
                  ([worker], {'AGENT_RELAY_MAX_WAIT_MS': '0'}, 'AGENT_RELAY_MAX_WAIT_MS must be a positive integer'),
                  ([worker], {'AGENT_RELAY_ADMIT_BELOW': 'hot'}, 'must be one of ok, warn or critical'),
                  ([dict(worker, timeoutMs=5000)], {'AGENT_RELAY_MAX_TIMEOUT_MS': '1000'}, 'timeoutMs exceeds'),

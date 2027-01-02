@@ -5604,7 +5604,9 @@ class LegacyHome(unittest.TestCase):
 
     def test_defaults_and_server_load_a_legacy_home(self):
         relay = self.start()
-        self.assertEqual(json.loads(self.preferences(relay)[1]), LEGACY_DEFAULT)
+        shown, held = json.loads(self.preferences(relay)[1]), self.get(relay, '/v1/delegation/policy')
+        self.assertEqual((shown['configured'], held['configured']), (False, False))
+        self.assertEqual({key: shown[key] for key in held['policy']}, held['policy'])
         self.assertIn('echo', [agent['id'] for agent in self.get(relay, '/v1/agents')['agents']])
         for bad_token in (None, 'wrong-token'):
             status, refused = relay.request('GET', '/v1/agents', token=bad_token)

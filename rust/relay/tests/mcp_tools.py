@@ -532,7 +532,7 @@ class Autostart(unittest.TestCase):
         replies = [json.loads(line)['result'] for line in out.splitlines()]
         self.assertEqual([bool(r.get('isError')) for r in replies], [False] * 8, out)
         # A second daemon would have failed to bind and said so in the shared log.
-        self.assertNotIn('in use', self.log.read_text().lower())
+        self.assertNotIn('already runs at', self.log.read_text())
         self.assertEqual(len(self.daemons()), 1)
 
     def assert_nothing_started(self, name, env=None):
