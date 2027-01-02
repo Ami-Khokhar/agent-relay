@@ -9,8 +9,10 @@ Before planning delegation, read MCP `get_delegation_policy` and `get_usage`. Ho
 | Profile | Mode | Concurrent work | Tasks per tree | Nested depth | Timeout | Retries | Reviewers |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Conservative | explicit | 1 | 2 | 0 | 5 min | 0 | 0 |
-| Medium (default) | balanced | 3 | 6 | 1 | 15 min | 1 | 1 |
+| Medium (default of `configure`) | balanced | 3 | 6 | 1 | 15 min | 1 | 1 |
 | Aggressive | proactive | 6 | 15 | 2 | 30 min | 2 | 2 |
+
+Until the owner sets a preference, no profile holds. Relay's own limits do: 4 tasks at once, 20 tasks per tree, depth 2, 15 minutes.
 
 Routing, retries, and reviewer counts are advisory planning hints. Submitted task timeouts and the tracked concurrency, depth, and per-tree descendant-task caps are enforced. Host limits can be lower. There are no provider billing or dollar limits. A worker credential binds a submission to its live parent, so worker callers cannot omit lineage or start an untracked root. Child tasks can be followed through their parent, root task, and session grouping.
 
