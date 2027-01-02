@@ -154,12 +154,16 @@ appears only under Needs you. Stuck, done and decided cover the last 72 hours;
 The command never starts a service. When Relay does not run, it says so and ends with
 exit code 1. Workers and team participants do not receive this answer.
 
-An agent that needs you to decide something runs `agent-relay ask "Question?" -o yes -o no`.
-You answer with `agent-relay answer ID "your answer"`, also when the agent, its team or
-Relay has stopped in the meantime. The choices are only an offer: your words count, and the
-first answer stays. `--wait` waits for the answer and prints it. In a worker,
-`agent-relay status` shows the open questions and the 20 newest answers of its project, so
-the next worker knows what you decided.
+An agent that needs you to decide something asks with the MCP tool `request_decision`, or with
+`agent-relay ask "Question?" -o yes -o no` in a shell, where `--wait` waits for the answer and
+prints it. In a team, a worker asks its lead, and the lead asks you. You answer with
+`agent-relay answer ID "your answer"`, also when the agent, its team or Relay has stopped in
+the meantime. The choices are only an offer: your words count, and the first answer stays.
+When you answer in a chat instead, the agent there records your exact words with
+`settle_decision`, and Relay shows them as reported by that agent. A worker cannot do this. In
+Codex, Relay knows a worker only by the `env_vars` line of the registration below. In a worker,
+`agent-relay status` shows the open questions and the 20 newest answers of its project, so the
+next worker knows what you decided.
 
 Use the status to orient first, then consult [delegation preferences](docs/delegation-preferences.md)
 before multi-step delegation. Use [agent teams](docs/team-board.md) for lead-managed
@@ -192,8 +196,11 @@ claude mcp add --scope user agent-relay \
 [mcp_servers.agent-relay]
 command = "/absolute/home/.local/bin/agent-relay"
 args = ["mcp"]
+env_vars = ["AGENT_RELAY_URL", "AGENT_RELAY_WORKER_TOKEN", "AGENT_RELAY_PARENT_TASK_ID", "AGENT_RELAY_TEAM_TOKEN"]
 env = { A2A_RELAY_URL = "http://127.0.0.1:43124" }
 ```
+
+Codex gives this server no variable of Relay that `env_vars` does not name. Without that line, a worker that Relay starts in Codex gets your tools and can answer your questions. An update does not change `~/.codex/config.toml`, so add the line to a registration from before.
 
 ```json
 // omp: ~/.omp/agent/mcp.json
@@ -743,7 +750,7 @@ The relay is a **single-user local service**. Its trust boundary is one bearer t
 
 ## Recursive delegation
 
-An agent the relay started can delegate further. For local `command` and `stdio` workers, Relay injects a short lived `AGENT_RELAY_WORKER_TOKEN` and `AGENT_RELAY_URL`. The credential binds API access to the live parent task. The worker MCP tools are `list_agents`, `delegate`, `get_task`, `list_tasks`, `wait_task`, `cancel_task`, `get_usage`, and `get_delegation_policy`. Task reads and cancellation are limited to direct children, and submissions are attached to the parent automatically. Supplying another `parentTaskId` is refused. Finished or cancelled parents lose authority. Delegated tasks report `parentTaskId` and `depth`.
+An agent the relay started can delegate further. For local `command` and `stdio` workers, Relay injects a short lived `AGENT_RELAY_WORKER_TOKEN` and `AGENT_RELAY_URL`. The credential binds API access to the live parent task. The [API reference](skills/agent-relay/references/api.md#worker-credentials-and-child-task-apis) lists the worker MCP tools. Task reads and cancellation are limited to direct children, and submissions are attached to the parent automatically. Supplying another `parentTaskId` is refused. Finished or cancelled parents lose authority. Delegated tasks report `parentTaskId` and `depth`.
 - `delegateTo` on an agent lists the agent IDs its tasks may delegate to and `*` allows all. Otherwise, and without `delegateTo`, the relay answers `403 delegation_not_allowed`.
 - A target already in the chain (`a > b > a`, or `a > a`) is refused with `409 delegation_cycle`.
 - `AGENT_RELAY_MAX_DELEGATION_DEPTH` (default `2`; `0` forbids delegation) caps levels below the root task (`409 delegation_depth_exceeded`), and `AGENT_RELAY_MAX_DELEGATED_TASKS` (default `20`) caps the tasks one root's tree can create (`429 delegation_budget_exhausted`).

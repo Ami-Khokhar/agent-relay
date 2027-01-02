@@ -72,7 +72,7 @@ fn unavailable(_: rusqlite::Error) -> Refusal {
 }
 
 fn not_found() -> Refusal {
-    refuse(404, "question_not_found", "There is no question with this ID. agent-relay status shows the open ones.")
+    refuse(404, "question_not_found", "There is no question to the owner with this ID. agent-relay status shows the open ones.")
 }
 
 pub(crate) fn read(db: &Connection, filter: &str, params: impl Params) -> rusqlite::Result<Vec<Decision>> {
@@ -139,6 +139,10 @@ impl Decision {
     }
 }
 
+pub(crate) fn moved_to(tool: &str) -> Refusal {
+    refuse(410, &format!("reconnect_mcp_to_use_{tool}"), format!("Questions to the owner moved to /v1/decisions. Register agent-relay mcp, or reconnect it, and use its tool {tool}."))
+}
+
 fn known_fields(body: &Value, known: &[&str]) -> Result<(), Refusal> {
     let Some(fields) = body.as_object() else {
         return Err(refuse(400, "invalid_request", "The request must be a JSON object"));
@@ -156,12 +160,20 @@ fn exact_words<'a>(body: &'a Value, field: &str) -> Result<&'a str, Refusal> {
         .ok_or_else(|| refuse(400, &format!("invalid_{field}"), format!("{field} must be a text of 1 to {TEXT_LIMIT} characters")))
 }
 
+fn names_someone(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)
+}
+
+pub(crate) fn names_an_agent(name: &str) -> bool {
+    names_someone(name) && name != OWNER
+}
+
 fn sender(body: &Value) -> Result<String, Refusal> {
     let Some(by) = body.get("by") else {
         return Ok(UNNAMED.into());
     };
     by.as_str()
-        .filter(|name| !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control))
+        .filter(|name| names_someone(name))
         .map(str::to_owned)
         .ok_or_else(|| refuse(400, "invalid_by", "by must be the name of the agent that sends this, also when the owner typed the words in a chat"))
 }
@@ -264,6 +276,12 @@ impl Ask {
 
 fn ask(engine: &Engine, caller: &Caller, body: &Value) -> Result<(u16, Value), Refusal> {
     let asker = match caller {
+        Caller::Owner if body.get("teamId").is_some() => {
+            known_fields(body, &["question", "choices", "requestId", "teamId"])?;
+            let run = body["teamId"].as_str().filter(|run| !run.is_empty());
+            let run = run.ok_or_else(|| refuse(400, "invalid_team_id", "teamId must be the ID of a team"))?;
+            Asker { run: run.to_owned(), task: None, project: None, name: "lead".into(), open_limit: usize::MAX }
+        }
         Caller::Owner => {
             known_fields(body, &["question", "choices", "requestId", "cwd", "by"])?;
             Asker { run: String::new(), task: None, project: project_of(engine, body)?, name: sender(body)?, open_limit: usize::MAX }
@@ -281,11 +299,6 @@ fn ask(engine: &Engine, caller: &Caller, body: &Value) -> Result<(u16, Value), R
     Ok((status, json!({"decision": asked})))
 }
 
-pub(crate) fn ask_as_lead(state: &Path, run: &str, lead: &str, body: &Value) -> Result<(), Refusal> {
-    let asker = Asker { run: run.to_owned(), task: None, project: None, name: lead.to_owned(), open_limit: usize::MAX };
-    Ask::parse(body)?.record(state, &asker).map(|_| ())
-}
-
 fn project_of(engine: &Engine, body: &Value) -> Result<Option<String>, Refusal> {
     let Some(folder) = body.get("cwd") else {
         return Ok(None);
@@ -299,7 +312,7 @@ fn project_of(engine: &Engine, body: &Value) -> Result<Option<String>, Refusal> 
     }))
 }
 
-pub(crate) fn settle(state: &Path, id: &str, run: Option<&str>, by: &str, body: &Value) -> Result<Value, Refusal> {
+fn settle(state: &Path, id: &str, by: &str, body: &Value) -> Result<Value, Refusal> {
     let words = exact_words(body, "answer")?;
     if words.trim() == "..." {
         return Err(refuse(400, "invalid_answer", "Put your answer in place of the dots: agent-relay answer ID \"your answer\""));
@@ -311,9 +324,6 @@ pub(crate) fn settle(state: &Path, id: &str, run: Option<&str>, by: &str, body: 
     let mut db = team_db::open_write(store).map_err(unavailable)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(unavailable)?;
     let asked = find(&tx, id)?;
-    if run.is_some() && asked.run.as_deref() != run {
-        return Err(not_found());
-    }
     if let Some(first) = &asked.answer {
         let recorded = if first.recorded_by == OWNER { String::new() } else { format!(", as reported by {}", first.recorded_by) };
         let (status, mut refusal) = refuse(
@@ -367,7 +377,7 @@ fn answer(engine: &Engine, caller: &Caller, id: &str, body: &Value) -> Result<(u
         return Err(refuse(403, "owner_required", "Only the owner answers a question. Go on with work that does not depend on the answer."));
     }
     known_fields(body, &["answer", "by"])?;
-    let settled = settle(&engine.state_dir, id, None, &sender(body)?, body)?;
+    let settled = settle(&engine.state_dir, id, &sender(body)?, body)?;
     let heard = who_hears(engine, &settled);
     Ok((200, json!({"decision": settled, "message": heard})))
 }

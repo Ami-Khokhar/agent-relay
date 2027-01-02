@@ -183,7 +183,7 @@ fn teams(state: &Path, since: DateTime<Utc>) -> rusqlite::Result<Teams> {
 
     found.waiting = questions(&db, "q.answer_event_id IS NULL", [])?;
     for question in &mut found.waiting {
-        question["next"] = json!(format!("agent-relay answer {} \"...\"", question["id"].as_str().unwrap_or("")));
+        question["next"] = json!(format!("agent-relay answer {} \"...\", or tell your agent (settle_decision)", question["id"].as_str().unwrap_or("")));
     }
     found.decided = questions(&db, "a.created>=?1", [since])?;
     let mut waiting = Vec::new();

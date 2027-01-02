@@ -17,6 +17,7 @@ mod console_server;
 mod console_session;
 mod conversations;
 mod decision_cli;
+mod decision_tools;
 mod decisions;
 mod delivery;
 #[path = "../../development_build.rs"]

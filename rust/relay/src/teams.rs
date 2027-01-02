@@ -494,12 +494,11 @@ pub fn owner_route(
                 (405, json!({"error":"method_not_allowed"}))
             }
         }
-        [id, "summary" | "questions" | "artifacts" | "conclusions"] if !id.is_empty() => {
+        [id, "summary" | "artifacts" | "conclusions"] if !id.is_empty() => {
             crate::team_board::route(method, path, body, state)
         }
-        [id, "questions", question] if !id.is_empty() && !question.is_empty() => {
-            crate::team_board::route(method, path, body, state)
-        }
+        [_, "questions"] => crate::decisions::moved_to("request_decision"),
+        [_, "questions", _] => crate::decisions::moved_to("settle_decision"),
         _ => (404, json!({"error":"not_found"})),
     }
 }
