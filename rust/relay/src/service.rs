@@ -151,22 +151,10 @@ fn validate_agent_metadata(
         return Err(format!("Invalid inherited environment: {id}"));
     }
     if kind == "http" {
-        let url = obj
-            .get("url")
+        obj.get("url")
             .and_then(Value::as_str)
-            .and_then(|u| url::Url::parse(u).ok())
-            .filter(|u| matches!(u.scheme(), "http" | "https"))
-            .ok_or_else(|| format!("Invalid HTTP agent: {id}"))?;
-        let host = url.host_str().unwrap_or("").trim_matches(&['[', ']'][..]);
-        let loopback = host == "localhost"
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.to_canonical().is_loopback());
-        if url.scheme() == "http" && !loopback {
-            return Err(format!(
-                "HTTP agent {id} is not on this computer; use a loopback address such as http://127.0.0.1:9000/run"
-            ));
-        }
+            .and_then(crate::client::loopback_url)
+            .ok_or_else(|| format!("Invalid HTTP agent: {id}: url must be an http address on this computer, such as http://127.0.0.1:9000/run"))?;
     }
     if let Some(options) = obj.get("options") {
         if kind == "http" {

@@ -409,8 +409,20 @@ class RegistryParity(unittest.TestCase):
         self.assertIn(' exited with ', str(refused.exception))
         return str(refused.exception)
 
-    def test_an_http_agent_on_another_computer_is_refused(self):
-        self.assertIn('HTTP agent a is not on this computer', self.refusal({'id': 'a', 'url': 'http://example.invalid'}))
+    def test_an_http_agent_that_the_relay_could_never_call_is_refused(self):
+        for url in ('http://example.invalid', 'http://192.0.2.1/run', 'https://example.invalid/run', 'https://127.0.0.1/run',
+                    'http://name:secret@127.0.0.1/run'):
+            with self.subTest(url=url):
+                self.assertIn('Invalid HTTP agent: a: url must be an http address on this computer', self.refusal({'id': 'a', 'url': url}))
+
+    def test_an_http_agent_at_localhost_is_called(self):
+        def answer(request):
+            request.rfile.read(int(request.headers['Content-Length']))
+            send_json(request, 200, {'protocolVersion': 'relay.adapter/v1', 'status': 'completed', 'output': request.path})
+        server, port = start_http_server(answer)
+        self.addCleanup(stop_http_server, server)
+        relay = self.start({'id': 'a', 'url': f'http://localhost:{port}/run'})
+        self.assertEqual(relay.run_task(agentId='a', input='x')['output'], '/run')
 
     def test_fields_the_relay_cannot_honor_are_named(self):
         for field, value in (('allowInsecureHttp', True), ('surprise', 1)):

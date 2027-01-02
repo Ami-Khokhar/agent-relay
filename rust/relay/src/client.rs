@@ -158,33 +158,29 @@ pub(crate) fn base_url() -> Result<Url, String> {
     validate_base_url(&relay_address())
 }
 
-pub(crate) fn validate_base_url(raw: &str) -> Result<Url, String> {
-    let mut u = Url::parse(raw).map_err(|_| "invalid relay URL")?;
-    // `localhost` is never resolved, so no resolver or hosts file picks where the token goes.
+pub(crate) fn loopback_url(raw: &str) -> Option<Url> {
+    let mut u = Url::parse(raw).ok()?;
+    // `localhost` is never resolved, so no resolver or hosts file picks where a token or a prompt goes.
     let address = match u.host() {
         Some(url::Host::Domain("localhost")) => Some(std::net::Ipv4Addr::LOCALHOST),
         Some(url::Host::Ipv6(ip)) => ip.to_ipv4_mapped(),
         _ => None,
     };
     if let Some(ip) = address {
-        u.set_ip_host(ip.into()).map_err(|_| "invalid relay URL")?;
+        u.set_ip_host(ip.into()).ok()?;
     }
     let loopback = match u.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
         _ => false,
     };
-    if u.scheme() != "http"
-        || !loopback
-        || !u.username().is_empty()
-        || u.password().is_some()
-        || u.query().is_some()
-        || u.fragment().is_some()
-        || u.path() != "/"
-    {
-        return Err("relay URL must be a loopback HTTP origin".into());
-    }
-    Ok(u)
+    (loopback && u.scheme() == "http" && u.username().is_empty() && u.password().is_none()).then_some(u)
+}
+
+pub(crate) fn validate_base_url(raw: &str) -> Result<Url, String> {
+    loopback_url(raw)
+        .filter(|u| u.path() == "/" && u.query().is_none() && u.fragment().is_none())
+        .ok_or_else(|| "relay URL must be a loopback HTTP origin".into())
 }
 
 pub fn worker_context() -> Result<bool, String> {
