@@ -98,7 +98,7 @@ impl Row {
 }
 
 fn open(state: &Path) -> Result<Connection, (u16, Value)> {
-    let db = crate::team_db::open_write(state.join("teams.sqlite3"))
+    let db = crate::team_db::open_write(state.join(crate::stores::TEAMS))
         .map_err(|e| err(500, "snapshot_db_error", e.to_string()))?;
     ensure_schema(&db)?;
     Ok(db)
@@ -134,7 +134,7 @@ fn cleanup_pending(state: &Path, db: &Connection) {
         if let Ok(ids) = stmt.query_map([], |r| r.get::<_, String>(0)) {
             for id in ids.flatten() {
                 let _ = fs::remove_dir_all(state.join("snapshot-tmp").join(&id));
-                let _ = fs::remove_file(state.join("snapshots").join(format!("{id}.json.tmp")));
+                let _ = fs::remove_file(state.join(crate::stores::WORKTREE_SNAPSHOTS).join(format!("{id}.json.tmp")));
             }
         }
     }
@@ -395,7 +395,7 @@ pub fn capture_for_event(
         return Ok(None);
     }
     let target = if let (Some(assignment), Some(attempt)) = (assignment_id, attempt_id) {
-        let db = crate::team_db::open_read(state.join("teams.sqlite3"))
+        let db = crate::team_db::open_read(state.join(crate::stores::TEAMS))
             .map_err(|e| err(500, "snapshot_db_error", e.to_string()))?;
         let (recorded, _, _) = attempt_workspace(&db, run_id, assignment, attempt)?;
         if let Some(requested) = worktree {
@@ -427,7 +427,7 @@ pub fn capture_for_event(
 }
 
 fn provenance_worktree(state: &Path, run_id: &str, assignment_id: Option<&str>) -> Option<PathBuf> {
-    let db = crate::team_db::open_read(state.join("teams.sqlite3")).ok()?;
+    let db = crate::team_db::open_read(state.join(crate::stores::TEAMS)).ok()?;
     let found: Option<String> = db
         .query_row(
             "SELECT worktree FROM dispatch_provenance WHERE run_id=?1 AND assignment_id=?2 ORDER BY assignment_revision DESC LIMIT 1",
@@ -542,7 +542,7 @@ pub fn capture(
     }
     // Atomic publication: metadata file staged + fsynced + renamed, ref set,
     // then the pending->valid flip commits in one SQLite transaction.
-    let meta_dir = state.join("snapshots");
+    let meta_dir = state.join(crate::stores::WORKTREE_SNAPSHOTS);
     fs::create_dir_all(&meta_dir).map_err(|e| err(500, "snapshot_io_error", e.to_string()))?;
     let tmp_file = meta_dir.join(format!("{id}.json.tmp"));
     let final_file = meta_dir.join(format!("{id}.json"));
@@ -738,7 +738,7 @@ pub(crate) fn attempt_workspace(db: &Connection, run: &str, assignment: &str, at
 
 /// Saved points whose immutable ref and index tree are still available.
 pub fn restorable(state: &Path, run: &str, assignment: Option<&str>) -> Result<Vec<Value>, (u16, Value)> {
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     if !path.exists() { return Ok(Vec::new()); }
     let db = crate::team_db::open_read(&path).map_err(|e| err(500, "snapshot_db_error", e.to_string()))?;
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='worktree_snapshots')", [], |r| r.get(0))
@@ -765,28 +765,6 @@ pub fn restorable(state: &Path, run: &str, assignment: Option<&str>) -> Result<V
         }
     }
     Ok(points)
-}
-
-/// Resolve a point only when its saved workspace belongs to this exact attempt.
-pub fn resolve_for_attempt(state: &Path, run: &str, assignment: &str, attempt: &str, id: Option<&str>) -> Result<Value, (u16, Value)> {
-    let _lock = snapshot_lock(state)?;
-    let db = open(state)?;
-    let provenance = attempt_workspace(&db, run, assignment, attempt)?;
-    let same_path = |a: &str, b: &str| match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    };
-    for row in candidates(&db, run, assignment, attempt, id)? {
-        if row.run_id == run && row.assignment_id.as_deref() == Some(assignment)
-            && row.attempt_id.as_deref() == Some(attempt) && id.map_or(true, |id| row.id == id)
-            && row.branch == provenance.2 && same_path(&row.worktree_path, &provenance.0)
-            && same_path(&row.source_repo, &provenance.1) && available(&db, &row) {
-            return Ok(json!({"id":row.id,"assignmentId":row.assignment_id,"attemptId":row.attempt_id,
-                "createdAt":row.created,"ageSeconds":(now_secs() - row.created).max(0.0),
-                "snapshotCommit":row.snapshot_commit,"hasRestorableFiles":true}));
-        }
-    }
-    Err(err(409, "snapshot_not_valid", "no available saved snapshot matches this attempt and workspace"))
 }
 
 /// Restore only the recorded immutable snapshot into a fresh managed worktree.
@@ -898,7 +876,7 @@ mod tests {
     }
     struct Fixture { root: PathBuf, state: PathBuf, source: PathBuf, target: PathBuf, branch: String }
     fn fixture() -> Fixture {
-        let root = std::env::temp_dir().join(format!("snap-e7-{}", uuid::Uuid::new_v4()));
+        let root = crate::testing::temp_dir().join(format!("snap-e7-{}", uuid::Uuid::new_v4()));
         let state = root.join("state");
         let source = root.join("source");
         fs::create_dir_all(&state).unwrap();
@@ -982,12 +960,15 @@ mod tests {
     fn non_utf8_changed_path_fails_closed() {
         use std::os::unix::ffi::OsStringExt;
         let f = fixture();
-        let name = std::ffi::OsString::from_vec(b"bad-\xff.key".to_vec());
-        fs::write(f.target.join(&name), "secret").unwrap();
+        let blob = sh(&f.target, &["rev-parse", "HEAD:.env"]);
+        let mut staged = format!("100644,{blob},").into_bytes();
+        staged.extend(b"bad-\xff.key");
         let status = std::process::Command::new("git").current_dir(&f.target)
-            .arg("add").arg(&name).status().unwrap();
+            .args(["update-index", "--add", "--cacheinfo"])
+            .arg(std::ffi::OsString::from_vec(staged)).status().unwrap();
         assert!(status.success());
-        assert!(capture(&f.state, "run-1", &f.target, "periodic", &opts(1000.0)).is_err());
+        let refused = capture(&f.state, "run-1", &f.target, "periodic", &opts(1000.0)).unwrap_err();
+        assert_eq!(refused.1["message"], "git output is not UTF-8");
         assert!(list(&f.state, "run-1").unwrap().is_empty());
         fs::remove_dir_all(&f.root).unwrap();
     }
@@ -1082,7 +1063,6 @@ mod tests {
         assert_eq!(sh(&target, &["show", &format!("{commit}:a.txt")]), "successor edit");
         assert_eq!(fs::read_to_string(f.target.join("a.txt")).unwrap(), "original later");
         assert_eq!(restorable(&f.state, "run-1", Some("asg")).unwrap()[0]["id"], snap["id"]);
-        assert!(resolve_for_attempt(&f.state, "run-1", "asg", "next", snap["id"].as_str()).is_ok());
         assert!(capture_for_event(&f.state, "run-1", Some(&f.target), Some("asg"), Some("next"), "periodic", None, 3001.0, true).is_err());
         fs::remove_dir_all(&f.root).unwrap();
     }

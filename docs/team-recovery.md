@@ -1,7 +1,7 @@
 # Team attempt identity, supersession and recovery contract (#878, E5)
 
 Foundation for work order 02B (#879–#882). This documents the durable
-attempt-identity contract in the native relay (`rust/relay/`). It does not
+attempt-identity contract in the relay (`rust/relay/`). It does not
 implement the owner recovery policy (#879/E8), periodic checkpoints
 (#880/E6), worktree snapshots (#881/E7) or lead-disappearance notices
 (#882/E9); those build on the contract below.
@@ -72,8 +72,8 @@ the same CAS (or replicate its guards in the same transaction); a bare
 
 ## Creating a successor
 
-`team_attempt::supersede(state, run, assignment, prior_attempt, request_id, registry)`
-creates the single authorized successor for a prior attempt:
+`team_recovery::create_successor` creates the single authorized successor for a
+prior attempt:
 
 - Runs in one `IMMEDIATE` transaction, so racing recovery requests
   serialize. The second caller sees the existing successor and returns it
@@ -84,7 +84,7 @@ creates the single authorized successor for a prior attempt:
 - Marks the prior attempt `superseded_at = now` (outcome `pending` →
   `uncertain`) and inserts the successor with generation + 1,
   `replaces_attempt_id = prior`, status `preparing`, outcome `pending`,
-  and a freshly built prompt for the assignment's current participant.
+  and a freshly built prompt for the participant that the decision names.
 - Does not dispatch work, touch the worktree, or change assignment,
   dependencies, provenance or deliveries. Registering the successor in
   `native_attempt_owners` makes it eligible for the same startup recovery
@@ -107,14 +107,14 @@ assignment/revision still yields `request_id_conflict`.
   `uncertain`, never `confirmed_failure`.
 - `auto_resume` still only resumes `interrupted` latest attempts, so an
   ambiguous `submission_unknown`/`uncertain` attempt is never dispatched
-  again automatically. Downstream recovery policy (#879) decides, with
-  owner authority, when an uncertain attempt may be superseded; call
-  `supersede` to do it.
+  again automatically. Recovery policy (#879) decides, with owner
+  authority, when an uncertain attempt may be superseded, and then
+  `team_recovery::create_successor` does it.
 - Restart between supersession and dispatch: the successor row is durable
   before dispatch, so after reopen the successor remains the single
   authorized attempt, a delivered old result is rejected by the CAS, and
-  history and subscriptions are intact. This is covered by
-  `restart_after_supersede_still_rejects_old_result`.
+  history and subscriptions are intact. The late result is covered by
+  `a_replaced_attempt_cannot_report_late_and_only_its_successor_finishes`.
 
 ## Migration
 
@@ -132,11 +132,12 @@ no-op (covered by `write_open_migrates_legacy_attempts_idempotently`).
 Tests set up disposable state the same way existing team tests do:
 `team_schema.sql` into a temp `teams.sqlite3`, insert run/participant/
 assignment/attempt rows, then drive module APIs (`team_attempt::prepare`,
-`team_attempt::supersede`, `team_dispatch::persist`,
-`team_dispatch::persist_with_generation`, `team_recovery::recover`).
-See `supersede_state()` in `team_attempt.rs` tests for a ready-made
-fixture (running prior attempt, one assignment, one delivery/subscription
-row). No paid calls, network or live workers are needed.
+`team_dispatch::persist`, `team_dispatch::persist_with_generation`,
+`team_recovery::recover`, `team_recovery::decide_with_policy`).
+See `recovery_fixture()` in `team_recovery.rs` tests for a ready-made
+fixture (interrupted prior attempt, one assignment, its source and worktree
+folders, a process that has ended). No paid calls, network or live workers
+are needed.
 
 Note on this Mac: run tests with `TMPDIR=/private/tmp`. `TMPDIR=/tmp`
 fails on the base branch too, because `/tmp` is a symlink and the native
@@ -161,8 +162,7 @@ file changes; created idempotently on first use, including old DBs):
 Every record carries `replaySafe: false`: a checkpoint is not proof that
 external side effects are safe to repeat.
 
-Interval: preference `checkpointIntervalSeconds` (bounded 10-86400, both
-Rust and Python delegation preferences), default **900 seconds = 15
+Interval: preference `checkpointIntervalSeconds` (bounded 10-86400), default **900 seconds = 15
 minutes**, shown in resolved preferences as `checkpointIntervalMinutes`.
 No 5-minute default exists. Narrower scopes override wider ones. Owner-only
 writes go through the existing preferences `set` path.

@@ -9,33 +9,45 @@ pub struct Preferences {
 }
 #[derive(Args, Default)]
 struct Scope {
-    #[arg(long)]
+    #[arg(long, help = "For one project folder")]
     workspace: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "For one session, by its ID")]
     session: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "For one task, by its ID")]
     task: Option<String>,
 }
 #[derive(Subcommand)]
 enum Action {
+    #[command(about = "Show the preferences that hold here")]
     Show(Scope),
+    #[command(about = "Change one preference, after your yes")]
     Set {
         #[command(flatten)]
         scope: Scope,
-        #[arg(value_parser=["profile","mode","concurrency","maxTasks","maxDepth","timeoutMs","retries","reviewers","routing","guidance","notificationMode","recovery"])]
+        #[arg(value_parser=["profile","mode","concurrency","maxTasks","maxDepth","timeoutMs","retries","reviewers","routing","guidance","notificationMode","recovery"], help = "What to change")]
         field: String,
+        #[arg(help = "New value, as text or JSON")]
         value: String,
     },
+    #[command(about = "Go back to the defaults, after your yes")]
     Reset(Scope),
+    #[command(about = "List earlier changes")]
     History,
+    #[command(about = "List the changes that agents propose")]
     Proposals,
+    #[command(about = "Accept a proposed change, after your yes")]
     Approve {
+        #[arg(help = "ID of the proposal")]
         proposal_id: String,
     },
+    #[command(about = "Turn a proposed change down")]
     Dismiss {
+        #[arg(help = "ID of the proposal")]
         proposal_id: String,
     },
+    #[command(about = "Choose a profile step by step")]
     Configure,
+    #[command(about = "The same as configure")]
     Wizard,
 }
 fn owner() -> Result<(), String> {

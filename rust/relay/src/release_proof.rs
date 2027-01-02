@@ -7,22 +7,6 @@ const REVISION: &str = "/v1/agents";
 const UPDATE_STATE: &str = "/v1/admin/update/state";
 const POLL: Duration = Duration::from_millis(200);
 
-pub(crate) fn prove(
-    transaction: &str,
-    expected_commit: &str,
-    deadline: Duration,
-) -> Result<Value, String> {
-    poll_proof(
-        transaction,
-        expected_commit,
-        None,
-        deadline,
-        |method, path, body, timeout| crate::client::owner_request(method, path, body, timeout),
-        Instant::now,
-        std::thread::sleep,
-    )
-}
-
 pub(crate) fn prove_with<R: FnMut(&str, &str, Option<&Value>, Duration) -> Result<Value, crate::client::RequestError>>(transaction: &str, expected_commit: &str, deadline: Duration, request: R) -> Result<Value, String> {
     poll_proof(transaction, expected_commit, None, deadline, request, Instant::now, std::thread::sleep)
 }
@@ -55,10 +39,12 @@ where
         return Err("activation proof needs a positive deadline".into());
     }
     let deadline = now() + duration;
+    let mut seen = "it did not answer".to_owned();
+    let late = |seen: &str| format!("the new relay never reported commit {expected_commit} within {} seconds: {seen}", duration.as_secs());
     loop {
         let remaining = deadline.saturating_duration_since(now());
         if remaining.is_zero() {
-            return Err(format!("the relay never reported the exact commit {expected_commit} within the activation deadline; activation remains blocked"));
+            return Err(late(&seen));
         }
         match request("GET", REVISION, None, remaining) {
             Err(error) if error.transport => {
@@ -67,7 +53,7 @@ where
                     sleep(POLL.min(remaining));
                 }
             }
-            Err(_) => return Err("authenticated relay revision request failed".into()),
+            Err(error) => return Err(format!("the new relay does not say which commit it runs: {}", error.message)),
             Ok(body) => {
                 let commit = body
                     .get("revision")
@@ -81,13 +67,14 @@ where
                     if let Some(schema) = expected_schema {
                         let remaining = deadline.saturating_duration_since(now());
                         if remaining.is_zero() {
-                            return Err(format!("the relay never reported the exact commit {expected_commit} within the activation deadline; activation remains blocked"));
+                            return Err(late(&seen));
                         }
                         match request("GET", "/healthz", None, remaining) {
                             Ok(health) => {
                                 let health_commit = health.get("revision").and_then(|v| v.get("commit")).and_then(Value::as_str);
                                 let health_schema = health.get("schema").and_then(Value::as_u64);
                                 if health_commit != Some(expected_commit) || health_schema != Some(u64::from(schema)) {
+                                    seen = format!("its last health check named commit {} and data schema {}", health["revision"]["commit"], health["schema"]);
                                     let remaining = deadline.saturating_duration_since(now());
                                     if !remaining.is_zero() { sleep(POLL.min(remaining)); }
                                     continue;
@@ -103,7 +90,7 @@ where
                     }
                     let remaining = deadline.saturating_duration_since(now());
                     if remaining.is_zero() {
-                        return Err(format!("the relay never reported the exact commit {expected_commit} within the activation deadline; activation remains blocked"));
+                        return Err(late(&seen));
                     }
                     let state = request("GET", UPDATE_STATE, None, remaining)
                         .map_err(|_| "authenticated update barrier request failed".to_owned())?;
@@ -118,6 +105,7 @@ where
                     }
                     return Ok(body);
                 }
+                seen = format!("its last answer came from commit {commit}");
                 let remaining = deadline.saturating_duration_since(now());
                 if !remaining.is_zero() {
                     sleep(POLL.min(remaining));

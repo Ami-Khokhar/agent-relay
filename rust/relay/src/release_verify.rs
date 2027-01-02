@@ -5,7 +5,7 @@ use crate::release_metadata::{
     decode_hex, parse_envelope, parse_payload, parse_rfc3339_utc, payload_digest,
     verify_signature, ReleasePayload, TrustStore,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -40,30 +40,6 @@ pub(crate) struct VerifiedRelease {
     pub metadata_digest: String,
     pub payload_json: Value,
 }
-impl VerifiedRelease {
-    /// Major-only comparison. Never maps a major upgrade to a severity.
-    pub(crate) fn is_major_upgrade(&self, installed_version: &str) -> bool {
-        match (
-            crate::release_discovery::major_version(&self.payload.version),
-            crate::release_discovery::major_version(installed_version),
-        ) {
-            (Ok(candidate), Ok(installed)) => candidate.len()
-                .cmp(&installed.len())
-                .then_with(|| candidate.cmp(&installed))
-                == Ordering::Greater,
-            _ => false,
-        }
-    }
-    pub(crate) fn to_json(&self) -> Value {
-        let mut out = self.payload_json.clone();
-        if let Some(obj) = out.as_object_mut() {
-            obj.insert("identityDigest".into(), json!(self.identity_digest));
-            obj.insert("metadataDigest".into(), json!(self.metadata_digest));
-        }
-        out
-    }
-}
-
 pub(crate) fn verify_envelope(
     raw: &[u8],
     trust: &TrustStore,
@@ -154,21 +130,6 @@ pub(crate) fn verify_artifact(
     Ok(())
 }
 
-pub(crate) fn verify_manifest_bytes(
-    bytes: &[u8],
-    metadata: &VerifiedRelease,
-) -> Result<(), String> {
-    verify_manifest_digest(
-        bytes,
-        &metadata.payload.manifest.sha256,
-        &metadata.payload.tag,
-        &metadata.payload.commit,
-    )
-}
-
-/// Digest+shape check used by Lane C staging, where the approved signed
-/// candidate is joined from the notice store rather than carried as a
-/// `VerifiedRelease`. Same rules as `verify_manifest_bytes`.
 pub(crate) fn verify_manifest_digest(
     bytes: &[u8],
     expected_sha256: &str,
@@ -190,6 +151,7 @@ mod tests {
         encode_hex, sign_payload, ArtifactRef, ManifestRef, ReleasePayload, ENVELOPE_SCHEMA,
     };
     use ed25519_dalek::SigningKey;
+    use serde_json::json;
     use std::time::Duration;
 
     fn payload() -> ReleasePayload {
@@ -241,14 +203,10 @@ mod tests {
         verify_envelope(&envelope(p, &key), &trust_for(&key), now(), &Freshness::default(), "1.2.0")
     }
     #[test]
-    fn valid_envelope_verifies_with_digest_and_major_flag() {
+    fn valid_envelope_verifies_with_digest() {
         let v = verify(&payload()).unwrap();
         assert_eq!(v.identity_digest, payload_digest(&v.payload_json));
         assert_eq!(v.metadata_digest, v.identity_digest);
-        assert!(!v.is_major_upgrade("1.2.0"));
-        assert!(v.is_major_upgrade("0.9.9"));
-        assert_eq!(v.payload.severity, "routine", "major is separate from severity");
-        assert_eq!(v.to_json()["identityDigest"], v.identity_digest);
     }
     #[test]
     fn rejects_wrong_key_unknown_key_and_tampered_payload() {
@@ -345,16 +303,18 @@ mod tests {
             "version": "v1.3.0", "tag": "v1.3.0", "commit": "a".repeat(40),
             "files": [{"path": "src/main.rs", "mode": "100644", "sha256": "d".repeat(64)}]});
         let bytes = manifest.to_string().into_bytes();
+        let check = |bytes: &[u8], p: &ReleasePayload| {
+            let p = verify(p).unwrap().payload;
+            verify_manifest_digest(bytes, &p.manifest.sha256, &p.tag, &p.commit)
+        };
         let mut p = payload();
         p.manifest.sha256 = encode_hex(&Sha256::digest(&bytes));
-        let v = verify(&p).unwrap();
-        assert!(verify_manifest_bytes(&bytes, &v).is_ok());
+        assert!(check(&bytes, &p).is_ok());
         let mut changed = bytes.clone();
         changed[0] = b' ';
-        assert!(verify_manifest_bytes(&changed, &v).is_err(), "changed manifest bytes");
+        assert!(check(&changed, &p).is_err(), "changed manifest bytes");
         let mut other = payload();
         other.manifest.sha256 = "0".repeat(64);
-        let v2 = verify(&other).unwrap();
-        assert!(verify_manifest_bytes(&bytes, &v2).is_err(), "digest mismatch");
+        assert!(check(&bytes, &other).is_err(), "digest mismatch");
     }
 }

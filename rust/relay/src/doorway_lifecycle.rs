@@ -1,4 +1,4 @@
-//! Private owner lifecycle operations for Python-compatible doorway state.
+//! Private owner lifecycle operations on the doorway state.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};

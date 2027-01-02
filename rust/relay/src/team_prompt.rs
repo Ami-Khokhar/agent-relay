@@ -155,7 +155,7 @@ pub fn build(
         "Return concrete results, evidence, blockers, and any question for the lead.".to_owned();
     if communication != "none" {
         trailer.push_str(" At each turn boundary read new team messages with get_team_inbox (unreadOnly: true) using AGENT_RELAY_TEAM_ID. It returns immediately; an empty read is not evidence of silence. Do not wait for messages.");
-        trailer.push_str(" If team MCP tools are unavailable, use the shell: agent-relay team status, agent-relay team inbox, agent-relay team reply <request-event-id> \"<text>\", and agent-relay team send <participant-id> \"<text>\".");
+        trailer.push_str(" If team MCP tools are unavailable, use the shell: agent-relay team status, agent-relay team inbox, agent-relay team reply <request-event-id> \"<text>\", agent-relay team ack <event-id> when no reply is needed, and agent-relay team send <participant-id> \"<text>\".");
     }
     let budget = limit
         .saturating_sub(2048 + header.len() + trailer.len())
@@ -212,5 +212,38 @@ mod tests {
         assert!(!p.contains("private peer message"));
         assert!(p.contains("[truncated]"));
         assert!(p.contains("Communication: none"));
+    }
+    #[test]
+    fn a_long_history_stays_under_the_input_limit_and_says_what_was_cut() {
+        let (assignment, participant) = (json!({"id":"a","text":"fix it","revision":2}), json!({"id":"p"}));
+        let message = |n: usize| json!({"assignment_id":"a","actor":"lead","kind":"message","body":format!("Message {n}: {}", "m".repeat(3000))});
+        let result = |n: usize| json!({"id":format!("try-{n}"),"assignment_id":"a","status":"completed","result":{"output":format!("Result {n}: {}", "r".repeat(12000))}});
+        let view = json!({
+            "objective":"goal", "events": (0..40).map(message).collect::<Vec<_>>(),
+            "attempts": (0..20).map(result).collect::<Vec<_>>()});
+        let prompt = build(&view, &assignment, &participant, "poll", None).unwrap();
+        assert!(prompt.len() <= 65536, "{}", prompt.len());
+        for kept in ["Message 39", "Result 19", "retrieve the complete agreed specification", "\"native_session_resumed\":false"] {
+            assert!(prompt.contains(kept), "{kept}");
+        }
+        for cut in ["Message 0:", "Result 0:", "older events omitted: 0)"] {
+            assert!(!prompt.contains(cut), "{cut}");
+        }
+        let long = json!({"objective":"o".repeat(200_000),"spec":"s".repeat(200_000)});
+        assert!(build(&long, &assignment, &participant, "poll", None).unwrap().len() <= 65536);
+    }
+    #[test]
+    fn a_worker_that_takes_over_gets_the_earlier_result_and_the_checkpoint() {
+        let checkpoint = "b".repeat(40);
+        let body = json!({"revision":2,"checkpoint":checkpoint,"priorBranch":"relay/team/x/y"}).to_string();
+        let view = json!({
+            "objective":"goal","spec":"Acceptance: it works",
+            "events":[{"assignment_id":"a","kind":"resumed","body":body}],
+            "attempts":[{"id":"t","assignment_id":"a","status":"completed","result":{"output":"Implemented with evidence"}}]});
+        let prompt = build(&view, &json!({"id":"a","text":"fix it","revision":2}), &json!({"id":"p"}), "poll", None).unwrap();
+        for text in ["Implemented with evidence", "Acceptance: it works", &checkpoint, "relay/team/x/y", "run the tests yourself", "Do not push the relay branch"] {
+            assert!(prompt.contains(text), "{text}");
+        }
+        assert!(!prompt.contains("Some recorded context was omitted"));
     }
 }

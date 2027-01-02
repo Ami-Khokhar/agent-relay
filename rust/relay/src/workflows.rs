@@ -38,7 +38,7 @@ fn dir() -> std::path::PathBuf {
         .or_else(|| std::env::var_os("A2A_RELAY_STATE_DIR"))
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("agent-relay"))
-        .join("workflows-native")
+        .join(crate::stores::WORKFLOWS)
 }
 fn valid_id(id: &str) -> bool {
     id.len() == 35
@@ -132,11 +132,13 @@ fn load(id: &str) -> Option<Run> {
     if let Some(r) = map.get(id) {
         return Some(r.clone());
     }
-    let mut v: Value =
-        serde_json::from_slice(&std::fs::read(dir().join(format!("{id}.json"))).ok()?).ok()?;
+    let path = dir().join(format!("{id}.json"));
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
     if ["queued", "running"].contains(&v["status"].as_str().unwrap_or("")) {
         v["status"] = json!("failed");
         v["error"] = json!("relay_restarted");
+        let last_recorded = std::fs::metadata(&path).and_then(|file| file.modified()).ok()?;
+        v["finishedAt"] = json!(chrono::DateTime::<chrono::Utc>::from(last_recorded).to_rfc3339());
         let _ = persist(&v);
     }
     let r = Arc::new(Mutex::new(v));
@@ -216,7 +218,7 @@ fn read_python_journal(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-// Python journals are evidence, not executable native snapshots. Parse every record
+// A journal of the earlier Python service is evidence, and its run cannot continue. Parse every record
 // before exposing any of it; a partial final write must not look like a completion.
 fn python_history(id: &str) -> Result<Option<Value>, String> {
     if !valid_id(id) {
@@ -334,8 +336,10 @@ fn err(code: &str, message: &str) -> Value {
 }
 fn public(v: &Value, detail: bool, summary: bool) -> Value {
     let mut out = json!({"id":v["id"],"name":v.get("name").filter(|x| !x.is_null()).cloned().unwrap_or(json!("workflow")),"status":v["status"],"sessionId":v["sessionId"],"createdAt":v["createdAt"],"startedAt":v["startedAt"],"finishedAt":v["finishedAt"]});
-    if !v["error"].is_null() {
-        out["error"] = v["error"].clone();
+    for key in ["error", "projectId"] {
+        if !v[key].is_null() {
+            out[key] = v[key].clone();
+        }
     }
     let steps: Vec<Value> = v["steps"].as_array().into_iter().flatten().map(|s| {
         let mut x = json!({"id":s["id"],"agentId":s["agentId"],"needs":s.get("needs").cloned().unwrap_or(json!([])),"needsPolicy":s["needsPolicy"],"status":if s["status"] == "ready" { json!("pending") } else { s["status"].clone() },"attempts":s["attempts"],"startedAt":s["startedAt"],"finishedAt":s["finishedAt"]});
@@ -427,6 +431,40 @@ fn read_all() -> Result<(), String> {
     }
     Ok(())
 }
+pub(crate) fn recent(since: chrono::DateTime<chrono::Utc>, unreadable: &mut Vec<String>) -> Vec<Value> {
+    let entries = match std::fs::read_dir(dir()) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            unreadable.push(format!("workflows: {e}"));
+            None
+        }
+        entries => entries.ok(),
+    };
+    let cutoff = since.to_rfc3339();
+    let mut found = Vec::new();
+    for entry in entries.into_iter().flatten().flatten() {
+        let path = entry.path();
+        let Some(id) = path.file_stem().and_then(|stem| stem.to_str()).filter(|id| valid_id(id)) else { continue };
+        let known = runs().lock().unwrap().get(id).cloned();
+        let in_window = || entry.metadata().and_then(|file| file.modified()).is_ok_and(|at| at >= since.into());
+        if known.is_none() && !in_window() {
+            continue;
+        }
+        let Some(run) = known.or_else(|| load(id)) else {
+            unreadable.push(format!("workflow {id}"));
+            continue;
+        };
+        let run = run.lock().unwrap();
+        if run["finishedAt"].as_str().is_none_or(|at| *at >= *cutoff) {
+            found.push(public(&run, false, false));
+        }
+    }
+    found
+}
+pub(crate) fn expire(view: &mut Value, waited_ms: u64) {
+    view["waitExpired"] = json!(true);
+    view["waitedMs"] = json!(waited_ms);
+    view["hint"] = json!("The wait expired before the run finished. Call get_workflow again with the same workflowId, or repeat this request.");
+}
 pub fn active_count() -> usize {
     runs()
         .lock()
@@ -477,8 +515,8 @@ pub fn route(
             return (400, err("invalid_request", &e));
         }
         let (_, agents) = engine.route("GET", "/v1/agents", &BTreeMap::new(), Value::Null, None);
-        // As src/workflows.py compares replays: the real directory, no null cwd or options,
-        // and no readOnly when false.
+        // A replay is the same request with the real directory, without a null cwd or options
+        // and without a readOnly that is false.
         let mut body = body.clone();
         for (position, s) in body["steps"].as_array_mut().unwrap().iter_mut().enumerate() {
             let Some(agent) = agents["agents"]
@@ -535,7 +573,7 @@ pub fn route(
                         if let Ok(saved) = serde_json::from_slice::<Value>(&bytes) {
                             if saved["requestId"].as_str() == Some(request) {
                                 if saved["_requested_spec"] != body {
-                                    return (409, json!({"error":"idempotency_conflict"}));
+                                    return (409, json!({"error":"request_id_conflict"}));
                                 }
                                 if let Some(id) = saved["id"].as_str() {
                                     if let Some(run) = load(id) {
@@ -592,9 +630,6 @@ pub fn route(
             step["taskIds"] = json!([]);
             step["attemptTimes"] = json!([]);
         }
-        if let Err(e) = persist(&v) {
-            return (500, err("persistence_error", &e));
-        }
         let run = Arc::new(Mutex::new(v.clone()));
         {
             let mut map = runs().lock().unwrap();
@@ -611,6 +646,10 @@ pub fn route(
                 }
             }
             map.insert(id.clone(), run.clone());
+        }
+        if let Err(e) = persist(&v) {
+            runs().lock().unwrap().remove(&id);
+            return (500, err("persistence_error", &e));
         }
         spawn(engine.clone(), run, id);
         return (202, public(&v, false, false));
@@ -650,11 +689,11 @@ pub fn route(
         };
     }
     let Some(id) = path.strip_prefix("/v1/workflows/") else {
-        return (404, err("not_found", "Workflow not found"));
+        return (405, json!({"error":"method_not_allowed"}));
     };
     let resume = id.ends_with("/resume");
     if resume && method != "POST" {
-        return (404, err("not_found", "Workflow not found"));
+        return (405, json!({"error":"method_not_allowed"}));
     }
     let id = id.strip_suffix("/resume").unwrap_or(id);
     let id = id.strip_suffix("/wait").unwrap_or(id);
@@ -675,7 +714,7 @@ pub fn route(
             409,
             err(
                 "python_workflow_read_only",
-                "Python workflow history cannot be resumed or changed by the native relay",
+                "This workflow was recorded by the earlier Python service. It can be read, but not resumed or changed",
             ),
         );
     }
@@ -736,20 +775,24 @@ pub fn route(
                 .parse::<u64>()
                 .is_ok_and(|n| (1..=max_wait).contains(&n))
             {
-                let message = format!("waitMs must be an integer from 1 to {max_wait}; GET /v1/tasks/:id?waitMs= waits on an existing task");
-                return (400, err("invalid_wait", &message));
+                return crate::engine::invalid_wait();
             }
         }
-        if path.ends_with("/wait") || query.contains_key("waitMs") {
-            let deadline = Instant::now()
-                + Duration::from_millis(
-                    query
-                        .get("waitMs")
-                        .or_else(|| query.get("timeoutMs"))
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(30000)
-                        .min(max_wait),
-                );
+        if let Some(id) = query.get("step") {
+            if !run.lock().unwrap()["steps"].as_array().is_some_and(|steps| steps.iter().any(|s| s["id"] == *id)) {
+                return (404, err("not_found", "Step not found"));
+            }
+        }
+        let wait_ms = (path.ends_with("/wait") || query.contains_key("waitMs")).then(|| {
+            query
+                .get("waitMs")
+                .or_else(|| query.get("timeoutMs"))
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(30000)
+                .min(max_wait)
+        });
+        if let Some(ms) = wait_ms {
+            let deadline = Instant::now() + Duration::from_millis(ms);
             while Instant::now() < deadline {
                 if ["completed", "failed", "cancelled"]
                     .contains(&run.lock().unwrap()["status"].as_str().unwrap_or(""))
@@ -763,17 +806,15 @@ pub fn route(
         if let Some(id) = query.get("step") {
             if let Some(steps) = v["steps"].as_array_mut() {
                 steps.retain(|s| s["id"] == *id);
-                if steps.is_empty() {
-                    return (404, err("not_found", "Step not found"));
-                }
             }
         }
-        return (
-            200,
-            public(&v, true, query.get("view").is_some_and(|s| s == "summary")),
-        );
+        let mut view = public(&v, true, query.get("view").is_some_and(|s| s == "summary"));
+        if let Some(ms) = wait_ms.filter(|_| ["queued", "running"].contains(&v["status"].as_str().unwrap_or(""))) {
+            expire(&mut view, ms);
+        }
+        return (200, view);
     }
-    (404, err("not_found", "Workflow not found"))
+    (405, json!({"error":"method_not_allowed"}))
 }
 
 pub fn kill_all(reason: &str) -> Vec<Value> {

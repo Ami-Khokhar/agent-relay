@@ -1,10 +1,11 @@
 //! Locked owner-authenticated activation of a verified native package update.
-#![allow(dead_code)]
 use crate::file_lock::FileLock;
-use crate::release_coordinator::Operations;
-use crate::release_identity::binding::{self, Host};
-use crate::release_native_restart::NativeService;
-use crate::release_native_service::Config as NativeConfig;
+use crate::release_coordinator::{Operations, Outcome};
+use crate::release_identity::binding::{self, Host, Target};
+use crate::release_previous::KeptVersion;
+use crate::release_snapshot::{self as snapshot, Data};
+use crate::service_definition::Config as NativeConfig;
+use crate::service_manager::{Job, Manager, Order};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{fs::{self, File, OpenOptions}, os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt}, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
@@ -18,7 +19,7 @@ const INTENT_FILE: &str = "acquisition-intent.json";
 // a ~4.4 KiB intent) and bounds both writing and reading through one policy.
 pub(crate) const INTENT_LIMIT: u64 = 64 * 1024;
 const DRAIN: &str = "/v1/admin/update/drain";
-const IDLE: &str = "/v1/admin/update/idle";
+pub(crate) const IDLE: &str = "/v1/admin/update/idle";
 const STATE: &str = "/v1/admin/update/state";
 /// Deferred activation: the relay stayed busy, nothing was interrupted, and
 /// no hold is kept. The caller may retry when the relay is idle.
@@ -26,10 +27,11 @@ pub(crate) const DEFERRED: &str = "deferred: relay stayed busy; no work was inte
 const TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(test)]
 type TestRequest = Box<dyn FnMut(&str, &str, Option<&Value>, Duration) -> Result<Value, crate::client::RequestError>>;
-struct Endpoint { base: url::Url, token: String, state: PathBuf, #[cfg(test)] request: Option<TestRequest> }
+pub(crate) struct Endpoint { base: url::Url, token: String, state: PathBuf, #[cfg(test)] request: Option<TestRequest> }
 impl Endpoint {
-    fn from_env() -> Result<Self, String> {
-        Self::from_env_at(crate::release_consent::state_dir()?)
+    pub(crate) fn of(c: &NativeConfig) -> Result<Self, String> {
+        let base = url::Url::parse(&format!("http://127.0.0.1:{}/", c.port)).map_err(|_| "invalid installed service URL")?;
+        Ok(Self { base, token: service_token(c)?, state: c.xdg.join("agent-relay"), #[cfg(test)] request: None })
     }
     fn from_env_at(state: PathBuf) -> Result<Self, String> {
         Ok(Self { base: crate::client::base_url()?, token: crate::client::token()?, state, #[cfg(test)] request: None })
@@ -38,30 +40,28 @@ impl Endpoint {
         let expected = url::Url::parse(&format!("http://127.0.0.1:{}/", c.port)).map_err(|_| "invalid installed service URL")?;
         if self.base != expected { return Err("owner endpoint URL does not match the installed native service".into()); }
         if self.state != c.xdg.join("agent-relay") { return Err("owner endpoint state root does not match the installed native service".into()); }
-        let bytes = crate::release_status::read(&c.token_file, 8192)?.ok_or("installed native service token file is missing")?;
-        let token = std::str::from_utf8(&bytes).map_err(|_| "installed native service token is invalid")?.trim();
-        if token.is_empty() || self.token != token { return Err("owner endpoint token does not match the installed native service".into()); }
+        if self.token != service_token(c)? { return Err("owner endpoint token does not match the installed native service".into()); }
         Ok(())
     }
-    fn send(&mut self, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value, crate::client::RequestError> {
+    pub(crate) fn send(&mut self, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value, crate::client::RequestError> {
         #[cfg(test)]
         if let Some(request) = self.request.as_mut() { return request(method, path, body, timeout); }
-        crate::client::owner_request(method, path, body, timeout)
+        crate::client::owner_request_to(&self.base, &self.token, method, path, body, timeout)
     }
 }
-struct Context { host: Host, home: PathBuf, installed: PathBuf, endpoint: Endpoint, deadline: Duration, #[cfg(test)] restart_fake: Option<Box<dyn FnMut(&[String]) -> Result<(), String>>> }
-fn native_kind() -> Result<&'static str, String> {
-    if cfg!(target_os = "linux") { Ok("systemd") }
-    else if cfg!(target_os = "macos") { Ok("launchd") }
-    else { Err("unsupported platform".into()) }
+fn service_token(c: &NativeConfig) -> Result<String, String> {
+    let bytes = crate::release_status::read(&c.token_file, 8192)?.ok_or("installed native service token file is missing")?;
+    let token = std::str::from_utf8(&bytes).map_err(|_| "installed native service token is invalid")?.trim();
+    if token.is_empty() { return Err("installed native service token is empty".into()); }
+    Ok(token.to_owned())
 }
-fn switched_schema_allowed(verified: bool, candidate: u32, reads: &[u32], current: u32) -> bool {
-    verified && candidate == current && reads.contains(&current)
-}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Approval { SignedRelease, TypedYes }
+struct Context { host: Host, home: PathBuf, installed: PathBuf, port: u16, endpoint: Endpoint, deadline: Duration, approval: Approval, manager: Manager }
 fn inspect_service() -> Result<(PathBuf, PathBuf, Value, NativeConfig), String> {
     let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("home unavailable")?;
     let installed = std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|_| "current executable unavailable")?;
-    let (receipt, config) = inspect(&home, &installed, native_kind()?)?;
+    let (receipt, config) = inspect(&home, &installed, crate::service_definition::host_kind()?)?;
     Ok((home, installed, receipt, config))
 }
 impl Context {
@@ -72,14 +72,16 @@ impl Context {
     fn with_config(config: NativeConfig, deadline: Duration) -> Result<Self, String> {
         let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("home unavailable")?;
         let installed = std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|_| "current executable unavailable")?;
-        Ok(Self { host: binding::host()?, home, installed, endpoint: Endpoint::from_env_at(config.xdg.join("agent-relay"))?, deadline, #[cfg(test)] restart_fake: None })
+        Ok(Self { host: binding::host()?, home, installed, port: config.port, endpoint: Endpoint::from_env_at(config.xdg.join("agent-relay"))?, deadline, approval: Approval::SignedRelease, manager: crate::service_manager::manager(&config.kind) })
+    }
+    fn of(home: &Path, config: &NativeConfig, deadline: Duration) -> Result<Self, String> {
+        Ok(Self { host: binding::host()?, home: home.into(), installed: config.binary.clone(), port: config.port, endpoint: Endpoint::of(config)?, deadline, approval: Approval::TypedYes, manager: crate::service_manager::manager(&config.kind) })
     }
 }
 pub(crate) struct PackageOperations {
     host: Host, home: PathBuf, installed: PathBuf, state: PathBuf, installation: PathBuf, candidate: PathBuf,
-    binding: Value, config: NativeConfig, boundary: NativeService, endpoint: Endpoint, deadline: Duration, _lock: FileLock,
-    exclusion: Option<FileLock>,
-    #[cfg(test)] restart_fake: Option<Box<dyn FnMut(&[String]) -> Result<(), String>>>,
+    binding: Value, config: NativeConfig, replacement: Option<NativeConfig>, going_back: bool, endpoint: Endpoint, deadline: Duration, _lock: FileLock,
+    exclusion: Option<FileLock>, approval: Approval, manager: Manager,
 }
 fn endpoint_revision(endpoint: &mut Endpoint) -> Result<String, String> {
     match endpoint.send("GET", "/v1/agents", None, TIMEOUT) {
@@ -87,6 +89,38 @@ fn endpoint_revision(endpoint: &mut Endpoint) -> Result<String, String> {
         Err(e) if e.transport => Err("owner endpoint is unreachable before any side effect".into()),
         Err(e) => Err(format!("owner endpoint revision check failed: {}", e.message)),
     }
+}
+fn drain_quiesced(v: &Value, transaction: &str, revision: &str) -> Result<bool, String> {
+    let q = v["quiesced"].as_bool().ok_or("invalid drain state")?;
+    let mut idle = true;
+    for key in ["active", "queued", "workflows"] {
+        idle &= v[key].as_u64().ok_or("invalid drain counts")? == 0;
+    }
+    if v["transactionId"] != transaction
+        || v["revision"] != revision
+        || v["held"] != true
+        || q != idle
+    {
+        return Err("invalid drain state".into());
+    }
+    Ok(q)
+}
+fn daemon_lock(state: &Path) -> Result<FileLock, String> {
+    let path = state.join("executions.lock");
+    let file = OpenOptions::new().read(true).write(true).create(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path)
+        .map_err(|_| "cannot open daemon execution lock; recovery required; retry recovery".to_string())?;
+    let meta = file.metadata().map_err(|_| "cannot inspect daemon execution lock; recovery required; retry recovery".to_string())?;
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+        return Err("daemon execution lock must be a regular file that only its owner writes; refusing recovery; retry recovery".into());
+    }
+    FileLock::try_new(file).map_err(|_| "daemon still holds the execution lock; refusing recovery without an owned drain; retry recovery after stopping the daemon".into())
+}
+pub(crate) fn hold_stopped(relay: &NativeConfig) -> Result<FileLock, String> {
+    daemon_lock(&relay.state).map_err(|_| format!(
+        "a relay holds {} but does not answer on port {}, so its work cannot be checked. Its log: {}. Nothing was changed.",
+        relay.state.display(), relay.port, relay.log().display()
+    ))
 }
 fn device_binding(state: &Path, create: bool) -> Result<Value, String> {
     let path = state.join("device-id");
@@ -99,7 +133,17 @@ fn device_binding(state: &Path, create: bool) -> Result<Value, String> {
     if device.len() != 32 || !device.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) { return Err("invalid device id".into()); }
     Ok(json!({"device":device, "root":format!("{:x}", Sha256::digest(state.to_str().ok_or("invalid state path")?.as_bytes()))}))
 }
-fn inspect(home: &Path, installed: &Path, kind: &str) -> Result<(Value, NativeConfig), String> { crate::release_native_service::inspect_config_with(home, installed, kind) }
+fn inspect(home: &Path, installed: &Path, kind: &str) -> Result<(Value, NativeConfig), String> { crate::service_definition::inspect_config_with(home, installed, kind) }
+fn replaced_services(home: &Path, binding: &Value) -> Result<Option<(NativeConfig, NativeConfig)>, String> {
+    let Some(replacement) = binding.get("replacement") else { return Ok(None) };
+    let text = |v: &Value| v.as_str().map(str::to_owned).ok_or("invalid service replacement");
+    let service = &binding["service"];
+    let relay = |place: &Value, written: &Value| {
+        let job = Job { kind: text(&service["kind"])?, label: text(&place["label"])?, path: text(&place["path"])?.into() };
+        crate::service_definition::relay_from(home, job, &text(written)?)
+    };
+    Ok(Some((relay(service, &replacement["priorText"])?, relay(replacement, &replacement["text"])?)))
+}
 fn load_intent(state: &Path, host: &Host) -> Result<Option<Value>, String> {
     let path = state.join("update").join(INTENT_FILE);
     let bytes = crate::release_status::read(&path, INTENT_LIMIT).map_err(|e| {
@@ -132,7 +176,11 @@ impl PackageOperations {
     fn open_mode(ctx: Context, binding: Value, create_device: bool, prepared: bool) -> Result<Self, String> {
         binding::verify(&binding, &ctx.host)?;
         let kind = binding["service"]["kind"].as_str().ok_or("native binding has no service kind")?;
-        let (receipt, config) = inspect(&ctx.home, &ctx.installed, kind)?;
+        let (prior, replacement) = replaced_services(&ctx.home, &binding)?.unzip();
+        let (receipt, config) = match prior {
+            Some(prior) if !prepared => (prior.receipt(), prior),
+            _ => inspect(&ctx.home, &ctx.installed, kind)?,
+        };
         if receipt != binding["service"] { return Err("native service definition differs from the binding".into()); }
         ctx.endpoint.verify(&config)?;
         let mut endpoint = ctx.endpoint;
@@ -143,13 +191,11 @@ impl PackageOperations {
         }
         let candidate = PathBuf::from(binding["packagePath"].as_str().ok_or("invalid package path")?);
         if prepared { binding::verify_candidate(&binding, &candidate)?; }
-        let boundary = NativeService::capture_with(&ctx.home, &ctx.installed, kind)?;
-        if boundary.receipt() != &binding["service"] { return Err("captured native service differs from the binding".into()); }
         let state = config.xdg.join("agent-relay");
         let update = state.join("update");
         if prepared { crate::release_consent::prepare_state(&state)?; crate::release_consent::prepare_state(&update)?; }
-        let state = crate::release_checkout::private_dir(&state)?;
-        let update = crate::release_checkout::private_dir(&update)?;
+        let state = crate::release_status::private_dir(&state)?;
+        let update = crate::release_status::private_dir(&update)?;
         device_binding(&state, create_device)?;
         let lock = OpenOptions::new().read(true).write(true).create(true).mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(update.join("transaction.lock")).map_err(|_| "cannot open transaction lock")?;
@@ -158,7 +204,48 @@ impl PackageOperations {
         lock.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|_| "cannot secure transaction lock")?;
         let lock = FileLock::try_new(lock).map_err(|_| "another updater owns the transaction lock")?;
         let installation = config.binary.parent().ok_or("installed executable has no package directory")?.to_path_buf();
-        Ok(Self { host: ctx.host, home: ctx.home, installed: ctx.installed, state, installation, candidate, binding, config, boundary, endpoint, deadline: ctx.deadline, _lock: lock, exclusion: None, #[cfg(test)] restart_fake: ctx.restart_fake })
+        Ok(Self { host: ctx.host, home: ctx.home, installed: ctx.installed, state, installation, candidate, binding, config, replacement, going_back: false, endpoint, deadline: ctx.deadline, _lock: lock, exclusion: None, approval: ctx.approval, manager: ctx.manager })
+    }
+    fn check_approval(&self) -> Result<(), String> {
+        if self.approval == Approval::TypedYes && binding::is_local(&self.binding) { return Ok(()); }
+        crate::release_activation::check_approval_for_binding(&self.state, &self.binding)
+    }
+    fn bound_service(&self) -> Result<NativeConfig, String> {
+        let Some(replacement) = &self.replacement else {
+            let (receipt, config) = inspect(&self.home, &self.installed, &self.config.kind)?;
+            if receipt != self.binding["service"] { return Err("native service definition changed; recovery required".into()); }
+            return Ok(config);
+        };
+        let ours = [self.config.definition(), replacement.definition()];
+        for path in ours.iter().map(|d| &d.job.path) {
+            if crate::service_definition::exists(path) && !ours.iter().any(|d| &d.job.path == path && d.is_in_place()) {
+                return Err(format!("{} changed during the update; recovery required", path.display()));
+            }
+        }
+        Ok(self.config.clone())
+    }
+    fn running_schema(&mut self) -> Result<u32, String> {
+        let health = self.endpoint.send("GET", "/healthz", None, TIMEOUT).map_err(|_| "running relay health check failed")?;
+        health["schema"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| "running relay reports no data schema".into())
+    }
+    fn is_replaced(&self) -> bool {
+        self.replacement.as_ref().is_some_and(|r| r.definition().is_in_place())
+    }
+    fn changes_program(&self) -> bool {
+        self.binding["priorExecutableSha256"] != self.binding["targetExecutableSha256"]
+    }
+    fn swaps_program(&self) -> bool {
+        self.changes_program() && self.replacement.as_ref().is_none_or(|r| r.binary == self.config.binary)
+    }
+    fn kept(&self, id: &str) -> KeptVersion {
+        KeptVersion::of(&self.state, id)
+    }
+    fn data(&self) -> Data<'_> {
+        Data { state: &self.config.state, shared: &self.state, agents: &self.config.agents }
+    }
+    fn running_revision_report(&mut self) -> Result<Value, String> {
+        let answer = self.endpoint.send("GET", "/v1/agents", None, TIMEOUT).map_err(|e| format!("running revision check failed: {}", e.message))?;
+        Ok(answer["revision"].clone())
     }
     fn read_intent(&self) -> Result<Option<Value>, String> {
         let Some(intent) = load_intent(&self.state, &self.host)? else { return Ok(None); };
@@ -271,7 +358,7 @@ impl PackageOperations {
     fn drain_status(&mut self, record: &Value) -> Result<bool, String> {
         let (id, revision, capability) = Self::drain_parts(record)?;
         match self.endpoint.send("GET", &Self::drain_query(&id, &revision, &capability), None, TIMEOUT) {
-            Ok(v) => crate::release_drain::state(&v, &id, &revision),
+            Ok(v) => drain_quiesced(&v, &id, &revision),
             Err(e) if e.code.as_deref() == Some("drain_not_held") => Err("drain is not held by this transaction; recovery required".into()),
             Err(_) => Err("cannot prove owned drain; recovery required".into()),
         }
@@ -308,7 +395,7 @@ impl PackageOperations {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() { return Err("server stayed busy; drain is not quiescent before deadline".into()); }
             match self.endpoint.send("GET", &path, None, TIMEOUT.min(remaining)) {
-                Ok(v) => match crate::release_drain::state(&v, &id, &revision) {
+                Ok(v) => match drain_quiesced(&v, &id, &revision) {
                     Ok(true) => return Ok(()),
                     Ok(false) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20).min(remaining)),
                     Ok(false) => return Err("server stayed busy; drain is not quiescent before deadline".into()),
@@ -414,17 +501,27 @@ impl PackageOperations {
     }
     fn prove_exclusion(&mut self) -> Result<(), String> {
         if self.exclusion.is_some() { return Ok(()); }
-        let path = self.config.state.join("executions.lock");
-        let file = OpenOptions::new().read(true).write(true).create(true).mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path)
-            .map_err(|_| "cannot open daemon execution lock; recovery required; retry recovery".to_string())?;
-        let meta = file.metadata().map_err(|_| "cannot inspect daemon execution lock; recovery required; retry recovery".to_string())?;
-        if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
-            return Err("daemon execution lock must be a private user-owned regular file; refusing recovery; retry recovery".into());
-        }
-        let lock = FileLock::try_new(file).map_err(|_| "daemon still holds the execution lock; refusing recovery without an owned drain; retry recovery after stopping the daemon")?;
-        self.exclusion = Some(lock);
+        self.exclusion = Some(daemon_lock(&self.config.state)?);
         Ok(())
+    }
+    fn stop_service(&mut self) -> Result<(), String> {
+        if self.exclusion.is_some() { return Ok(()); }
+        if self.endpoint.send("GET", IDLE, None, TIMEOUT).is_ok_and(|v| v["idle"] == false) {
+            return Err("the relay still runs work, so it was not stopped; retry recovery when that work is done".into());
+        }
+        self.bound_service()?;
+        for service in [Some(&self.config), self.replacement.as_ref()].into_iter().flatten() {
+            service.definition().job.order(Order::Stop, &mut self.manager)?;
+        }
+        self.prove_exclusion()
+    }
+    fn new_relay_answers(&mut self, record: &Value) -> bool {
+        let (Some(id), Some(target)) = (record["transactionId"].as_str(), record["target"]["identity"]["commit"].as_str()) else { return false };
+        self.approval == Approval::TypedYes && record["phase"] == "restarted"
+            && self.replacement.as_ref().is_none_or(|next| next.definition().is_in_place() && !self.config.definition().is_in_place())
+            && self.drain_status(record).is_err()
+            && self.running_revision(target) == Ok(true)
+            && self.prove_activated(id, target).is_ok()
     }
 }
 impl PackageOperations {
@@ -451,6 +548,7 @@ impl Operations for PackageOperations {
     fn preflight(&mut self, record: &Value) -> Result<Value, String> {
         if unsafe { libc::geteuid() } == 0 { return Err("activation requires an unprivileged service owner".into()); }
         self.read_checked()?.ok_or("missing prepared transaction")?;
+        self.bound_service()?.definition().job.is_loaded(&mut self.manager)?;
         let id = record["transactionId"].as_str().ok_or("missing transaction")?;
         let revision = record["revision"].as_str().ok_or("missing revision")?;
         let receipt = self.revalidate_live(revision)?;
@@ -459,19 +557,16 @@ impl Operations for PackageOperations {
         // Re-authorize at activation time, then require quiescence now.
         // Busy here defers without any phase transition or interruption;
         // the coordinator leaves the transaction prepared.
-        let identity_digest = record["target"]["identityDigest"].as_str().unwrap_or("");
-        crate::release_activation::check_approval_for_binding(&self.state, &self.binding)?;
+        self.check_approval()?;
         match self.drain_status(record)? {
             true => {}
             false => return Err(DEFERRED.into()),
         }
         // A candidate needs a snapshot unless it both reads and writes the
         // current schema: a new write schema is unreadable by the prior
-        // release even when the candidate can read the old data. Record the
-        // decision once the snapshot exists: nothing has changed yet, so a
-        // failed snapshot must stay recoverable without one.
+        // release even when the candidate can read the old data.
         let approved = crate::release_activation::approved_signed_candidate(&self.state, &self.binding);
-        let current = crate::release_schema::CURRENT_DATA_SCHEMA;
+        let current = self.running_schema()?;
         let candidate_schema = self.binding["dataSchema"].as_u64()
             .and_then(|n| u32::try_from(n).ok())
             .or_else(|| approved.as_ref().map(|c| c.data_schema))
@@ -480,26 +575,17 @@ impl Operations for PackageOperations {
             .map(|values| values.iter().filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())).collect())
             .or_else(|| approved.as_ref().map(|c| c.reads_data_schemas.clone()))
             .unwrap_or_else(|| vec![candidate_schema]);
-        if matches!(self.config.label.as_str(), "agent-relay-native-switched.service" | "com.agent-relay.native.switched") {
-            if !switched_schema_allowed(approved.is_some(), candidate_schema, &candidate_reads, current) {
-                return Err("switched service requires a verified same-schema update".into());
-            }
-        }
-        let snapshot_required = crate::release_schema::requires_snapshot(candidate_schema, &candidate_reads, current);
-        let agents_json = self.config.agents.clone();
-        crate::release_snapshot::create_snapshot_at(
-            &self.state,
-            &self.config.state,
-            id,
-            revision,
-            identity_digest,
-            candidate_schema,
-            &candidate_reads,
-            Some(&agents_json),
-            Some(&self.installed),
-        )?;
+        let by_rollback = binding::brings_data_back(&self.binding);
+        let snapshot_required = crate::release_schema::requires_snapshot(candidate_schema, &candidate_reads, current)
+            || (by_rollback && KeptVersion::previous(&self.state).own_work()?.is_some());
         if snapshot_required {
-            crate::release_snapshot::verify_snapshot(&self.state, id)?;
+            let returning = KeptVersion::previous(&self.state).data();
+            let also: &[&Path] = if by_rollback { &[&self.installation, &returning] } else { &[&self.installation] };
+            snapshot::check_room(&self.data(), also)?;
+        }
+        if self.changes_program() {
+            let prior = self.running_revision_report()?;
+            self.kept(id).save_program(&self.installation, &prior, current, by_rollback)?;
         }
         self.record_snapshot_requirement(id, snapshot_required)?;
         self.confirm_barrier(id)?; Ok(receipt)
@@ -522,29 +608,35 @@ impl Operations for PackageOperations {
         if current["transactionId"] != id || current["phase"] != "activating" { return Err("transaction is not activating; refusing replacement".into()); }
         let revision = record["revision"].as_str().ok_or("missing revision")?;
         self.revalidate_live(revision)?;
-        crate::release_activation::check_approval_for_binding(&self.state, &self.binding)?;
+        self.check_approval()?;
         self.wait_quiescent(&current, self.deadline)?;
         let barrier = crate::release_status::record(&self.state.join("update/admission-barrier.json"), BARRIER)?.ok_or("missing admission barrier; refusing replacement")?;
         if barrier["transactionId"] != id || barrier["revision"] != revision || barrier["phase"] != current["phase"] { return Err("admission barrier is not this transaction's persisted barrier".into()); }
         self.confirm_barrier(id)?;
         let required = current["snapshotRequired"].as_bool().unwrap_or(false);
         if required {
-            crate::release_snapshot::verify_snapshot(&self.state, id).map_err(|e| format!("{e}; refusing activation without a valid required backup"))?;
+            self.stop_service()?;
+            self.kept(id).save_data(&self.data())?;
         }
+        if !self.swaps_program() { return Ok(()); }
         let old = self.binding["priorExecutableSha256"].as_str().ok_or("invalid prior executable digest")?;
         let new = self.binding["targetExecutableSha256"].as_str().ok_or("invalid target executable digest")?;
         let swap = crate::release_package_swap::Swap::open(&self.installation, old, new)?;
         swap.prepare(&self.candidate.join(crate::release_package_files::BIN))?;
-        self.revalidate_service()?; binding::verify_candidate(&self.binding, &self.candidate)?; swap.activate()
+        self.revalidate_service()?; binding::verify_candidate(&self.binding, &self.candidate)?; swap.activate()?;
+        if required && binding::brings_data_back(&self.binding) { KeptVersion::previous(&self.state).restore_data(&self.data())?; }
+        Ok(())
     }
     fn restart(&mut self, _service: &Value) -> Result<(), String> {
-        let (receipt, _) = inspect(&self.home, &self.installed, self.config.kind.as_str())?;
-        if receipt != self.binding["service"] { return Err("native service definition changed; refusing restart".into()); }
+        let prior = self.bound_service()?.definition();
         // Release the daemon lifetime lock before the service manager starts the replacement.
         self.exclusion = None;
-        #[cfg(test)]
-        if self.restart_fake.is_some() { let Self { boundary, restart_fake, .. } = self; let fake = restart_fake.as_mut().unwrap(); return boundary.fake_restart(|args| fake(args)); }
-        self.boundary.restart()
+        match self.replacement.as_ref().map(NativeConfig::definition) {
+            None => prior.job.order(Order::Restart, &mut self.manager)?,
+            Some(next) if self.going_back => next.replace_with(&prior, &mut self.manager)?,
+            Some(next) => prior.replace_with(&next, &mut self.manager)?,
+        }
+        self.bound_service().map(|_| ())
     }
     fn prove_activated(&mut self, id: &str, target: &str) -> Result<(), String> {
         let current = self.read_checked()?.ok_or("missing activation journal")?;
@@ -555,7 +647,6 @@ impl Operations for PackageOperations {
         // Verify exact revision, declared data schema, and readiness
         // (authenticated 200s) before the coordinator commits `activated`.
         let expected_schema = self.binding["dataSchema"].as_u64()
-            .or_else(|| current["target"]["nativeBinding"]["dataSchema"].as_u64())
             .or_else(|| crate::release_activation::approved_signed_candidate(&self.state, &self.binding).map(|c| u64::from(c.data_schema)))
             .and_then(|n| u32::try_from(n).ok());
         match expected_schema {
@@ -571,14 +662,17 @@ impl Operations for PackageOperations {
         let native = record["target"]["nativeBinding"].clone();
         if record["target"]["nativeBindingDigest"] != native["bindingDigest"] || native["bindingDigest"] != self.binding["bindingDigest"] || record["target"]["identity"] != native["identity"] || record["target"]["identityDigest"] != native["identityDigest"] { return Err("persisted native binding differs; recovery required".into()); }
         binding::verify(&native, &self.host)?;
-        let (receipt, config) = inspect(&self.home, &self.installed, self.config.kind.as_str())?;
-        if receipt != native["service"] { return Err("native service definition changed; recovery required".into()); }
+        let config = self.bound_service()?;
         self.endpoint.verify(&config)
     }
     fn prove_recovery_drain(&mut self, record: &Value) -> Result<(), String> {
         let (id, revision, capability) = Self::drain_parts(record)?;
-        match self.endpoint.send("GET", &Self::drain_query(&id, &revision, &capability), None, TIMEOUT) {
-            Ok(v) => match crate::release_drain::state(&v, &id, &revision) {
+        let answer = self.endpoint.send("GET", &Self::drain_query(&id, &revision, &capability), None, TIMEOUT);
+        if self.approval == Approval::TypedYes && !answer.as_ref().is_ok_and(|v| drain_quiesced(v, &id, &revision).is_ok()) {
+            return self.stop_service();
+        }
+        match answer {
+            Ok(v) => match drain_quiesced(&v, &id, &revision) {
                 Ok(true) => Ok(()),
                 Ok(false) => Err("drain is not quiescent; recovery required; retry recovery".into()),
                 Err(_) => Err("drain ownership differs; recovery required; retry recovery".into()),
@@ -597,12 +691,11 @@ impl Operations for PackageOperations {
         let native = record["target"]["nativeBinding"].clone();
         if record["target"]["nativeBindingDigest"] != native["bindingDigest"] || native["bindingDigest"] != self.binding["bindingDigest"] || record["target"]["identity"] != native["identity"] || record["target"]["identityDigest"] != native["identityDigest"] { return Err("persisted native binding differs; recovery required".into()); }
         binding::verify(&native, &self.host)?;
-        let (receipt, config) = inspect(&self.home, &self.installed, self.config.kind.as_str())?;
-        if receipt != native["service"] { return Err("native service definition changed; recovery required".into()); }
+        let config = self.bound_service()?;
         let tx_id = record["transactionId"].as_str().unwrap_or("");
         let required = record["snapshotRequired"].as_bool().unwrap_or(false);
-        let manifest = crate::release_snapshot::snapshot_dir(&self.state, tx_id).join("manifest.json");
-        let snapshot_present = manifest.exists();
+        let kept = self.kept(tx_id);
+        let snapshot_present = kept.has_data();
         let old = native["priorExecutableSha256"].as_str().ok_or("invalid prior executable digest")?;
         let new = native["targetExecutableSha256"].as_str().ok_or("invalid target executable digest")?;
         let installation = config.binary.parent().ok_or("installed executable has no package directory")?;
@@ -619,7 +712,8 @@ impl Operations for PackageOperations {
         } else { return Err("installed executable changed; recovery required; retry recovery".into()); };
         // Never put the prior executable back beside data it may not read. While
         // it is still installed nothing has been migrated, and none is needed.
-        if restored && required && !snapshot_present {
+        let candidate_ran = restored || self.is_replaced();
+        if candidate_ran && required && !snapshot_present {
             return Err("snapshot manifest is missing for a transaction that required backup; refusing rollback without restoring database state; recovery required".into());
         }
         // Restore only this transaction's verified snapshot when required or
@@ -630,15 +724,17 @@ impl Operations for PackageOperations {
         // relay that is still running never gave up its databases; otherwise
         // hold the daemon's lifetime lock so that no daemon has them open.
         let revision = record["revision"].as_str().ok_or("missing revision")?;
-        if restored && snapshot_present && !self.running_revision(revision)? {
+        if candidate_ran && snapshot_present && !self.running_revision(revision)? {
             self.prove_exclusion()?;
-            crate::release_snapshot::restore_snapshot_at(&self.state, &self.config.state, tx_id, Some(&self.config.agents))?;
+            kept.restore_data(&self.data())?;
         }
         if restored || crate::release_package_files::exists(&tx)? { crate::release_package_swap::Swap::open(installation, old, new)?.rollback()?; }
         binding::verify_installed(&native, &self.host, &self.installed, Some(revision))?;
-        Ok(restored)
+        self.going_back = true;
+        Ok(candidate_ran)
     }
     fn running_revision(&mut self, revision: &str) -> Result<bool, String> {
+        if self.exclusion.is_some() || (self.going_back && self.is_replaced()) { return Ok(false); }
         match self.endpoint.send("GET", "/v1/agents", None, TIMEOUT) {
             Ok(v) => Ok(v["revision"]["commit"].as_str() == Some(revision)),
             Err(e) if e.transport => Ok(false),
@@ -690,10 +786,10 @@ impl Operations for PackageOperations {
                 crate::release_package_swap::Swap::open(&self.installation, old, new)?.commit()?;
             }
         }
-        if phase == "activated" {
+        if phase == "activated" && self.replacement.as_ref().is_none_or(|r| r.binary == self.config.binary) {
             artifact_failed = crate::release_artifact_update::finish(&self.state, &self.installation, &self.candidate, &self.home, &self.binding, id)?;
         }
-        crate::release_snapshot::remove_snapshot(&self.state, id)?;
+        if phase == "activated" && self.changes_program() { self.kept(id).become_previous()?; } else { self.kept(id).remove()?; }
         // A prepared transaction that was only cancelled keeps its approval.
         // The journal stays until the outcome is stored, so recovery retries it.
         if attempted {
@@ -728,6 +824,13 @@ fn template_intent(binding: &Value) -> Value {
 fn prepare_with(ctx: Context, binding: &Value) -> Result<Value, String> {
     serialize_intent(&template_intent(binding))?;
     let mut ops = PackageOperations::open_with(ctx, binding.clone(), true)?;
+    let previous = KeptVersion::previous(&ops.state);
+    if ops.approval == Approval::SignedRelease && ops.changes_program() && previous.own_work()?.is_some() {
+        return Err(format!(
+            "the last rollback set work aside that no other copy has, and this update would remove it. Nothing was changed. `agent-relay rollback` brings it back. To give it up, delete {}",
+            previous.folder().display()
+        ));
+    }
     let update = ops.state.join("update");
     for name in ["transaction.json", "admission-barrier.json", INTENT_FILE] {
         match fs::symlink_metadata(update.join(name)) {
@@ -743,7 +846,7 @@ fn prepare_with(ctx: Context, binding: &Value) -> Result<Value, String> {
     crate::release_consent::atomic_write(&update.join(INTENT_FILE), &intent_bytes)?;
     // Stage only after approval, then wait for idle WITHOUT holding
     // admission.
-    if let Err(e) = crate::release_activation::check_approval_for_binding(&ops.state, &ops.binding) {
+    if let Err(e) = ops.check_approval() {
         let _ = ops.remove_intent();
         return Err(e);
     }
@@ -833,10 +936,12 @@ fn recover_with(ctx: Context, binding: &Value, id: &str) -> Result<Value, String
         Some(record) => Some(record),
         None => crate::release_status::record(&update.join("transaction.json"), JOURNAL).map_err(|e| format!("{e}; retry recovery after inspecting update state"))?,
     };
+    let mut finished = false;
     if let Some(record_raw) = &record_raw {
         if record_raw["transactionId"] != id { return Err("transaction ID differs; refusing recovery".into()); }
         let raw_phase = record_raw["phase"].as_str().ok_or("invalid transaction phase")?;
-        if !["activated", "rolled_back"].contains(&raw_phase) {
+        finished = ops.new_relay_answers(record_raw);
+        if !finished && !["activated", "rolled_back"].contains(&raw_phase) {
             // Prove exclusion before any barrier repair, intent removal or
             // journal transition so refused recovery leaves all state untouched.
             ops.prove_recovery_drain(record_raw)?;
@@ -855,7 +960,11 @@ fn recover_with(ctx: Context, binding: &Value, id: &str) -> Result<Value, String
         return Ok(json!({"transactionId": id, "phase": "cleared", "recovered": true, "redone": false}));
     };
     if record["transactionId"] != id { return Err("transaction ID differs; refusing recovery".into()); }
-    let phase = record["phase"].as_str().ok_or("invalid transaction phase")?.to_owned();
+    let mut phase = record["phase"].as_str().ok_or("invalid transaction phase")?.to_owned();
+    if finished {
+        ops.transition(id, &phase, "activated", json!({"reason": "the new relay answers"})).map_err(|e| format!("{e}; retry recovery"))?;
+        phase = "activated".into();
+    }
     if ["activated", "rolled_back"].contains(&phase.as_str()) {
         remove_own_terminal_barrier(&ops, &record, id)?;
         if phase == "rolled_back" { ops.release_drain(&record).map_err(|e| format!("{e}; retry recovery"))?; }
@@ -869,9 +978,6 @@ fn recover_with(ctx: Context, binding: &Value, id: &str) -> Result<Value, String
     crate::release_coordinator::rollback(&mut ops, id, &json!({})).map_err(|e| format!("{e}; retry recovery after exclusive ownership is proven"))?;
     ops.clear(id).map_err(|e| format!("{e}; retry recovery"))?;
     Ok(json!({"transactionId": id, "phase": "rolled_back", "recovered": true, "redone": false}))
-}
-pub(crate) fn recover(transaction: &str, binding: &Value, deadline: Duration) -> Result<Value, String> {
-    recover_with(Context::from_env(deadline)?, binding, transaction)
 }
 pub(crate) fn prepare_native(tag: &str, package: &Path, metadata: Option<(Value, Vec<u8>)>, deadline: Duration) -> Result<Value, String> {
     let (_, installed, service, config) = inspect_service()?;
@@ -897,17 +1003,17 @@ pub(crate) fn prepare_native(tag: &str, package: &Path, metadata: Option<(Value,
     )?;
     prepare(&binding, deadline)
 }
-fn stored_binding(state: &Path) -> Result<Option<(Value, Value)>, String> {
+fn stored_binding(state: &Path, port: u16) -> Result<Option<(Value, Value)>, String> {
     let record = crate::release_status::record(&state.join("update/transaction.json"), JOURNAL)?;
     let Some(record) = record else { return Ok(None) };
     let binding = record["target"]["nativeBinding"].clone();
-    if !binding.is_object() { return Err("recorded transaction has no native binding; recovery required".into()); }
+    if !binding.is_object() { return Err(format!("the Python updater has to finish the recorded transaction; run `{}`", crate::release_status::recovery_command(&record, port))); }
     Ok(Some((record, binding)))
 }
 fn recover_native_at(state: &Path, transaction: &str, ctx: Context) -> Result<Value, String> {
     if !PackageOperations::valid_id(transaction) { return Err("invalid transaction ID".into()); }
     let host = ctx.host;
-    if let Some((record, binding)) = stored_binding(state)? {
+    if let Some((record, binding)) = stored_binding(state, ctx.port)? {
         if record["transactionId"] != transaction { return Err("transaction ID differs; refusing recovery".into()); }
         return recover_with(ctx, &binding, transaction);
     }
@@ -931,7 +1037,7 @@ pub(crate) fn recover_native(transaction: &str, deadline: Duration) -> Result<Va
 pub(crate) fn activate_native(transaction: &str, deadline: Duration) -> Result<Value, String> {
     let (_, _, _, config) = inspect_service()?;
     let state = config.xdg.join("agent-relay");
-    let (record, binding) = stored_binding(&state)?.ok_or("no prepared native transaction is recorded")?;
+    let (record, binding) = stored_binding(&state, config.port)?.ok_or("no prepared native transaction is recorded")?;
     if record["transactionId"] != transaction { return Err("transaction ID differs from the recorded journal; refusing apply".into()); }
     // A transaction prepared without an approval can only be cancelled.
     crate::release_activation::check_approval_for_binding(&state, &binding)
@@ -940,17 +1046,51 @@ pub(crate) fn activate_native(transaction: &str, deadline: Duration) -> Result<V
 }
 pub(crate) fn status_native() -> Result<Value, String> {
     let (_, _, _, config) = inspect_service()?;
-    crate::release_status::status_native(&config.xdg.join("agent-relay"))
+    crate::release_status::status_native(&config.xdg.join("agent-relay"), config.port)
 }
 pub(crate) fn prepare(binding: &Value, deadline: Duration) -> Result<Value, String> { prepare_with(Context::from_env(deadline)?, binding) }
-pub(crate) fn open(binding: &Value, deadline: Duration) -> Result<PackageOperations, String> { PackageOperations::open_with(Context::from_env(deadline)?, binding.clone(), false) }
 pub(crate) const ROLLED_BACK: &str = "activation failed; the prior executable was restored";
 pub(crate) fn activate(transaction: &str, binding: &Value, deadline: Duration) -> Result<Value, String> {
-    let mut ops = open(binding, deadline)?;
-    match crate::release_coordinator::activate(&mut ops, transaction)? {
-        crate::release_coordinator::Outcome::Activated => Ok(json!({"transactionId": transaction, "phase": "activated"})),
-        crate::release_coordinator::Outcome::RolledBack => Err(ROLLED_BACK.into()),
+    match activate_with(Context::from_env(deadline)?, transaction, binding)? {
+        Outcome::Activated => Ok(json!({"transactionId": transaction, "phase": "activated"})),
+        Outcome::RolledBack(_) => Err(ROLLED_BACK.into()),
     }
+}
+fn activate_with(ctx: Context, transaction: &str, binding: &Value) -> Result<Outcome, String> {
+    let mut ops = PackageOperations::open_with(ctx, binding.clone(), false)?;
+    crate::release_coordinator::activate(&mut ops, transaction)
+}
+pub(crate) fn replace(home: &Path, prior: &NativeConfig, next: &NativeConfig, target: &Target, package: &Path, deadline: Duration) -> Result<(), String> {
+    let revision = endpoint_revision(&mut Endpoint::of(prior)?)?;
+    let replacement = (prior.text != next.text)
+        .then(|| json!({"label": next.label, "path": next.path, "text": next.text, "priorText": prior.text}));
+    let binding = binding::bind_local(target, replacement, &binding::host()?, &revision, &prior.binary, package, &prior.receipt())?;
+    let prepared = prepare_with(Context::of(home, prior, deadline)?, &binding)?;
+    let id = prepared["transactionId"].as_str().ok_or("missing transaction")?;
+    match activate_with(Context::of(home, prior, deadline)?, id, &binding)? {
+        Outcome::Activated => Ok(()),
+        Outcome::RolledBack(failure) => Err(format!("{failure}; the earlier relay was put back")),
+    }
+}
+fn interrupted(home: &Path) -> Option<(PathBuf, &'static str)> {
+    crate::service_definition::state_folders(home).into_iter().find_map(|(_, xdg)| {
+        let state = xdg.join("agent-relay");
+        let name = ["transaction.json", INTENT_FILE].into_iter().find(|name| state.join("update").join(name).exists())?;
+        Some((state, name))
+    })
+}
+pub(crate) fn is_interrupted(home: &Path) -> bool { interrupted(home).is_some() }
+pub(crate) fn recover_interrupted(home: &Path, kind: &str, deadline: Duration) -> Result<Value, String> {
+    let (state, name) = interrupted(home).ok_or("no update was interrupted")?;
+    let bytes = crate::release_status::read(&state.join("update").join(name), 4 * INTENT_LIMIT)?.ok_or("update state disappeared")?;
+    let record: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid update state JSON")?;
+    let binding = if name == INTENT_FILE { &record["nativeBinding"] } else { &record["target"]["nativeBinding"] };
+    let relay = match replaced_services(home, binding)? {
+        Some((prior, _)) => prior,
+        None => crate::service_definition::installed_relay(home, kind)?.ok_or("an update did not finish, and no service definition is left to finish it with")?,
+    };
+    let id = record["transactionId"].as_str().ok_or("invalid update state")?;
+    recover_native_at(&state, id, Context::of(home, &relay, deadline)?)
 }
 fn remove_own_terminal_barrier(ops: &PackageOperations, record: &Value, id: &str) -> Result<(), String> {
     let update = ops.state.join("update");
@@ -973,11 +1113,11 @@ mod tests {
     const TARGET: &str = "2222222222222222222222222222222222222222";
     fn write(p: &Path, b: &[u8], m: u32) { fs::write(p, b).unwrap(); fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap(); }
     fn sum(bin: &[u8]) -> Vec<u8> {
-        [("agent-relay", bin.to_vec()), ("LICENSE", b"license\n".to_vec()), ("README.txt", b"readme\n".to_vec()), ("install-native-service.sh", b"#!/bin/sh\n".to_vec())]
+        [("agent-relay", bin.to_vec()), ("LICENSE", b"license\n".to_vec()), ("README.txt", b"readme\n".to_vec())]
             .iter().map(|(n, b)| format!("{:x}  {n}\n", Sha256::digest(b))).collect::<String>().into_bytes()
     }
     fn manifest(candidate: &Path, platform: &str, arch: &str) -> String {
-        let files: Vec<Value> = [("agent-relay", "100755"), ("LICENSE", "100644"), ("README.txt", "100644"), ("install-native-service.sh", "100755"), ("SHA256SUMS", "100644")].iter().map(|(n, m)| {
+        let files: Vec<Value> = [("agent-relay", "100755"), ("LICENSE", "100644"), ("README.txt", "100644"), ("SHA256SUMS", "100644")].iter().map(|(n, m)| {
             json!({"path":format!("native/{platform}-{arch}/{n}"), "mode":m, "sha256":format!("{:x}", Sha256::digest(fs::read(candidate.join(n)).unwrap()))})
         }).collect();
         json!({"schema":"agent-relay.update/v1","repository":"Ami-Khokhar/agent-relay","version":TAG,"tag":TAG,"commit":TARGET,"files":files}).to_string()
@@ -985,15 +1125,15 @@ mod tests {
     struct F { base: PathBuf, home: PathBuf, binary: PathBuf, candidate: PathBuf, state: PathBuf, port: u16, token: String, binding: Value }
     impl Drop for F { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.base); } }
     fn fixture() -> F {
-        let base = std::env::temp_dir().canonicalize().unwrap().join(format!("pkg-ops-{}", uuid::Uuid::new_v4().simple()));
+        let base = crate::testing::temp_dir().canonicalize().unwrap().join(format!("pkg-ops-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir(&base).unwrap(); fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
         let home = base.join("home"); fs::create_dir(&home).unwrap(); fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
         let install = home.join("install"); fs::create_dir(&install).unwrap(); fs::set_permissions(&install, fs::Permissions::from_mode(0o700)).unwrap();
         let binary = install.join("agent-relay"); write(&binary, b"prior binary", 0o755);
-        for (n, b, m) in [("LICENSE", &b"license\n"[..], 0o644), ("README.txt", b"readme\n", 0o644), ("install-native-service.sh", b"#!/bin/sh\n", 0o755)] { write(&install.join(n), b, m); }
+        for (n, b, m) in [("LICENSE", &b"license\n"[..], 0o644), ("README.txt", b"readme\n", 0o644)] { write(&install.join(n), b, m); }
         write(&install.join("SHA256SUMS"), &sum(b"prior binary"), 0o644);
         let candidate = base.join("candidate"); fs::create_dir(&candidate).unwrap(); fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700)).unwrap();
-        for (n, b, m) in [("agent-relay", &b"target binary"[..], 0o755), ("LICENSE", b"license\n", 0o644), ("README.txt", b"readme\n", 0o644), ("install-native-service.sh", b"#!/bin/sh\n", 0o755)] { write(&candidate.join(n), b, m); }
+        for (n, b, m) in [("agent-relay", &b"target binary"[..], 0o755), ("LICENSE", b"license\n", 0o644), ("README.txt", b"readme\n", 0o644)] { write(&candidate.join(n), b, m); }
         write(&candidate.join("SHA256SUMS"), &sum(b"target binary"), 0o644);
         let token_file = home.join("token"); write(&token_file, b"tok", 0o600);
         let agents = home.join("agents.json"); write(&agents, b"{}", 0o600);
@@ -1007,7 +1147,7 @@ mod tests {
         }
         fs::write(daemon_state.join("app-schema.json"), b"{\"schema\":1}\n").unwrap();
         let port = 43125;
-        let service = crate::release_native_service::fixture_definition(&home, &binary, port, &token_file, &agents).unwrap();
+        let service = crate::service_definition::fixture_definition(&home, &binary, port, &token_file, &agents).unwrap();
         let h = host().unwrap();
         let raw = manifest(&candidate, h.platform, h.architecture);
         let prior = format!("{:x}", Sha256::digest(b"prior binary"));
@@ -1085,23 +1225,47 @@ mod tests {
             Err(RequestError::from("unexpected request"))
         })) }
     }
-    fn ctx(f: &F, fake: Rc<RefCell<Fake>>) -> Context { Context { host: host().unwrap(), home: f.home.clone(), installed: f.binary.clone(), endpoint: endpoint(f, fake), deadline: Duration::from_millis(120), restart_fake: None } }
+    fn told(f: &F, mut orders: Box<dyn FnMut(&[String]) -> Result<(), String>>) -> Manager {
+        let path = f.binding["service"]["path"].as_str().unwrap().to_owned();
+        Box::new(move |args| match args.iter().any(|a| a == "print" || a == "show") {
+            true => Ok(Some(format!("path = {path}\nLoadState=loaded\nFragmentPath={path}\n"))),
+            false => orders(args).map(|()| Some(String::new())),
+        })
+    }
+    fn ctx(f: &F, fake: Rc<RefCell<Fake>>) -> Context { Context { host: host().unwrap(), home: f.home.clone(), installed: f.binary.clone(), port: f.port, endpoint: endpoint(f, fake), deadline: Duration::from_millis(120), approval: Approval::SignedRelease, manager: told(f, Box::new(|_| Err("no order was expected".into()))) } }
     fn prep(f: &F, fake: Rc<RefCell<Fake>>) -> Result<Value, String> { prepare_with(ctx(f, fake), &f.binding) }
     fn open_ops(f: &F, fake: Rc<RefCell<Fake>>, create: bool) -> Result<PackageOperations, String> { PackageOperations::open_with(ctx(f, fake), f.binding.clone(), create) }
     fn open_recovery_ops(f: &F, fake: Rc<RefCell<Fake>>) -> Result<PackageOperations, String> { PackageOperations::open_recovery_with(ctx(f, fake), f.binding.clone()) }
     /// Where the daemon keeps its databases, unlike the updater's `f.state`.
     fn data(f: &F) -> PathBuf { f.home.join(".local/state/agent-relay-native-service") }
+    fn save_data(f: &F, tx: &str) {
+        let agents = f.home.join("agents.json");
+        KeptVersion::of(&f.state, tx).save_data(&Data { state: &data(f), shared: &f.state, agents: &agents }).unwrap();
+    }
     fn task_db(f: &F, sql: &str) -> rusqlite::Connection {
         let db = rusqlite::Connection::open(data(f).join("executions.sqlite3")).unwrap();
         db.execute_batch(sql).unwrap(); db
     }
-    /// Approve a release that writes schema 2, so activation needs a snapshot.
     #[test]
-    fn switched_schema_requires_verified_same_schema_reader_and_writer() {
-        assert!(switched_schema_allowed(true, 1, &[1, 2], 1));
-        assert!(!switched_schema_allowed(false, 1, &[1], 1));
-        assert!(!switched_schema_allowed(true, 2, &[1, 2], 1));
-        assert!(!switched_schema_allowed(true, 1, &[2], 1));
+    fn drain_status_requires_matching_ownership_and_complete_consistent_counts() {
+        let good = json!({"transactionId":"t", "revision":"r", "held":true, "quiesced":true, "active":0, "queued":0, "workflows":0});
+        assert_eq!(drain_quiesced(&good, "t", "r"), Ok(true));
+        for key in [
+            "active",
+            "queued",
+            "workflows",
+            "quiesced",
+            "held",
+            "revision",
+            "transactionId",
+        ] {
+            let mut malformed = good.clone();
+            malformed.as_object_mut().unwrap().remove(key);
+            assert!(drain_quiesced(&malformed, "t", "r").is_err(), "{key}");
+        }
+        let mut inconsistent = good;
+        inconsistent["active"] = json!(1);
+        assert!(drain_quiesced(&inconsistent, "t", "r").is_err());
     }
     fn approve_new_schema(f: &F) {
         fs::remove_file(crate::release_notices::store_path(&f.state)).unwrap();
@@ -1225,7 +1389,7 @@ mod tests {
         assert!(update.join("admission-barrier.json").exists());
         let mut ops = open_ops(&f, fake.clone(), false).unwrap();
         let (inner, path, tid) = (fake.clone(), update.clone(), tx.clone());
-        ops.restart_fake = Some(Box::new(move |args| {
+        ops.manager = told(&f, Box::new(move |args| {
             assert!(args.iter().any(|a| a.contains("restart") || a.contains("kickstart")));
             let rec: Value = serde_json::from_slice(&fs::read(path.join("transaction.json")).unwrap()).unwrap();
             assert_eq!(rec["transactionId"], tid);
@@ -1280,8 +1444,8 @@ mod tests {
         fake.borrow_mut().on_post = Some(Box::new(move |n| if n == 3 { fs::write(&candidate, b"other binary").unwrap(); }));
         let mut ops = open_ops(&f, fake.clone(), false).unwrap();
         // The fake restart also proves the switch never happened: only a switch restarts.
-        ops.restart_fake = Some(Box::new(|_| panic!("restarted after the candidate changed")));
-        assert_eq!(crate::release_coordinator::activate(&mut ops, &tx).unwrap(), crate::release_coordinator::Outcome::RolledBack);
+        ops.manager = told(&f, Box::new(|_| panic!("restarted after the candidate changed")));
+        assert_eq!(crate::release_coordinator::activate(&mut ops, &tx).unwrap(), Outcome::RolledBack("swap file digest mismatch".into()));
         assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
     }
     #[test]
@@ -1312,7 +1476,7 @@ mod tests {
         let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
         let data = f.home.join(".local/state/agent-relay-native-service");
         let db_path = data.join("executions.sqlite3");
-        crate::release_snapshot::create_snapshot_at(&f.state, &data, &tx, PRIOR, f.binding["identityDigest"].as_str().unwrap_or(""), 2, &[2], None, None).unwrap();
+        save_data(&f, &tx);
         assert!(f.state.join("update").join(&tx).join("snapshot/manifest.json").exists());
         {
             let db = rusqlite::Connection::open(&db_path).unwrap();
@@ -1329,7 +1493,7 @@ mod tests {
         assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
     }
     #[test]
-    fn preflight_requires_snapshot_for_new_write_schema_and_records_it() {
+    fn preflight_keeps_the_program_that_runs_and_records_that_the_data_must_be_saved() {
         use crate::release_coordinator::Operations as _;
         let f = fixture(); let fake = new_fake();
         let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
@@ -1338,8 +1502,28 @@ mod tests {
         let record = ops.read().unwrap().unwrap();
         ops.preflight(&record).unwrap();
         let journal: Value = serde_json::from_slice(&fs::read(f.state.join("update/transaction.json")).unwrap()).unwrap();
-        assert_eq!(journal["snapshotRequired"], json!(true), "new write schema must journal the snapshot requirement");
-        assert!(f.state.join("update").join(&tx).join("snapshot/manifest.json").exists(), "snapshot created for schema 2 writer that still reads schema 1");
+        assert_eq!(journal["snapshotRequired"], json!(true), "a schema 2 writer that still reads schema 1 leaves data that the prior release cannot read");
+        let kept = KeptVersion::of(&f.state, &tx);
+        assert_eq!(kept.version().unwrap().unwrap().revision["commit"], PRIOR);
+        assert_eq!(fs::read(kept.package().join("agent-relay")).unwrap(), b"prior binary");
+        assert!(!kept.has_data(), "the relay still writes");
+    }
+    #[test]
+    fn a_signed_update_never_removes_work_that_only_a_rollback_kept() {
+        let f = fixture(); let fake = new_fake();
+        let previous = KeptVersion::previous(&f.state);
+        let agents = f.home.join(".config/agent-relay/agents.json");
+        let keep = |by_rollback: bool| {
+            previous.save_program(f.binary.parent().unwrap(), &json!({"commit": "c".repeat(40)}), 2, by_rollback).unwrap();
+            previous.save_data(&Data { state: &data(&f), shared: &f.state, agents: &agents }).unwrap();
+        };
+        keep(false);
+        keep(true);
+        let refused = prep(&f, fake.clone()).unwrap_err();
+        assert!(refused.contains("no other copy has") && refused.contains("update/previous"), "{refused}");
+        assert!(!is_interrupted(&f.home) && fake.borrow().posts == 0);
+        keep(false);
+        prep(&f, fake.clone()).unwrap();
     }
     #[test]
     fn rollback_leaves_the_databases_of_a_prior_relay_that_never_stopped() {
@@ -1347,7 +1531,7 @@ mod tests {
         let f = fixture(); let fake = new_fake();
         let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
         let live = task_db(&f, "CREATE TABLE w(v TEXT);");
-        crate::release_snapshot::create_snapshot_at(&f.state, &data(&f), &tx, PRIOR, "", 2, &[2], None, None).unwrap();
+        save_data(&f, &tx);
         activate_target(&f); // installed, but the restart never happened
         let mut ops = open_recovery_ops(&f, fake.clone()).unwrap();
         let record = ops.read().unwrap().unwrap();
@@ -1363,7 +1547,7 @@ mod tests {
         let f = fixture(); let fake = new_fake();
         let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
         task_db(&f, "CREATE TABLE w(v TEXT);");
-        crate::release_snapshot::create_snapshot_at(&f.state, &data(&f), &tx, PRIOR, "", 2, &[2], None, None).unwrap();
+        save_data(&f, &tx);
         task_db(&f, "INSERT INTO w VALUES ('candidate')");
         let held = File::open(data(&f).join("executions.lock")).unwrap();
         assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
@@ -1383,7 +1567,7 @@ mod tests {
         let f = fixture(); let fake = new_fake();
         let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
         task_db(&f, "CREATE TABLE w(v TEXT);");
-        crate::release_snapshot::create_snapshot_at(&f.state, &data(&f), &tx, PRIOR, "", 2, &[2], None, None).unwrap();
+        save_data(&f, &tx);
         activate_target(&f);
         fake.borrow_mut().down = true;
         let mut ops = open_recovery_ops(&f, fake.clone()).unwrap();
@@ -1436,7 +1620,7 @@ mod tests {
         let f = fixture(); let fake = new_fake();
         let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
         task_db(&f, "CREATE TABLE w(v TEXT);");
-        crate::release_snapshot::create_snapshot_at(&f.state, &data(&f), &tx, PRIOR, "", 2, &[2], None, None).unwrap();
+        save_data(&f, &tx);
         let journal = f.state.join("update/transaction.json");
         let mut record: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
         record["phase"] = json!("rolled_back");
@@ -1453,7 +1637,7 @@ mod tests {
         let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
         let data = f.home.join(".local/state/agent-relay-native-service");
         let db_path = data.join("executions.sqlite3");
-        crate::release_snapshot::create_snapshot_at(&f.state, &data, &tx, PRIOR, f.binding["identityDigest"].as_str().unwrap_or(""), 2, &[2], None, None).unwrap();
+        save_data(&f, &tx);
         // Simulate the journaled decision preflight writes for a schema-changing release.
         let journal = f.state.join("update/transaction.json");
         let mut record: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
@@ -1489,21 +1673,6 @@ mod tests {
             ops.preflight(&record).unwrap_err();
         }
         assert_eq!(recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap()["phase"], "rolled_back");
-    }
-    #[test]
-    fn activation_refuses_when_the_required_snapshot_has_disappeared() {
-        use crate::release_coordinator::Operations as _;
-        let f = fixture(); let fake = new_fake();
-        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
-        approve_new_schema(&f);
-        let mut ops = open_ops(&f, fake.clone(), false).unwrap();
-        let record = ops.read().unwrap().unwrap();
-        ops.preflight(&record).unwrap();
-        for (from, to) in [("prepared", "draining"), ("draining", "quiescent"), ("quiescent", "activating")] { ops.transition(&tx, from, to, json!({})).unwrap(); }
-        fs::remove_file(crate::release_snapshot::snapshot_dir(&f.state, &tx).join("manifest.json")).unwrap();
-        let err = ops.activate_source(&record).unwrap_err();
-        assert!(err.contains("without a valid required backup"), "{err}");
-        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
     }
     #[test]
     fn busy_server_refuses_prepare_and_releases_drain() {
@@ -1846,6 +2015,21 @@ mod tests {
         assert_eq!(fake.borrow().deletes, 1);
     }
     #[test]
+    fn recovery_leaves_a_transaction_of_another_updater_alone_and_names_who_can_finish_it() {
+        let f = fixture(); let fake = new_fake();
+        let id = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        let path = f.state.join("update/transaction.json");
+        let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        record["target"].as_object_mut().unwrap().remove("nativeBinding");
+        record["inventory"] = json!({"sourceRoot": "/checkout"});
+        write(&path, record.to_string().as_bytes(), 0o600);
+        let requests = fake.borrow().requests;
+        let error = recover_native_at(&f.state, &id, ctx(&f, fake.clone())).unwrap_err();
+        assert!(error.contains(&format!("`git -C '/checkout' checkout 3947264c && python3 '/checkout/src/safe_update.py' recover-abort --base-url http://127.0.0.1:{} -- '{id}'`", f.port)), "{error}");
+        assert_eq!(fake.borrow().requests, requests);
+        assert_eq!(fs::read(&path).unwrap(), record.to_string().into_bytes());
+    }
+    #[test]
     fn long_path_intent_recovery_unreachable_daemon_clears_with_free_lock() {
         let f = fixture();
         let fake = new_fake();
@@ -2083,7 +2267,7 @@ mod tests {
             let mut ops = open_ops(&f, fake.clone(), false).unwrap();
             let (inner, count) = (fake.clone(), Rc::new(Cell::new(0usize)));
             let restarted = count.clone();
-            ops.restart_fake = Some(Box::new(move |_| {
+            ops.manager = told(&f, Box::new(move |_| {
                 let n = restarted.get(); restarted.set(n + 1);
                 let mut s = inner.borrow_mut();
                 if n == 0 {
@@ -2092,7 +2276,8 @@ mod tests {
                 } else { s.rev = PRIOR.into(); s.state_tx_override = None; }
                 Ok(())
             }));
-            assert_eq!(crate::release_coordinator::activate(&mut ops, &tx).unwrap(), crate::release_coordinator::Outcome::RolledBack, "{mode}");
+            let Outcome::RolledBack(reason) = crate::release_coordinator::activate(&mut ops, &tx).unwrap() else { panic!("{mode}") };
+            assert!(reason.contains(if mode == "wrong-revision" { "its last answer came from commit 3333" } else { "admission barrier" }), "{reason}");
             drop(ops);
             assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary", "{mode}");
             assert!(!f.state.join("update/transaction.json").exists(), "{mode}");
@@ -2127,7 +2312,7 @@ mod tests {
             let restarts = Rc::new(Cell::new(0usize)); let r = restarts.clone();
             let inner = fake.clone();
             let mut c = ctx(&f, fake.clone());
-            c.restart_fake = Some(Box::new(move |_| { r.set(r.get() + 1); let mut s = inner.borrow_mut(); s.down = false; s.rev = PRIOR.into(); Ok(()) }));
+            c.manager = told(&f, Box::new(move |_| { r.set(r.get() + 1); let mut s = inner.borrow_mut(); s.down = false; s.rev = PRIOR.into(); Ok(()) }));
             let out = recover_with(c, &f.binding, &tx).unwrap();
             assert_eq!(out["phase"], "rolled_back", "{mode}");
             assert_eq!(restarts.get(), 1, "{mode}");
@@ -2141,8 +2326,8 @@ mod tests {
         let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
         let mut ops = open_ops(&f, fake.clone(), false).unwrap();
         let restarts = Rc::new(Cell::new(0usize)); let r = restarts.clone();
-        ops.restart_fake = Some(Box::new(move |_| { r.set(r.get() + 1); Err("startup failed".into()) }));
-        assert_eq!(crate::release_coordinator::activate(&mut ops, &tx).unwrap(), crate::release_coordinator::Outcome::RolledBack);
+        ops.manager = told(&f, Box::new(move |_| { r.set(r.get() + 1); Err("startup failed".into()) }));
+        assert_eq!(crate::release_coordinator::activate(&mut ops, &tx).unwrap(), Outcome::RolledBack("startup failed".into()));
         drop(ops);
         let update = f.state.join("update");
         assert_eq!(restarts.get(), 1);
@@ -2159,7 +2344,7 @@ mod tests {
         let mut ops = open_ops(&f, fake.clone(), false).unwrap();
         let (inner, count) = (fake.clone(), Rc::new(Cell::new(0usize)));
         let restarted = count.clone();
-        ops.restart_fake = Some(Box::new(move |_| {
+        ops.manager = told(&f, Box::new(move |_| {
             let n = restarted.get(); restarted.set(n + 1); let mut s = inner.borrow_mut();
             if n == 0 { s.held = false; Err("startup failed".into()) }
             else { s.rev = PRIOR.into(); Ok(()) }
@@ -2182,7 +2367,7 @@ mod tests {
         let recovery_restarts = Rc::new(Cell::new(0usize)); let rr = recovery_restarts.clone();
         let inner = fake.clone();
         let mut c = ctx(&f, fake.clone());
-        c.restart_fake = Some(Box::new(move |_| { rr.set(rr.get() + 1); let mut s = inner.borrow_mut(); s.down = false; s.rev = PRIOR.into(); Ok(()) }));
+        c.manager = told(&f, Box::new(move |_| { rr.set(rr.get() + 1); let mut s = inner.borrow_mut(); s.down = false; s.rev = PRIOR.into(); Ok(()) }));
         let out = recover_with(c, &f.binding, &tx).unwrap();
         assert_eq!(out["phase"], "rolled_back");
         assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
@@ -2232,7 +2417,7 @@ mod tests {
         let mut ops = open_ops(&f, fake.clone(), false).unwrap();
         let (inner, count) = (fake.clone(), Rc::new(Cell::new(0usize)));
         let (restarted, backup_path) = (count.clone(), backup.clone());
-        ops.restart_fake = Some(Box::new(move |_| {
+        ops.manager = told(&f, Box::new(move |_| {
             let n = restarted.get(); restarted.set(n + 1);
             if n == 0 { fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o700)).unwrap(); Err("startup failed".into()) }
             else { inner.borrow_mut().rev = PRIOR.into(); Ok(()) }
@@ -2266,7 +2451,7 @@ mod tests {
         let mut ops = open_ops(&f, fake.clone(), false).unwrap();
         let (inner, restarts) = (fake.clone(), Rc::new(Cell::new(0usize)));
         let r = restarts.clone();
-        ops.restart_fake = Some(Box::new(move |_| { r.set(r.get() + 1); inner.borrow_mut().rev = TARGET.into(); Ok(()) }));
+        ops.manager = told(&f, Box::new(move |_| { r.set(r.get() + 1); inner.borrow_mut().rev = TARGET.into(); Ok(()) }));
         let err = crate::release_coordinator::activate(&mut ops, &tx).unwrap_err();
         assert!(err.contains("durable as activated") && err.contains("retry recovery"), "{err}");
         drop(ops);
@@ -2371,7 +2556,7 @@ mod tests {
         let restarts = Rc::new(Cell::new(0usize)); let r = restarts.clone();
         let inner = fake.clone();
         let mut c = ctx(&f, fake.clone());
-        c.restart_fake = Some(Box::new(move |_| { r.set(r.get() + 1); let mut s = inner.borrow_mut(); s.down = false; s.rev = PRIOR.into(); Ok(()) }));
+        c.manager = told(&f, Box::new(move |_| { r.set(r.get() + 1); let mut s = inner.borrow_mut(); s.down = false; s.rev = PRIOR.into(); Ok(()) }));
         let out = recover_with(c, &f.binding, &tx).unwrap();
         assert_eq!(out["phase"], "rolled_back");
         assert_eq!(restarts.get(), 1);
@@ -2545,7 +2730,7 @@ mod tests {
         let restarts = Rc::new(Cell::new(0usize)); let r = restarts.clone();
         let inner = fake.clone();
         let mut c = ctx(&f, fake.clone());
-        c.restart_fake = Some(Box::new(move |_| { r.set(r.get() + 1); let mut s = inner.borrow_mut(); s.down = false; s.rev = PRIOR.into(); Ok(()) }));
+        c.manager = told(&f, Box::new(move |_| { r.set(r.get() + 1); let mut s = inner.borrow_mut(); s.down = false; s.rev = PRIOR.into(); Ok(()) }));
         let err = recover_with(c, &f.binding, &tx).unwrap_err();
         assert!(err.contains("refresh") || err.contains("admission") || err.contains("retry recovery"), "{err}");
         assert!(err.contains("retry recovery"), "{err}");
@@ -2668,7 +2853,7 @@ mod tests {
         let before: Vec<Vec<u8>> = files.iter().map(|p| fs::read(p).unwrap()).collect();
         let (posts, deletes) = (fake.borrow().posts, fake.borrow().deletes);
         let mut refusing = ctx(&f, fake.clone());
-        refusing.restart_fake = Some(Box::new(|_| Err("unexpected restart".into())));
+        refusing.manager = told(&f, Box::new(|_| Err("unexpected restart".into())));
         let err = recover_with(refusing, &f.binding, &tx).unwrap_err();
         assert!(err.contains("execution lock") && err.contains("retry recovery"), "{err}");
         for (p, b) in files.iter().zip(before.iter()) { assert_eq!(&fs::read(p).unwrap(), b); }
@@ -2683,7 +2868,7 @@ mod tests {
         let path = daemon_lock_path(&f);
         let inner = fake.clone();
         let mut c = ctx(&f, fake.clone());
-        c.restart_fake = Some(Box::new(move |_| {
+        c.manager = told(&f, Box::new(move |_| {
             assert!(try_daemon_lock(&path).is_ok(), "execution lock must be released before restart");
             let mut s = inner.borrow_mut(); s.down = false; s.rev = PRIOR.into(); Ok(())
         }));
@@ -2716,7 +2901,7 @@ mod tests {
         assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
         assert!(try_daemon_lock(&path).is_err(), "exclusion must be held across destructive restore");
         let inner = fake.clone(); let p = path.clone();
-        ops.restart_fake = Some(Box::new(move |_| {
+        ops.manager = told(&f, Box::new(move |_| {
             assert!(try_daemon_lock(&p).is_ok(), "exclusion must be dropped before service manager runs");
             let mut s = inner.borrow_mut(); s.down = false; s.rev = PRIOR.into(); Ok(())
         }));
@@ -2916,4 +3101,165 @@ mod tests {
         assert_eq!(fake.borrow().deletes, 0);
     }
 
+    fn checkout_build(f: &mut F) -> crate::service_manager::Definition {
+        checkout_build_with(f, crate::release_schema::CURRENT_DATA_SCHEMA)
+    }
+    fn checkout_build_with(f: &mut F, data_schema: u32) -> crate::service_manager::Definition {
+        let (receipt, prior) = inspect(&f.home, &f.binary, crate::service_definition::host_kind().unwrap()).unwrap();
+        let next = NativeConfig::new(
+            &f.home, &prior.kind, prior.port, prior.binary.clone(), prior.state.clone(), prior.xdg.clone(),
+            prior.token_file.clone(), prior.agents.clone(), "/opt/tools",
+        ).unwrap();
+        let replacement = json!({"label": next.label, "path": next.path, "text": next.text, "priorText": prior.text});
+        f.binding = binding::bind_local(&Target { source: binding::CHECKOUT, commit: TARGET, data_schema }, Some(replacement), &host().unwrap(), PRIOR, &f.binary, &f.candidate, &receipt).unwrap();
+        next.definition()
+    }
+    fn typed_yes(f: &F, fake: Rc<RefCell<Fake>>, next: &crate::service_manager::Definition, mut start: impl FnMut(&mut Fake, bool) + 'static) -> Context {
+        let (next, inner, mut loaded) = (next.clone(), fake.clone(), true);
+        let manager: Manager = Box::new(move |args| {
+            let call = args.join(" ");
+            if call.contains("bootout") || call.contains(" stop ") {
+                loaded = false;
+                inner.borrow_mut().down = true;
+            }
+            if call.starts_with("bootstrap") || call.contains(" restart ") {
+                loaded = true;
+                let mut relay = inner.borrow_mut();
+                let replaced = next.is_in_place();
+                relay.held = false;
+                relay.down = false;
+                relay.rev = if replaced { TARGET } else { PRIOR }.into();
+                start(&mut relay, replaced);
+            }
+            let path = next.job.path.display();
+            let shown = format!("path = {path}\nLoadState=loaded\nFragmentPath={path}\n");
+            Ok((loaded || !call.starts_with("print") || !call.ends_with(&next.job.label)).then_some(shown))
+        });
+        Context { approval: Approval::TypedYes, manager, ..ctx(f, fake) }
+    }
+    fn prepared(f: &F, context: Context) -> String {
+        prepare_with(context, &f.binding).unwrap()["transactionId"].as_str().unwrap().into()
+    }
+
+    #[test]
+    fn a_checkout_build_replaces_the_program_and_the_service_definition() {
+        let mut f = fixture();
+        let (next, fake) = (checkout_build(&mut f), new_fake());
+        let id = prepared(&f, typed_yes(&f, fake.clone(), &next, |_, _| ()));
+        let done = activate_with(typed_yes(&f, fake.clone(), &next, |_, _| ()), &id, &f.binding).unwrap();
+        assert_eq!(done, Outcome::Activated);
+        assert!(next.is_in_place());
+        assert_eq!((fs::read(&f.binary).unwrap(), fake.borrow().rev.as_str()), (b"target binary".to_vec(), TARGET));
+    }
+
+    #[test]
+    fn a_checkout_build_that_fails_gives_the_definition_back() {
+        let wrong = |relay: &mut Fake, replaced: bool| if replaced { relay.rev = "3".repeat(40) };
+        let silent = |relay: &mut Fake, replaced: bool| relay.down = replaced;
+        for (start, seen) in [(wrong as fn(&mut Fake, bool), "its last answer came from commit 3333"), (silent, "it did not answer")] {
+            let mut f = fixture();
+            let (next, fake) = (checkout_build(&mut f), new_fake());
+            let prior = fs::read(&next.job.path).unwrap();
+            let id = prepared(&f, typed_yes(&f, fake.clone(), &next, |_, _| ()));
+            let Outcome::RolledBack(reason) = activate_with(typed_yes(&f, fake.clone(), &next, start), &id, &f.binding).unwrap() else { panic!("{seen}") };
+            assert!(reason.contains(seen), "{reason}");
+            assert_eq!(fs::read(&next.job.path).unwrap(), prior);
+            assert_eq!((fs::read(&f.binary).unwrap(), fake.borrow().rev.as_str()), (b"prior binary".to_vec(), PRIOR));
+            assert!(!f.state.join("update/transaction.json").exists());
+        }
+    }
+
+    #[test]
+    fn data_of_another_shape_is_saved_once_the_relay_stopped_and_comes_back_when_the_new_one_fails() {
+        let mut f = fixture();
+        let (next, fake) = (checkout_build_with(&mut f, crate::release_schema::CURRENT_DATA_SCHEMA + 1), new_fake());
+        task_db(&f, "CREATE TABLE w(v TEXT);");
+        let id = prepared(&f, typed_yes(&f, fake.clone(), &next, |_, _| ()));
+        let tasks = data(&f).join("executions.sqlite3");
+        let write = |tasks: &Path, v: &str| { rusqlite::Connection::open(tasks).unwrap().execute("INSERT INTO w VALUES (?1)", [v]).unwrap(); };
+        let migrated = tasks.clone();
+        let mut context = typed_yes(&f, fake.clone(), &next, move |_, replaced| if replaced { write(&migrated, "migrated") });
+        let (mut orders, last, mut runs) = (context.manager, tasks.clone(), true);
+        context.manager = Box::new(move |args| {
+            if runs && fake.borrow().rev == PRIOR && args.iter().any(|arg| arg == "bootout" || arg == "stop") {
+                write(&last, "written until the stop");
+                runs = false;
+            }
+            orders(args)
+        });
+        let Outcome::RolledBack(reason) = activate_with(context, &id, &f.binding).unwrap() else { panic!("a relay of another shape was accepted") };
+        assert!(reason.contains("data schema"), "{reason}");
+        let kept: String = rusqlite::Connection::open(tasks).unwrap().query_row("SELECT group_concat(v) FROM w", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, "written until the stop");
+        assert!(!f.state.join("update").join(&id).exists());
+    }
+
+    fn cut_off(f: &F, fake: &Rc<RefCell<Fake>>, next: &crate::service_manager::Definition, left: fn(&mut Fake)) -> String {
+        let id = prepared(f, typed_yes(f, fake.clone(), next, |_, _| ()));
+        let killed = typed_yes(f, fake.clone(), next, move |relay, _| { left(relay); panic!("killed") });
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| activate_with(killed, &id, &f.binding))).is_err());
+        assert!(next.is_in_place() && is_interrupted(&f.home));
+        id
+    }
+
+    #[test]
+    fn a_replacement_that_was_cut_off_is_undone_by_recovery() {
+        for left in [|relay: &mut Fake| relay.down = true, |relay: &mut Fake| relay.rev = "3".repeat(40)] {
+            let mut f = fixture();
+            let (next, fake) = (checkout_build(&mut f), new_fake());
+            let prior = fs::read(&next.job.path).unwrap();
+            let id = cut_off(&f, &fake, &next, left);
+            let out = recover_native_at(&f.state, &id, typed_yes(&f, fake.clone(), &next, |_, _| ())).unwrap();
+            assert_eq!(out["phase"], "rolled_back");
+            assert_eq!(fs::read(&next.job.path).unwrap(), prior);
+            assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+            assert!(!is_interrupted(&f.home));
+        }
+    }
+
+    #[test]
+    fn a_replacement_that_was_cut_off_after_the_new_relay_answered_is_finished() {
+        let mut f = fixture();
+        let (next, fake) = (checkout_build(&mut f), new_fake());
+        let id = cut_off(&f, &fake, &next, |_| ());
+        let untouched = typed_yes(&f, fake.clone(), &next, |_, _| panic!("the new relay was restarted"));
+        assert_eq!(recover_native_at(&f.state, &id, untouched).unwrap()["phase"], "activated");
+        assert!(next.is_in_place() && !is_interrupted(&f.home));
+        assert_eq!(fs::read(&f.binary).unwrap(), b"target binary");
+    }
+
+    #[test]
+    fn recovery_never_stops_a_relay_that_still_works() {
+        let mut f = fixture();
+        let (next, fake) = (checkout_build(&mut f), new_fake());
+        let id = cut_off(&f, &fake, &next, |relay| { relay.rev = "3".repeat(40); relay.busy = true });
+        let refused = recover_native_at(&f.state, &id, typed_yes(&f, fake.clone(), &next, |_, _| ())).unwrap_err();
+        assert!(refused.contains("still runs work"), "{refused}");
+        assert!(!fake.borrow().down && is_interrupted(&f.home));
+    }
+
+    #[test]
+    fn a_checkout_build_needs_the_typed_yes() {
+        let mut f = fixture();
+        let (next, fake) = (checkout_build(&mut f), new_fake());
+        assert!(prepare_with(ctx(&f, fake.clone()), &f.binding).unwrap_err().contains("not_approved"));
+        let id = prepared(&f, typed_yes(&f, fake.clone(), &next, |_, _| ()));
+        let error = activate_with(ctx(&f, fake.clone()), &id, &f.binding).unwrap_err();
+        assert!(error.contains("not_approved"), "{error}");
+        assert!(!next.is_in_place());
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+    }
+
+    #[test]
+    fn a_service_loaded_from_elsewhere_stops_an_update_before_it_starts() {
+        let f = fixture();
+        let fake = new_fake();
+        let id = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        let elsewhere: Manager = Box::new(|_| Ok(Some("path = /real/home/relay\nFragmentPath=/real/home/relay\n".into())));
+        let error = activate_with(Context { manager: elsewhere, ..ctx(&f, fake) }, &id, &f.binding).unwrap_err();
+        assert!(error.contains("/real/home/relay"), "{error}");
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+        let journal: Value = serde_json::from_slice(&fs::read(f.state.join("update/transaction.json")).unwrap()).unwrap();
+        assert_eq!(journal["phase"], "prepared");
+    }
 }

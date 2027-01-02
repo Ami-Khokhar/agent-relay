@@ -12,17 +12,17 @@ Read the matching prose section below before changing the named paths.
 | D003 | accepted | A stopped team edit resumes from its branch tip on a new revision | — |
 | D004 | accepted | Communication capability is declared, recorded, and refused rather than silently degraded | — |
 | D005 | accepted | Ordered roles supersede the single-role worker contract | — |
-| D006 | accepted | A worker's MCP channel is a per-task file, and a read-only team token reaches only the message surface | — |
+| D006 | superseded | A worker's MCP channel is a per-task file, and a read-only team token reaches only the message surface | — |
 | D007 | accepted | Team delivery is a watcher and a non-blocking read, not a resident adapter | — |
 | D008 | accepted | Delegation preferences guide planning and leave approval with the owner | — |
 | D009 | accepted | Named sessions persist grouping labels, not worker conversations (#468) | — |
 | D010 | accepted | Feedback drafts have one length bound: the published field caps | — |
 | D011 | accepted | `?tag=` is a repeatable all-match filter, and `model`/`tags` stay listing-only metadata | — |
 | D012 | accepted | Worker launchability uses an unlocked admission check | — |
-| D013 | accepted | The release-check timer can migrate independently of Relay services | — |
+| D013 | superseded | The release-check timer can migrate independently of Relay services | — |
 | D014 | accepted | A failed foreach step keeps its JSON array output | — |
 | D015 | accepted | A resume continues the change feed instead of replaying it | — |
-| D016 | accepted | prepare-activation proves the checkout against the stage receipt's source commit | `scripts/update.sh`, `test/test_safe_update_acceptance.py` |
+| D016 | superseded | prepare-activation proves the checkout against the stage receipt's source commit | — |
 | D017 | accepted | Temperature configuration errors stay visible and tests isolate owner probes | — |
 | D018 | accepted | The example network option declares only its enabling value | — |
 | D019 | accepted | Quota labels require task-error diagnostics and contextual HTTP status codes | — |
@@ -30,38 +30,38 @@ Read the matching prose section below before changing the named paths.
 | D021 | accepted | Pressure admission aliases share validation and cause-neutral refusal advice | — |
 | D022 | accepted | Release discovery is metadata-only | — |
 | D023 | superseded | Scheduled checks only offer release metadata | — |
-| D024 | accepted | The release notice cache serializes whole transactions behind a private sibling lock | — |
-| D025 | accepted | Non-POSIX notice caches retain atomic writes without transaction serialization | — |
+| D024 | superseded | The release notice cache serializes whole transactions behind a private sibling lock | — |
+| D025 | superseded | Non-POSIX notice caches retain atomic writes without transaction serialization | — |
 | D026 | accepted | Truncated release notes say so instead of ending mid-sentence | — |
 | D027 | accepted | A foreach step matches fail patterns per item | — |
-| D028 | superseded | Tests never read or consume the device notice cache | `src/mcp_server.py` |
-| D029 | accepted | The release-check timer's units carry no relay environment | `src/release_discovery.py` |
+| D028 | superseded | Tests never read or consume the device notice cache | — |
+| D029 | superseded | The release-check timer's units carry no relay environment | — |
 | D030 | accepted | A state directory that cannot be made private refuses the update | — |
 | D031 | accepted | Release identity is resolved from canonical tag refs and consent is a private device-local record | — |
-| D032 | accepted | The update drain is a server-held shared lock with an opaque, transaction-bound capability | `src/safe_update.py` |
-| D033 | accepted | The holder's acquire may be repeated, and only its creator releases the drain | `src/safe_update.py` |
-| D034 | accepted | The activation transaction is a durable journal and a restart-surviving admission barrier | `src/update_transaction.py` |
-| D035 | accepted | Failed activation rolls back to the exact journaled revision, automatically, with the barrier until it is proven | `src/safe_update.py` |
+| D032 | accepted | The update drain is a server-held shared lock with an opaque, transaction-bound capability | `rust/relay/src/update_drain.rs` |
+| D033 | accepted | The holder's acquire may be repeated, and only its creator releases the drain | `rust/relay/src/update_drain.rs` |
+| D034 | accepted | The activation transaction is a durable journal and a restart-surviving admission barrier | `rust/relay/src/release_package_operations.rs` |
+| D035 | accepted | Failed activation rolls back to the exact journaled revision, automatically, with the barrier until it is proven | `rust/relay/src/release_package_operations.rs` |
 | D036 | superseded | A worker carries a role, and the role carries its instructions | — |
 | D037 | accepted | Terminal rollback recovery proves the live drain is gone | — |
 | D038 | accepted | Workflow summary previews stay bounded and selectors are checked before waiting | — |
-| D039 | accepted | Service inspection validates the executable the manager launches | — |
+| D039 | superseded | Service inspection validates the executable the manager launches | — |
 | D040 | accepted | No MCP call waits unless the caller asks for a wait | — |
-| D041 | accepted | The update check runs when the session loads, and the last attempt is a record, not a log line | `scripts/update.sh`, `scripts/install-service.sh` |
-| D042 | accepted | A running MCP server says when the install changed under it, and never restarts itself | `src/server.py` |
-| D043 | accepted | Systemd environment inspection preserves logical directives | — |
-| D044 | accepted | Fresh instructions keep their original bound and invalid commit metadata stays unknown | — |
-| D045 | accepted | The local commit reader supports full SHA-256 IDs too | — |
+| D041 | superseded | The update check runs when the session loads, and the last attempt is a record, not a log line | — |
+| D042 | superseded | A running MCP server says when the install changed under it, and never restarts itself | — |
+| D043 | superseded | Systemd environment inspection preserves logical directives | — |
+| D044 | superseded | Fresh instructions keep their original bound and invalid commit metadata stays unknown | — |
+| D045 | superseded | The local commit reader supports full SHA-256 IDs too | — |
 | D046 | accepted | needsPolicy changes admission, not the run outcome | — |
-| D047 | accepted | The installer writes one command into the per-user bin directory | `src/cli.py` |
+| D047 | superseded | The installer writes one command into the per-user bin directory | — |
 | D048 | accepted | The installed command reports the port it was installed with, and install never replaces a foreign file | — |
 | D049 | accepted | Malformed task and workflow text is refused before a codec can turn it into a 500 | — |
-| D050 | accepted | Every write to a live task dict holds LOCK | — |
+| D050 | superseded | Every write to a live task dict holds LOCK | — |
 | D051 | accepted | A resume takes the same stored-run slot as a submission | — |
 | D052 | accepted | The trusted git allowlist names each platform's own installation | — |
 | D053 | accepted | A timed-out task's error carries both captured streams | — |
 | D054 | accepted | A timed-out wait is reported, never re-issued | — |
-| D055 | accepted | An evicted workflow run keeps its requestId so a replay never repeats its work | — |
+| D055 | superseded | An evicted workflow run keeps its requestId so a replay never repeats its work | — |
 | D056 | accepted | The terminal journal write is ordered by what held admission closed | — |
 | D057 | accepted | Team collaboration separates lead authority from peer discussion | — |
 | D058 | accepted | Team coordination is durable; Git records selected project milestones | — |
@@ -77,15 +77,15 @@ Read the matching prose section below before changing the named paths.
 | D068 | accepted | A known doorway admission refusal is not an unknown dispatch | — |
 | D069 | accepted | Exercise outbound doorway delivery before introducing a hosted boundary | — |
 | D070 | accepted | Keep cloud job requests on a separate scoped MCP listener | — |
-| D071 | accepted | Pin native workers for public requests | — |
-| D072 | accepted | Run public ingress without the state owner's identity | — |
-| D073 | accepted | Rotate connector identity and retain archived request IDs | — |
-| D074 | accepted | Screen properties of open-ended tasks with TypeSafe Jev | — |
-| D075 | accepted | Explicitly grant screened task text separately from fixed jobs | — |
+| D071 | superseded | Pin native workers for public requests | — |
+| D072 | superseded | Run public ingress without the state owner's identity | — |
+| D073 | superseded | Rotate connector identity and retain archived request IDs | — |
+| D074 | superseded | Screen properties of open-ended tasks with TypeSafe Jev | — |
+| D075 | superseded | Explicitly grant screened task text separately from fixed jobs | — |
 | D076 | accepted | Give agents a short test loop before full verification | — |
 | D077 | accepted | Local MCP clients can discover Relay skills by default | — |
 | D078 | accepted | Bind ordinary worker MCP access to its live parent task | — |
-| D079 | accepted | Expose one read-only Relay status snapshot | — |
+| D079 | accepted | One status says what needs the owner, what is stuck, what runs, what is done and what was decided | `rust/relay/src/status.rs` |
 | D080 | accepted | Rust native task wait limits | `rust/relay/` |
 | D081 | accepted | Python workflow history in the native relay | `rust/relay/` |
 | D082 | accepted | Native release discovery uses a fixed metadata endpoint | — |
@@ -104,9 +104,9 @@ Read the matching prose section below before changing the named paths.
 | D095 | accepted | Explicit opt-in steering applies one update to a busy session at most once | — |
 | D096 | accepted | Session dispatch is delegator-bound, ledger-fail-closed and gated against races | — |
 | D097 | accepted | Native manifest validation uses caller-supplied expectations | — |
-| D098 | accepted | Native release staging consumes shared consent | — |
-| D099 | accepted | Native drain rehearsal requires independent staged proof | — |
-| D100 | accepted | Native source activation remains an internal primitive | — |
+| D098 | superseded | Native release staging consumes shared consent | — |
+| D099 | superseded | Native drain rehearsal requires independent staged proof | — |
+| D100 | superseded | Native source activation remains an internal primitive | — |
 | D101 | accepted | Native service boundaries keep environment values private | — |
 | D102 | accepted | Incompatible upgrades snapshot before activation and restore on rollback | — |
 | D103 | accepted | Update seams join by manifest digest, unsigned offers store nothing | — |
@@ -116,25 +116,38 @@ Read the matching prose section below before changing the named paths.
 | D107 | accepted | One old release does not fail an update check, and a bad signature always does | — |
 | D108 | accepted | Team messages and artifact reviews keep two stores behind one inbox | — |
 | D109 | accepted | The Rust relay runs on macOS and Linux, and retiring Python ends native Windows support | — |
-| D110 | accepted | An MCP session never mentions a release | `src/mcp_server.py` |
+| D110 | accepted | An MCP session never mentions a release | `rust/relay/src/mcp.rs` |
 | D111 | accepted | Local event subscriptions reuse the journal and stay on one machine | — |
 | D112 | accepted | Device trust uses owner-confirmed pairing and peer HMAC, not network location | — |
 | D113 | accepted | Peer delivery stores outbound rows with local events and deduplicates before ack | — |
 | D114 | accepted | The accepting Relay is the only writer of a remote task | — |
 | D115 | accepted | Workspace reads stay on demand and fall back to the durable inbox | — |
-| D116 | accepted | A native update always needs an approval of the exact release | `rust/relay/src/release_activation.rs` |
+| D116 | accepted | A native update always needs an approval of the exact release, and D144 adds the typed yes | `rust/relay/src/release_activation.rs` |
 | D117 | accepted | Continuation discovery offers fresh first and never exposes a harness reference | `rust/relay/src/session_continuation.rs` |
 | D118 | accepted | Harness setup discovers locally and writes only on owner confirmation | `rust/relay/src/harness_setup.rs` |
 | D119 | accepted | One diagnostics view separates caller, daemon and worker with a stable recovery action | `rust/relay/src/diagnostics.rs` |
 | D120 | accepted | Team task identity stays stable across attempts; only one generation may commit, and unknown outcomes stay uncertain | `docs/team-recovery.md` |
 | D121 | accepted | ACP initialization uses a minimal stdio client over existing serde_json and trusts only advertised capabilities | `rust/relay/src/acp_client.rs`, `docs/acp/rust-sdk.md` |
+| D135 | accepted | The time limit stops new work, never the owner's answer | `rust/relay/src/team_wake.rs` |
+| D138 | accepted | Rust updates only a native package | `rust/relay/src/release_package_operations.rs` |
+| D150 | accepted | Work joins its project by the folder it runs in, and the project grants nothing | `rust/relay/src/project_folders.rs` |
+| D148 | accepted | Relay has no public entrance | — |
+| D154 | accepted | One function changes the state of a task | `rust/relay/src/engine/task_state.rs` |
+| D144 | accepted | One command installs, updates and takes over the relay | `rust/relay/src/install.rs`, `rust/relay/src/service_definition.rs` |
+| D145 | accepted | Relay orders only a service that comes from the definition it read | `rust/relay/src/service_manager.rs` |
+| D143 | accepted | A relay that is stopped ends the workers that it started | `rust/relay/src/engine.rs`, `rust/relay/src/service.rs` |
+| D156 | accepted | One list holds every question to the owner, and the first answer counts | `rust/relay/src/decisions.rs` |
+| D158 | accepted | Relay is one program, written in Rust | `rust/`, `src/server.py`, `src/mcp_server.py` |
+| D146 | accepted | Rollback swaps the running version with the one before | `rust/relay/src/install.rs`, `rust/relay/src/release_previous.rs` |
+| D147 | accepted | One state folder, one list of stores and one relay | `rust/relay/src/stores.rs`, `rust/relay/src/autostart.rs` |
+
 ## Team task identity is stable across attempts, and only the current generation commits
 
 **Context:** Work order 02B (#855) needs recovery, checkpoints, snapshots and lead-replacement notices (#879–#882) built on one foundation. Before #878 the native relay had no durable way to say which attempt was authorized after a retry or handoff, outcome was conflated with lifecycle status, and a late result from an old attempt could overwrite a successor because commit paths were bare updates. A lost connection also looked indistinguishable from a confirmed failure.
 
-**Decision:** The assignment id stays the task id across retry, handoff, resume and lead replacement; subscriptions, dependencies and lineage are never renamed or copied. Each attempt gets a distinct id, its worker, an `authorization_generation` (prior + 1 per successor), a `replaces_attempt_id` link protected by a unique partial index, and an `outcome` separate from `status`: `pending`, `succeeded`, `confirmed_failure` (explicit refusal or confirmed failure only), `uncertain` (`submission_unknown`, interrupted or timed out with no confirmed exit), and `cancelled`. Creating a successor (`team_attempt::supersede`, and the resume path in `prepare_inner`) marks the prior attempt superseded in the same IMMEDIATE transaction, so exactly one attempt is authorized. Every commit of an attempt outcome goes through the atomic compare-and-set in `team_dispatch::persist_with_generation` (and the matching guard in `team_recovery::recover`), which rejects superseded or stale-generation attempts with zero rows changed and no event. Attempt history is never copied into new prompt/result records. Old rows migrate additively in `team_db::open_write`: worker from the assignment participant where possible, generation 1, outcome derived from status.
+**Decision:** The assignment id stays the task id across retry, handoff, resume and lead replacement; subscriptions, dependencies and lineage are never renamed or copied. Each attempt gets a distinct id, its worker, an `authorization_generation` (prior + 1 per successor), a `replaces_attempt_id` link protected by a unique partial index, and an `outcome` separate from `status`: `pending`, `succeeded`, `confirmed_failure` (explicit refusal or confirmed failure only), `uncertain` (`submission_unknown`, interrupted or timed out with no confirmed exit), and `cancelled`. Creating a successor (`team_recovery::create_successor`, and the resume path in `prepare_inner`) marks the prior attempt superseded in the same IMMEDIATE transaction, so exactly one attempt is authorized. Every commit of an attempt outcome goes through the atomic compare-and-set in `team_dispatch::persist_with_generation` (and the matching guard in `team_recovery::recover`), which rejects superseded or stale-generation attempts with zero rows changed and no event. Attempt history is never copied into new prompt/result records. Old rows migrate additively in `team_db::open_write`: worker from the assignment participant where possible, generation 1, outcome derived from status.
 
-**Consequence:** Downstream 02B work supersedes uncertain attempts through `supersede` instead of inventing new tasks or dispatching duplicates, and must route any new outcome commit through the same CAS. An uncertain outcome never proves a remote process stopped, and local authorization revocation is never reported as remote termination. The full state machine, schema and migration are in `docs/team-recovery.md`.
+**Consequence:** Downstream 02B work supersedes uncertain attempts through `create_successor` instead of inventing new tasks or dispatching duplicates, and must route any new outcome commit through the same CAS. An uncertain outcome never proves a remote process stopped, and local authorization revocation is never reported as remote termination. The full state machine, schema and migration are in `docs/team-recovery.md`.
 
 ## A team request resolves once through a validated reply link
 
@@ -179,6 +192,7 @@ A read-only team task must use that channel without weakening the file sandbox. 
 ## Team delivery is a watcher and a non-blocking read, not a resident adapter
 
 A resident adapter — one process per participant that stays alive across tasks and holds a native harness session — would make real group chat possible, but task-as-process is load-bearing for cancellation, timeout, the pressure guard, and the concurrency cap. Removing it would make a stuck or oversized agent unkillable without a separate supervisor and would let an idle participant hold a slot that the concurrency bound says is free. The relay therefore keeps task-as-process and delivers team communication through a relay-side watcher plus a non-blocking inbox read; an idle wake starts a replacement with clipped history and unread items, and never claims native session resumption. No MCP tool blocks waiting for a message. Consequence: group chat that interrupts a running model, and a participant that stays resident without a task, are explicit non-goals; adding either requires a decision that replaces the task process model, not a hidden hook in delivery.
+
 ## Delegation preferences guide planning and leave approval with the owner
 
 Multi-agent work needs a way to express an owner's desired delegation posture and resource
@@ -479,7 +493,8 @@ The allowlist was `/usr/bin/git` and `/bin/git` on every host, so on Windows the
 This supersedes the "Quota labels require task-error diagnostics and contextual HTTP status
 codes" decision above, for timed-out tasks only. A timeout reports `Agent exceeded <n> ms`
 followed by the bounded tail of what the agent last printed on stdout and stderr, and the
-step cause is classified on that merged error. Limit text printed only on stdout therefore
+step cause is classified on that merged error. The cause itself shows only the time limit,
+and `errorDetail` keeps the last words. Limit text printed only on stdout therefore
 does set `agent_quota: ` on a timed-out step, while a task that exits non-zero keeps the
 earlier rule and reports the label only from its own stderr.
 
@@ -489,7 +504,7 @@ earlier rule and reports the label only from its own stderr.
 
 ## An evicted workflow run keeps its requestId so a replay never repeats its work
 
-Eviction used to drop a finished run and release its `requestId`, so a replay after eviction created a second run, launched its steps' agent tasks again and answered `202` — at-most-once work became at-least-twice without the caller being told. The store now remembers an evicted terminal run's `requestId` with a digest of its submitted document and its final projection, and a replay returns `200` with that run; a different document is still `409 idempotency_conflict`. Because only terminal runs are evicted the remembered projection is final and immutable, so no journal read is needed to answer. Memory stays bounded like the run store itself: the map holds at most `A2A_RELAY_MAX_WORKFLOWS` ids and forgets the oldest first, and only then can a replay of that id start new work. Resume reconciles with that memory: resuming an evicted run recovers its `requestId` from the remembered entry, drops the entry and registers the live run, so a replay resolves to the resumed run instead of answering the old terminal view, and the journaled spec is the normalized document, so the digest stays comparable if the resumed run is evicted again. This supersedes the 'evict an unrelated finished run and release its `requestId` for nothing' clause of "A resume takes the same stored-run slot as a submission": an eviction now remembers that id within the bound instead of releasing it. Task eviction is unchanged: removing a task still releases its `requestId`, so a retried task after expiry or eviction starts new work, as the retention docs say.
+Eviction used to drop a finished run and release its `requestId`, so a replay after eviction created a second run, launched its steps' agent tasks again and answered `202` — at-most-once work became at-least-twice without the caller being told. The store now remembers an evicted terminal run's `requestId` with a digest of its submitted document and its final projection, and a replay returns `200` with that run; a different document is still `409 request_id_conflict`. Because only terminal runs are evicted the remembered projection is final and immutable, so no journal read is needed to answer. Memory stays bounded like the run store itself: the map holds at most `A2A_RELAY_MAX_WORKFLOWS` ids and forgets the oldest first, and only then can a replay of that id start new work. Resume reconciles with that memory: resuming an evicted run recovers its `requestId` from the remembered entry, drops the entry and registers the live run, so a replay resolves to the resumed run instead of answering the old terminal view, and the journaled spec is the normalized document, so the digest stays comparable if the resumed run is evicted again. This supersedes the 'evict an unrelated finished run and release its `requestId` for nothing' clause of "A resume takes the same stored-run slot as a submission": an eviction now remembers that id within the bound instead of releasing it. Task eviction is unchanged: removing a task still releases its `requestId`, so a retried task after expiry or eviction starts new work, as the retention docs say.
 
 ## The terminal journal write is ordered by what held admission closed
 
@@ -649,7 +664,7 @@ owner API access and does not authorize deployment.
 
 ## Keep cloud job requests on a separate scoped MCP listener
 
-The Funnel doorway needs to accept requests without extending the local owner
+The doorway needs to accept requests without extending the local owner
 API to the cloud. Use a separate connector key store and fixed-profile tools
 (`list_profiles`, `submit_job`, `job_status`). Record a single-use local claim
 before Relay dispatch; never replay an ambiguous send. Consequence: the
@@ -722,9 +737,9 @@ Ordinary local command and stdio workers need to delegate and inspect their own 
 
 This protects Relay routes from calls made with the worker credential, but it is not OS isolation. Local workers share the relay owner's OS user and may read the owner token file and other files available to that identity. HTTP adapters receive no local worker credential because the configured endpoint is outside the local process boundary. Consequence: workers must remain trusted or run under separate OS identities or a container when local file access must be isolated.
 
-## Expose one read-only Relay status snapshot
+## One status says what needs the owner, what is stuck, what runs, what is done and what was decided
 
-Operators need a quick view of Relay and adjacent components without starting services or reading task contents. `GET /v1/status` returns sanitized counts for agents, tasks, sessions, teams, workflows, active and queued work, with `null` for unavailable or dormant components. The CLI and owner MCP tool add delegation policy and optional artifact service state with next-step guidance. The worker or participant CLI context checks only unauthenticated health. Consequence: status is a safe entry point for understanding current work and attention items, while any action remains an explicit follow-up command or tool call.
+The owner must be able to close everything, come back and know the state of all work in one look. `GET /v1/status`, the command `agent-relay status` and the owner MCP tool `get_relay_status` give one answer, computed in the service: five groups with a complete count and the ten newest items, each under its project. Needs you has the ten that wait longest instead, so that a question cannot stay hidden behind newer ones. The groups come only from what Relay recorded, so the answer survives a restart, needs no model and judges no quality. Text that a worker printed, such as the error of a failed step, stays out. A thing appears once: a workflow stands for its steps, and a failed team task that waits for a decision needs the owner and is not also stuck. Done, stuck and decided cover 72 hours unless the caller says otherwise. A store that cannot be read is named in the answer instead of shown as empty. Releases stay out (D110), and worker and participant credentials stay refused. MCP `initialize` tells a new session in three short sentences what Relay is for, where to look first and how to hand over work, with other sentences for a worker and for a team participant, because every chat pays for them.
 
 ## Rust native task wait limits
 
@@ -736,7 +751,7 @@ Python workflow journals preserve completed steps but omit request IDs and some 
 
 ## Native release discovery uses a fixed metadata endpoint
 
-The native CLI previously selected releases only from metadata provided on standard input. `release check` now fetches the same canonical GitHub release list over TLS without credentials, refuses redirects, and bounds time and response size before passing it to the existing selection logic. The offline `release discover` command and other relay transports remain available; the check does not install releases or replace the scheduled Python checker.
+The native CLI previously selected releases only from metadata provided on standard input. `release check` now fetches the same canonical GitHub release list over TLS without credentials, refuses redirects, and bounds time and response size before passing it to the existing selection logic. Other relay transports remain available; the check does not install releases or replace the scheduled Python checker.
 
 ## Resume interrupted native team edits at recorded checkpoints
 
@@ -774,13 +789,14 @@ A delegator that wants only failures, or no alerts at all, should not have to po
 
 **Context:** Cancelling one native task left its delegated descendants running with live worker credentials. Their late results could complete outcomes for a branch the caller had already cancelled, while an HTTP adapter gave no way to tell whether remote work had stopped.
 
-**Decision:** Native cancellation walks the in-memory `parentTaskId` subtree under the engine lock. Non-terminal descendants are cancelled, dequeued, and stripped of their worker/team credential; a queued descendant blocked by a cancelled ancestor is cancelled instead of started; worker and team credential checks also reject a task with a cancelled ancestor. Already-terminal non-cancelled descendants keep their audit status and gain `stale`/`supersededBy` on the task and `stale: true` on their preserved outcome row. Newly cancelled tasks carry `cancelledBy`, `cancellation` (`process_signal` or `request_only`), and `cancellationConfirmed`: true for never-started tasks and, for local adapters, once the adapter thread exits; false in the cancel response for running work, and permanently false for HTTP tasks because the `relay.adapter/v1` protocol has no remote cancellation request to confirm. Late results never overwrite a cancelled task or its outcome, stale tasks send no MCP subscription notification, and repeated cancellation changes no `finishedAt` and adds no outcome row. Siblings outside the subtree are untouched.
+**Decision:** Native cancellation walks the in-memory `parentTaskId` subtree under the engine lock. Non-terminal descendants are cancelled, dequeued, and stripped of their worker/team credential; a queued descendant blocked by a cancelled ancestor is cancelled instead of started; a child that an update holds in the stored queue is cancelled with the task that submitted it; worker and team credential checks also reject a task with a cancelled ancestor. Already-terminal non-cancelled descendants keep their audit status and gain `stale`/`supersededBy` on the task and `stale: true` on their preserved outcome row. Newly cancelled tasks carry `cancelledBy`, `cancellation` (`process_signal` or `request_only`), and `cancellationConfirmed`: true for never-started tasks and, for local adapters, once the adapter thread exits; false in the cancel response for running work, and permanently false for HTTP tasks because the `relay.adapter/v1` protocol has no remote cancellation request to confirm. Late results never overwrite a cancelled task or its outcome, stale tasks send no MCP subscription notification, and repeated cancellation changes no `finishedAt` and adds no outcome row. Siblings outside the subtree are untouched.
 
-**Consequence:** Callers can act on the distinction between "relay-local state is cancelled" and "remote work confirmed stopped", and stale results are visible as stale instead of actionable. The cascade is native-only, in-memory lineage only (evicted tasks keep their journal history without a stale mark), and excludes OS process isolation beyond the adapter process group the native adapter already signals. The Python relay keeps its existing single-task cancellation and workflow cancellation behaviour.
+**Consequence:** Callers can act on the distinction between "relay-local state is cancelled" and "remote work confirmed stopped", and stale results are visible as stale instead of actionable. The cascade is native-only, covers in-memory lineage and the stored children of those tasks (evicted tasks keep their journal history without a stale mark), and excludes OS process isolation beyond the adapter process group the native adapter already signals. The Python relay keeps its existing single-task cancellation and workflow cancellation behaviour.
 
 ## Batch routine alerts and deliver urgent alerts immediately
 
 Ten routine completions should cost a delegator one summary, not ten interruptions, while a delegator-marked urgent outcome should not wait out the batch. The native relay therefore accepts `urgency` (`routine` default, `urgent`) on task submission and MCP `delegate`, stores it on the task and its outcome row, and batches at read time in the journal: `GET /v1/alerts` groups one recipient's alerting routine outcomes into 60-second windows anchored at the earliest pending outcome's `finishedAt` (everything finished by the deadline joins that summary; later outcomes start the next window) and returns urgent outcomes immediately, outside every batch. Urgency never widens the effective `notify` mode above — it only skips the wait for outcomes that mode already selects, so silent and owner-policy-narrowed alerts stay suppressed and retrievable. Recipient access is resolved from the authenticated credential on every read, so revoked worker credentials lose pending batches and urgent alerts, and recipients are never mixed. Consequence: `/v1/outcomes`, MCP per-task subscriptions, task reads and team inbox delivery keep their immediate behavior as the fallback for clients that never poll `/v1/alerts`; alerts remain hints that start and steer no turn, and steering and wake calls are excluded from batching. The Python relay rejects `urgency` as an unknown field and has no alerts route, so clients there omit it.
+
 ## Outcome streaming replays the same pending rows over SSE, inclusively
 
 This extends the replay decision above with a native-only `GET /v1/outcomes/stream` that sends the same unacknowledged rows oldest-first as Server-Sent Events, one minimal outcome object per frame. Each frame's `id:` is the row's ordinary recipient-bound #627 cursor and `data:` carries only `eventId`/`taskId`/`delegator`/`status`/`finishedAt`; heartbeat comments carry no `id:` and never move the resume position. Resume is inclusive by design: `Last-Event-ID` names the last row the client saw, so that row is replayed before later rows unless it has since been acknowledged — at-least-once delivery whose duplicates collapse on the stable `eventId`, and no row is skipped merely because the connection dropped after it was sent. A pending `nextCursor` therefore also works as a `Last-Event-ID`. Streaming never acknowledges; `POST /v1/outcomes/ack` remains the only acknowledgement, and the pending poll is unchanged. Recipient access is rechecked before every frame, so revoking a worker token ends its stream cleanly with no later frame, and a reconnect then returns `401`; invalid, tampered, expired or cross-recipient resume values return `400 invalid_cursor` before streaming. Streams run on detached threads with global (16) and per-recipient (4) caps answered `429 stream_limit` before streaming, a 5-second heartbeat, a 100 ms poll, a 5-minute maximum age ending in a clean EOF, and an 8 KiB frame bound; no journal lock is held while sleeping or writing, so a slow reader holds only its own slot. Consequence: SSE is a convenience view over the durable pending store, not a second delivery state — disconnect, restart and max-age all recover through the same cursor and ack rules, and Python-relay clients keep the pending-poll shape unavailable there and fall back to `get_task`/`wait_task`.
@@ -812,6 +828,7 @@ Pending replay (#627), batch alerts (#630) and HTTP outcome streaming (#631) wer
 **Decision:** Resume now validates outcome trust before any adapter call: an owner-delegated outcome is trusted, and a worker-delegated child requires its parent task to be the delegator and the parent task's session to be the target session, otherwise automatic resume does nothing (no probe, no acknowledgement) and manual `resume-once` returns `403 untrusted_session`. Final binding, consent, outcome and relay-busy rechecks and the adapter launch run under one dispatch gate shared with consent and steering-opt-in changes, binding bind/revoke and task cancellation, so a change completing after the probe but before launch prevents the launch and leaves the attempt retryable `pending` (or `suppressed` for cancelled/stale outcomes) with no acknowledgement. The session ledger is strict: only a missing `session_resume.json` loads empty, while a malformed or unreadable ledger fails consent, opt-in, resume and steer calls with `500 session_ledger_unavailable`, leaves the prior bytes untouched, makes no dispatch, and refuses startup; restoring the valid ledger returns the stored row for accepted or unknown triggers, which are never launched again. Stale outcome rows are omitted from pending and SSE replay (whose payloads keep the same five fields) while remaining in legacy `GET /v1/outcomes` with `stale: true`, superseding the shared-filtering decision above for those two surfaces. Capability `canSteer` is true only for an active, non-revoked bound `stdio` agent with registry `sessionResume.enabled` and `canSteer` whose matching live probe is `busy` and reports `canSteer` (idle, unsupported, `http`/`command`, mismatched and unknown probes are false; a relay-busy session still computes it from the live probe), superseding the steering decision's idle-read consequence, and the separate steering opt-in is still required to act. For availability the HTTP pool reserves 8 ordinary workers plus 16 watch workers so blocking task watches cannot starve ordinary requests, and SSE writes are bounded by stream max age and a 2-second per-write deadline (capped by remaining max age) with the stream permit released at the deadline even if the detached writer is blocked on an unread socket.
 
 **Consequence:** At most one authorized continuation or steering update still starts per trigger, but only for the delegator who owned the outcome, only while consent and binding still stand at launch, and never from a corrupted ledger, a stale replay row, or a capacity-starved or write-blocked client; every refused path keeps the existing pending-outcome and inbox fallbacks, and the Python relay is unchanged.
+
 ## Native manifest validation uses caller-supplied expectations
 
 The native CLI checks a bounded manifest against the caller’s tag and commit, rejects duplicate JSON keys and duplicate or aliased paths, and hashes the exact input bytes. These expectations and the digest do not authenticate the manifest or its origin; later updater stages must independently establish release identity.
@@ -840,28 +857,26 @@ native activation command is exposed until that orchestration is implemented.
 
 ## Native service boundaries keep environment values private
 
-Native activation infrastructure inspects one supported per-user systemd unit
-or launchd job and returns only its kind, label, path and definition digest.
+The package updater inspects one supported per-user systemd unit or launchd
+job and returns only its kind, label, path, port and definition digest.
 The restart boundary rechecks that digest, refuses root, and runs only the
 fixed per-user manager commands; callers must first establish quiescence. Unit
 and property-list environment values are validated but never added to the
-receipt or transaction journal. Unsupported definitions fail closed. The
-macOS property-list conversion uses the system `plutil` executable, and the
-service boundary remains internal until an owner workflow connects it.
+receipt or transaction journal. Unsupported definitions fail closed.
 
 ## Incompatible upgrades snapshot before activation and restore on rollback
 
 Context: a candidate build that cannot read the current data schema can
 destroy application data while migrating, and the prior executable alone
 cannot undo that. Decision: when `readsDataSchemas` lacks
-`CURRENT_DATA_SCHEMA`, preflight snapshots the application databases
-(SQLite backup API, integrity-checked), affected config, and artifacts
-under the transaction directory with a digest manifest, refusing first on
-insufficient disk space; rollback verifies that manifest and restores only
-that transaction's snapshot alongside the prior executable. Consequence:
-updater-owned state (intake queue, notices, consent, device, locks) is
-excluded so queued durable work survives rollback, and a durable
-`activated` is never rolled back over committed user work.
+`CURRENT_DATA_SCHEMA`, the updater copies every store in `stores.rs`, the
+agent registry and the artifacts under the transaction directory with a digest
+manifest, once the relay has stopped. It refuses first on insufficient disk
+space. Rollback verifies that manifest and restores only that transaction's
+copy alongside the prior executable. Consequence: updater-owned state (intake
+queue, notices, consent, device, locks) is excluded so queued durable work
+survives rollback, and only the owner's `agent-relay rollback` goes back after
+a durable `activated`.
 
 ## Update seams join by manifest digest, unsigned offers store nothing
 
@@ -953,11 +968,11 @@ silently skip a required backup or bypass revocation checks.
 
 ## Local event subscriptions reuse the journal and stay on one machine
 
-Delegators already receive durable task outcomes, but observers had no scoped way to watch a task, workflow, team or project without polling. Native Relay now records runtime `task.*` events from journal transitions, auto-subscribes the submitting conversation for the task lifetime through final delivery, and accepts explicit owner subscriptions with session leases or opt-in persistence. Callers may publish only bounded `custom.*` events; payloads are stored as data and never executed, and no model is called. Runtime event IDs stay reserved, a reused custom event ID stays with its publisher, a worker can publish only into its own task scope, and a restart emits `task.interrupted` for tasks the journal recovers. Project subscriptions match events that carry `projectId`; tasks do not yet record a project. Consequence: a single machine needs no extra setup, existing outcome reads stay unchanged, and federation can later forward these same authorized event records.
+Delegators already receive durable task outcomes, but observers had no scoped way to watch a task, workflow, team or project without polling. Native Relay now records runtime `task.*` events from journal transitions, auto-subscribes the submitting conversation for the task lifetime through final delivery, and accepts explicit owner subscriptions with session leases or opt-in persistence. Callers may publish only bounded `custom.*` events; payloads are stored as data and never executed, and no model is called. Runtime event IDs stay reserved, a reused custom event ID stays with its publisher, a worker can publish only into its own task scope, and a restart emits `task.interrupted` for tasks the journal recovers. Project subscriptions match events that carry `projectId`; task events carry the project of their task (D150). Consequence: a single machine needs no extra setup, existing outcome reads stay unchanged, and federation can later forward these same authorized event records.
 
 ## Device trust uses owner-confirmed pairing and peer HMAC, not network location
 
-Two Relays that the owner controls need to recognize each other without treating reachability as identity. Each daemon keeps its existing stable `device-id`, offers a short-lived single-use nonce, and stores a shared secret derived from that nonce. A confirmed device ID cannot be overwritten by a later pair. Each owner confirm marks only the local side; `remote_confirmed` is set only when the other device presents a valid peer MAC to `/v1/peer/confirm`. Later peer calls authenticate with `Authorization: Peer device:unixTime:hmac` over method, path, body and a timestamp within 60 seconds. Permissions and project scopes are stored per peer, and revocation fails closed. Pairing accepts loopback and private addresses, including Tailscale CGNAT, and refuses public hosts. Consequence: a single machine still needs no setup, public Funnel stays out of this path, a reachable stranger cannot speak as a paired device, and pairing still assumes the private path does not expose the nonce.
+Two Relays that the owner controls need to recognize each other without treating reachability as identity. Each daemon keeps its existing stable `device-id`, offers a short-lived single-use nonce, and stores a shared secret derived from that nonce. A confirmed device ID cannot be overwritten by a later pair. Each owner confirm marks only the local side; `remote_confirmed` is set only when the other device presents a valid peer MAC to `/v1/peer/confirm`. Later peer calls authenticate with `Authorization: Peer device:unixTime:hmac` over method, path, body and a timestamp within 60 seconds. Permissions and project scopes are stored per peer, and revocation fails closed. Pairing accepts loopback and private addresses, including Tailscale CGNAT, and refuses public hosts. Consequence: a single machine still needs no setup, this path has no public entrance, a reachable stranger cannot speak as a paired device, and pairing still assumes the private path does not expose the nonce.
 
 ## Peer delivery stores outbound rows with local events and deduplicates before ack
 
@@ -1023,7 +1038,7 @@ A returning owner needs connected devices, pending counts, and stale remote work
 
 **Context:** A failed delegate can mean the caller never reached the relay, the daemon is unhealthy, the MCP server is stale, or the worker cannot run — and each needs a different fix by a different party. Client helpers that autostart a relay on a missing token also blur "cannot connect" with "will not connect".
 
-**Decision:** One report, shared by `agent-relay diagnose` and MCP `get_relay_status` with diagnostic arguments (no new tool; `{}` keeps the plain status), layers caller connectivity (authenticated `/v1/status`), daemon health (unauthenticated `/healthz`, plus the #852 version evidence), and one worker's readiness, effective capabilities and identity. The diagnosis carries a stable `reason`, a safe `nextAction`, `ownerInputRequired` and `retrySafe`, with worker problems overriding `mcp_stale`. Probes are direct bounded loopback requests: diagnostics never starts or restarts a relay, creates a task, retries a submission, stores credentials, or echoes a token, command, args, env or URL. An unreachable caller claims no daemon health; `--check` is the existing explicit non-inference Pi auth check.
+**Decision:** One report, shared by `agent-relay diagnose` and MCP `get_relay_status` with diagnostic arguments (no new tool; `{}` keeps the plain status), layers caller connectivity (authenticated `/v1/agents`, which waits for no store), daemon health (unauthenticated `/healthz`, plus the #852 version evidence), one worker's readiness, effective capabilities and identity, and the installed service with its state folder, log and the version that a rollback brings back. The diagnosis carries a stable `reason`, a safe `nextAction`, `ownerInputRequired` and `retrySafe`, with worker problems overriding `mcp_stale`. Probes are direct bounded loopback requests: diagnostics never starts or restarts a relay, creates a task, retries a submission, stores credentials, or echoes a token, command, args, env or URL. An unreachable caller claims no daemon health; `--check` is the existing explicit non-inference Pi auth check.
 
 **Consequence:** A calling agent can name the failing layer and the safe next step, ask the owner only for owner-owned fixes (token, executable, cwd, sign-in in the harness), and reconnect a stale MCP itself instead of restarting anything.
 
@@ -1061,3 +1076,108 @@ remain maintainer responsibilities.
 **Decision:** Membership lives in `project_participants`; adding a member mints a hashed project-scoped credential in `project_credentials`, and removing deletes both rows without touching decisions, threads, authors, links or deliveries. A credential reaches only its own project's read and inbox routes. The owner sends explicit project deliveries to one or all current participants. Team runs and sessions are attached as `project_links` references only: linking validates the referenced ID, grants no access to it, and does not alter team execution, dispatch, messages or permissions.
 
 **Consequence:** Membership changes preserve existing record IDs and wording. A removed member's old credential is refused on project and inbox reads, broadcast deliveries exclude removed members, and separately authorized team access still works when project membership is removed. No sibling, parent or linked resource becomes implicitly visible.
+
+## The time limit stops new work, never the owner's answer
+
+**Context:** A team run has one hour by default. The owner closes everything and answers the next day (#1060). Relay refused that answer, and an answer within the hour was stored without telling anybody.
+
+**Decision:** After the limit, only the owner's answer to an open question passes. That is an answer to a recorded user question, or a reply with the owner credential to an open request. The owner and the lead share that credential, so Relay cannot tell them apart. An answer to a user question goes in its exact words to the lead's inbox, because only the lead can ask one, and it starts nobody. A reply goes to the worker that asked. It would change nothing if it started nobody, so a reply given after the limit may start that worker when it is idle. The request ID of that start is derived from the reply, so one reply starts at most one run, also after a restart. New assignments, dispatches, questions and other messages stay refused, also when they are attached to a reply. A closed run takes the answer too (D156).
+
+**Consequence:** A reply acknowledges the request for the participant it was addressed to, also when the lead answers in its place, and `agent-relay team ack` does so without a reply. So a handled message starts no further run. A reply given before the limit to a worker that runs past it waits in the inbox and starts nobody after the limit, so an upgrade does not start old teams again. The run that a late reply starts can read, acknowledge and return its result, but it cannot send messages after the limit. The message limit still applies to replies.
+
+## Rust updates only a native package
+
+**Context:** Rust had two updaters. One could only update a Python checkout: it looked for `src/server.py`, the Python updater and the Python service in the target. The other updates the native package. Every change to releases had to hold for both (#1061).
+
+**Decision:** Only the package updater stays. The 17 `agent-relay release` commands that inspect, approve, stage, drain, activate or recover a checkout are gone. This supersedes "Native release staging consumes shared consent", "Native drain rehearsal requires independent staged proof" and "Native source activation remains an internal primitive". The Python service keeps its own updater until that service is removed.
+
+**Consequence:** Rust cannot update a checkout. The Rust server still stays closed while a transaction of the Python updater is open. `recover-native` refuses such a transaction, changes nothing and, like `status-native`, names the Python command that finishes it.
+
+## Work joins its project by the folder it runs in, and the project grants nothing
+
+**Context:** #1064 needed work to belong to a project without anyone linking it. Relay knows the folder of each task before it starts.
+
+**Decision:** A child task that names no folder takes the project of its parent, and a team task takes that of its run. Otherwise the longest known project folder that covers the task's folder wins, then the main repository of the folder, which becomes a new project when it has none. A known folder that is a repository covers only that repository, so a repository, worktree or submodule inside it has the same project whichever ran first. Any other known folder covers everything in it. A folder outside git has no project. `project_folders` maps folders to projects and `run_projects` maps runs to projects, both in `teams.sqlite3`. A run has its own table because an older Relay inserts into `runs` by position. History stores the project ID and never the folder (D001). The lookup runs before the engine lock with a limit of one second. A refused submission creates no project: Relay creates one only after every check has passed, outside the lock, and then checks again. A team dispatch is authorized before its lookup. When the lookup fails, the task starts without a project and the log names the task and the reason, without the folder. The owner can name a project for a task and can move a folder. Work that already joined keeps its project.
+
+**Consequence:** A project sorts work and changes no permission, limit or policy. A paired device gets the same task events as before, and an event names its project only to a device that lists it.
+
+## Relay has no public entrance
+
+**Context:** The Funnel doorway was the public entrance for cloud clients. It never worked with the client it was meant for, because ChatGPT accepts only OAuth or no sign-in and the doorway needs a fixed key (#548). Its filter sent the text of a task to an outside model with an API key, and [STANDARD.md](../STANDARD.md) says that Relay needs no model key and no model calls.
+
+**Decision:** The Funnel doorway is gone, with its probe, its filter, `POST /v1/doorway-tasks`, `agent-relay doorway-pin` and `AGENT_RELAY_DOORWAY_STATE` (#1067). This supersedes "Validate the Tailscale Funnel route without publishing Relay", "Pin native workers for public requests", "Run public ingress without the state owner's identity", "Rotate connector identity and retain archived request IDs", "Screen properties of open-ended tasks with TypeSafe Jev" and "Explicitly grant screened task text separately from fixed jobs". The doorway lab on loopback and the owner console stay. The code is in the history at `3947264c`.
+
+**Consequence:** No cloud client can reach Relay. #544 keeps the goal. An entrance comes back when a named client can sign in to it in a real test, no task text goes to a model for a check, and a remote job cannot read or change more than the owner approved. A task that the doorway had queued during an update ends as `failed` with `doorway_removed`, because a normal run would have neither its pin nor its extra read limits. Relay does not read or delete the files in `~/.agent-relay/funnel-doorway`. They can hold task text, so the owner can delete them.
+
+## One function changes the state of a task
+
+**Context:** When a task changes its state, five things follow: the history, the team, the stored queue, the access to results and everybody who waits. `engine.rs` did this by hand in seven places, and one of them forgot three (#1074). Cancelling a task also forgot the children that an update held in the stored queue.
+
+**Decision:** `Engine::admit` takes a task in and `Engine::change_state` is the only way to change its state. It knows which states can follow each other, writes the state and does all that follows. A task that ended cannot change again. `TaskData` can be read everywhere, but only `task_state.rs` can write it, so a second place does not compile.
+
+**Consequence:** Whatever must follow a change of state belongs in `change_state`. Only an end wakes the callers that wait, because they wait for the end. This also holds for a task that an update holds back: `wait_for_end` treats it as open until it is cancelled, refused or ended (#1076). Relay makes room by dropping the results that ended first, so a reader still finds a long task that has just ended. An entry in the stored queue is not a task yet: it keeps its own states in `intake_queue.rs`, and `Engine::cancel_stored` cancels it. Nothing waits across a restart, so `Journal::open` still records unfinished work as `interrupted` by itself.
+
+## One command installs, updates and takes over the relay
+
+**Context:** Three shell scripts installed the relay, each with its own service text. None of them could replace a running relay, and a relay that was switched from Python had no way forward at all (#1066).
+
+**Decision:** `agent-relay install` decides from what it finds: nothing, an installed Rust relay, a switched one or a Python one. `scripts/install-service.sh` only builds the checkout and calls it. A replacement runs through the transaction of the package updater, which also journals a changed service definition, so a failure restores the program and the definition together. After a crash the next `install` or `uninstall` finishes the update when the new relay already answers, and undoes it otherwise. An update lets no task start, so to undo it the installer stops the service itself. It leaves a relay alone that reports running work. A definition is on disk at every step, and `uninstall` removes it last, so a command that was cut off can run again. A typed `yes` of the owner in a terminal approves a build of the owner's own checkout. This extends "A native update always needs an approval of the exact release": a signed release still needs its own approval, and `apply-native` cannot apply a checkout build. The service text has one writer, for launchd and systemd, for the relay and the artifact service, and the same code recognises what earlier installers wrote. This supersedes "The release-check timer can migrate independently of Relay services" and "The installer writes one command into the per-user bin directory".
+
+**Consequence:** A new Python service cannot be installed any more. After the takeover of a switched relay, `switch-back` is not possible, and the old service files are in a backup folder in the state folder. A build with uncommitted changes names no commit, so it cannot be installed.
+
+## Relay orders only a service that comes from the definition it read
+
+**Context:** launchd labels and systemd units belong to the user account, not to `HOME`. A program or a test with another `HOME` could stop the owner's real relay by its label (#1066).
+
+**Decision:** One function gives orders to launchd and systemd. Before it stops, starts or restarts a loaded service, it asks the service manager which file that service comes from. When that is not the file Relay read, it refuses and changes nothing. A debug build reaches no real service manager.
+
+**Consequence:** No caller can forget the proof. A service that was loaded from another path has to be removed by hand.
+
+## A relay that is stopped ends the workers that it started
+
+**Context:** On macOS a stopped relay left its workers running. They kept editing files and spending tokens, and the next relay showed their tasks as interrupted.
+
+**Decision:** On `SIGTERM` and `SIGINT` the relay starts no more work, sends `SIGKILL` to the process group of each worker that it started, and exits by the same signal. It waits at most one second for a worker that is just starting. It records nothing: the next start marks those tasks `interrupted`, as after a crash.
+
+**Consequence:** The relay stops only process groups that it started itself and still tracks. After a `SIGKILL` or a crash of the relay, a worker can still run on.
+
+## One list holds every question to the owner, and the first answer counts
+
+**Context:** Only the lead of a team could ask the owner. A worker without a team had nobody to ask, an answer could not be found later, and the owner needed an agent to give it (#1071).
+
+**Decision:** `user_questions` and its events in `teams.sqlite3` stay the one store, also for a question without a team, whose event has an empty run ID. `decisions.rs` is its only writer, and the status, the console and the list read through it. The added columns can be empty, so an older Relay keeps working on the same file and its questions are in the list again after an update. A worker asks and reads only in the project of its task, and has at most five open questions. In a team only the lead asks (D057). Only the owner's credential records an answer, in its exact words, which need not be one of the choices. The first answer counts, and a second one is refused and shows the first. The command marks an answer as the owner's own only when it runs in a terminal. Relay believes the `by` of a caller with the owner's credential, so an agent that passes an answer on sends its own name. Every answer that is not marked as the owner's is shown as reported, and none approves something protected (D116). Relay starts nobody because of an answer (D001).
+
+What happens around an open question:
+
+- Closing a team keeps it open, and the answer still goes to the lead's inbox.
+- The end or the cancellation of a task keeps it open in the project of the task.
+- Moving a folder keeps it in the project in which it was asked, like other work (D150).
+- A restart keeps it, and a wait of the owner goes on, while the credential of a worker ends with its task.
+
+**Consequence:** Agents run as the owner's user, so one that reads the owner's token or opens a terminal of its own can still pass for the owner. A wrong answer is corrected with a new question. The same words from the same task are a repeat, also after the answer, so a worker that was cut off gets the answer and the owner is asked once. From anybody else, and from a later task, they are a new question, because an old answer never counts for a new question.
+
+## Relay is one program, written in Rust
+
+**Context:** Relay was written twice, in Python and in Rust. Every change had to be made, tested and explained twice, and an agent had to find out which program a file belongs to (#1067).
+
+**Decision:** The Python service is gone, with its updater, its timer, its page for artifacts, the switch and its tests. Relay is the program in `rust/relay` and the artifact service in `rust`. The version is in `rust/relay/Cargo.toml`. What Python wrote still opens: tasks, teams, settings, artifacts and the history of workflows. A relay that was switched from Python is still taken over by `agent-relay install`. Until 1 March 2027 `src/server.py` and `src/mcp_server.py` stay as messages for people whose service or client still starts them. Someone who still runs Python switches once from commit `3947264c`, which still has the service and its switch. One command, `python3 scripts/verify.py`, runs every check, and CI runs the same one.
+
+This supersedes "A worker's MCP channel is a per-task file, and a read-only team token reaches only the message surface", "prepare-activation proves the checkout against the stage receipt's source commit", "The release notice cache serializes whole transactions behind a private sibling lock", "Non-POSIX notice caches retain atomic writes without transaction serialization", "The release-check timer's units carry no relay environment", "Service inspection validates the executable the manager launches", "The update check runs when the session loads, and the last attempt is a record, not a log line", "A running MCP server says when the install changed under it, and never restarts itself", "Systemd environment inspection preserves logical directives", "Fresh instructions keep their original bound and invalid commit metadata stays unknown", "The local commit reader supports full SHA-256 IDs too", "Every write to a live task dict holds LOCK" and "An evicted workflow run keeps its requestId so a replay never repeats its work". A worker gets its team credential in its environment and uses `agent-relay team` or `agent-relay mcp`. What a read-only team task may reach stays as it was: its own team view, messages, inbox and acknowledgements. The relay still refuses it with `team_owner_token_exposed` when the relay's own environment holds the owner token. `executions.lock` does what `teams.lock` did.
+
+**Consequence:** There is no way back to Python after the update from main. Native Windows, HTTP adapters on another computer or behind `https`, a period after which finished tasks are deleted, and the settings for the number of steps, items, stored runs and bytes of output are gone.
+
+## Rollback swaps the running version with the one before
+
+**Context:** An update deleted the old program when the new one answered. A fault that showed up an hour later had no way back (#1066).
+
+**Decision:** Relay keeps exactly one other version: the programs that the last install, update or rollback replaced. `agent-relay rollback` installs it through the same transaction and health proof as an update, and the version that ran becomes the kept one. So two rollbacks in a row end where they began. Data is copied and restored only when the two versions store it in different shapes. Then each side keeps its own data, and the command says before the typed `yes` what is lost and how old the copy is. The copy that a rollback sets aside is the only one of the work in it. `install` names that work before the `yes`, an update that asks nothing refuses, and `uninstall` keeps it. That copy comes back also when both versions have the same shape. A program is known by its digest, so the kept version has the right name when another build ran on the data last. The number of the shape rises only when the last release cannot work with the new tables: a column that an older version ignores keeps the number, because a rollback would otherwise lose work for nothing. A rollback may start without release approval, as the owner already ran that version.
+
+**Consequence:** A second program stays on the disk, and after a change of the data shape a copy of the data too. 0.4.0 has no `rollback` command, so the command prints the full path of the program that can undo it.
+
+## One state folder, one list of stores and one relay
+
+**Context:** A relay started by hand, an installed one and a switched one each had their own state folder, and `agent-relay mcp` started a relay of its own when the installed one did not answer. Work could end up in two histories. The snapshot of an update held two of the databases (#1066).
+
+**Decision:** The default state folder is `~/.local/state/agent-relay` for every relay. An installed service keeps the folder in its definition. Without a service, the folder of an earlier default that was started last is used when it exists, and `serve` names its folder when it starts. While a relay service is defined, `agent-relay mcp` waits for it and starts nothing. `stores.rs` names every file and folder that Relay writes its work to. Tests fail for a name that is used elsewhere, for a table that is missing from the recorded shape and for a changed table without a new number.
+
+**Consequence:** When the installed relay is broken, agents get an error that names `agent-relay diagnose` instead of an empty relay. Two folders with history are not merged: the one that was used last wins.

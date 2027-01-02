@@ -15,15 +15,22 @@ enum Action {
     Inbox,
     /// Send a new message tied to your assignment
     Send {
+        #[arg(help = "Who gets it: an ID from team status")]
         participant_id: String,
-        #[arg(allow_hyphen_values = true)]
+        #[arg(allow_hyphen_values = true, help = "The message")]
         text: String,
     },
     /// Answer a tracked request; use the request's id from the inbox
     Reply {
+        #[arg(help = "ID of the request")]
         request_event_id: String,
-        #[arg(allow_hyphen_values = true)]
+        #[arg(allow_hyphen_values = true, help = "Your answer")]
         text: String,
+    },
+    #[command(about = "Mark a message as handled without a reply, so that it starts no further run")]
+    Ack {
+        #[arg(help = "ID of the message")]
+        event_id: String,
     },
 }
 
@@ -142,6 +149,10 @@ impl Team {
                     .cloned()
                     .collect();
                 return Ok(json!({"events": events}));
+            }
+            Action::Ack { event_id } => {
+                let body = json!({"eventId": event_id});
+                return Ok(crate::client::team_request("POST", &format!("{path}/ack"), Some(&body))?);
             }
             Action::Send {
                 participant_id,

@@ -1,11 +1,13 @@
 //! File and durability helpers for private package swaps.
+use crate::release_identity::binding::PACKAGE_FILES;
 use sha2::{Digest, Sha256};
 use std::{
     ffi::CString,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
+    os::fd::AsRawFd,
     os::unix::ffi::OsStrExt,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 pub(crate) const SWAP: &str = ".agent-relay-native-swap";
@@ -102,7 +104,52 @@ pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-const REQUIRED_SUMS: [&str; 4] = [BIN, "LICENSE", "README.txt", "install-native-service.sh"];
+pub(crate) fn hand_to_disk(path: &Path) -> std::io::Result<()> {
+    let file = File::open(path)?;
+    match unsafe { libc::fsync(file.as_raw_fd()) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+pub(crate) fn put(path: &Path, mode: u32, write: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<(), String> {
+    let partial = path.with_file_name(format!(".{}.partial", path.file_name().unwrap_or_default().to_string_lossy()));
+    let _ = fs::remove_file(&partial);
+    write(&partial)
+        .and_then(|()| fs::set_permissions(&partial, fs::Permissions::from_mode(mode)))
+        .and_then(|()| hand_to_disk(&partial))
+        .and_then(|()| fs::rename(&partial, path))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+pub(crate) fn copy(from: &Path, to: &Path, mode: u32) -> Result<(), String> {
+    put(to, mode, |path| fs::copy(from, path).map(|_| ()))
+}
+pub(crate) fn copy_package(from: &Path, to: &Path) -> Result<(), String> {
+    let partial = to.with_extension("partial");
+    let _ = fs::remove_dir_all(&partial);
+    fill_package(from, &partial).inspect_err(|_| {
+        let _ = fs::remove_dir_all(&partial);
+    })?;
+    let _ = fs::remove_dir_all(to);
+    fs::rename(&partial, to).map_err(|e| format!("cannot write {}: {e}", to.display()))
+}
+
+fn fill_package(from: &Path, partial: &Path) -> Result<(), String> {
+    crate::release_consent::prepare_state(partial)?;
+    let mut sums = String::new();
+    for (name, mode) in PACKAGE_FILES.iter().filter(|(name, _)| *name != SUMS) {
+        if *name == ARTIFACTD && !exists(&from.join(name))? {
+            continue;
+        }
+        let copied = partial.join(name);
+        copy(&from.join(name), &copied, if *mode == "100755" { 0o755 } else { 0o644 })?;
+        sums += &format!("{}  {name}\n", hash(&mut open_file(&copied, *mode == "100755")?)?);
+    }
+    put(&partial.join(SUMS), 0o644, |path| fs::write(path, sums))?;
+    sync_dir(partial)
+}
+
+pub(crate) const RETIRED_INSTALLER: &str = "install-native-service.sh";
+const REQUIRED_SUMS: [&str; 3] = [BIN, "LICENSE", "README.txt"];
 const SUMS_LIMIT: usize = 64 * 1024;
 
 fn read_checksums(dir: &Path) -> Result<String, String> {
@@ -156,7 +203,7 @@ fn parse_checksums(text: &str) -> Result<Vec<(String, String)>, String> {
             return Err("package checksum inventory is incomplete".into());
         }
     }
-    let optional = entries.iter().filter(|(n, _)| n.as_str() == ARTIFACTD).count();
+    let optional = entries.iter().filter(|(n, _)| [ARTIFACTD, RETIRED_INSTALLER].contains(&n.as_str())).count();
     if entries.len() != REQUIRED_SUMS.len() + optional {
         return Err("package checksum inventory lists unexpected files".into());
     }

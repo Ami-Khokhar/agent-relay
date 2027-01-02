@@ -6,26 +6,25 @@
 (*                                                                         *)
 (* It models the two mechanisms in this repo that carry a delivery:        *)
 (*                                                                         *)
-(*  - artifact_store.py: a comment's `to` list plus the per-handle `claims`*)
+(*  - artifactd: a comment's `to` list plus the per-handle `claims`        *)
 (*    lease. `inbox` prunes an expired claim and redelivers; `claim_live`  *)
 (*    is the lease test.                                                   *)
-(*  - teams.py: the `deliveries(event_id, recipient)` row, created with    *)
+(*  - teams: the `deliveries(event_id, recipient)` row, created with       *)
 (*    the event and only ever read/updated, never deleted; `acknowledged`  *)
 (*    is its permanent ack.                                                *)
 (*                                                                         *)
 (* A pair <<m, h>> in Addressed is one addressed copy of message m for     *)
-(* recipient h: one `to` entry in artifact_store.py, one deliveries row in *)
-(* teams.py.                                                               *)
+(* recipient h: one `to` entry of a comment, one deliveries row of a team. *)
 (***************************************************************************)
 EXTENDS Naturals
 
 CONSTANTS
     Handles,        \* recipient identities
     Messages,       \* message ids
-    Lease,          \* claim lease in time units (artifact_store lease_seconds)
+    Lease,          \* claim lease in time units (lease_seconds)
     MaxTime,        \* bound on time, so TLC terminates
-    RecordDelivery, \* teams.py _event inserts the deliveries row
-    Expiry          \* artifact_store.py claim_live: an expired claim is dead
+    RecordDelivery, \* the event is stored with its deliveries row
+    Expiry          \* claim_live: an expired claim is dead
 
 VARIABLES
     status,   \* [Addressed -> {"pending", "claimed", "acked", "missing"}]
@@ -43,8 +42,8 @@ Msg(p) == p.msg
 Who(p) == p.who
 
 (***************************************************************************)
-(* A message exists. RecordDelivery is the `_event` row insert in           *)
-(* teams.py: with it, the copy starts pending and can be read; without it,  *)
+(* A message exists. RecordDelivery is the insert of its deliveries row:   *)
+(* with it, the copy starts pending and can be read; without it,           *)
 (* the event exists but no inbox join can ever return it.                   *)
 (***************************************************************************)
 Init ==
@@ -56,7 +55,7 @@ Init ==
 
 (***************************************************************************)
 (* A recipient reads its inbox and takes a live lease on a pending copy.    *)
-(* artifact_store.py `inbox`: claims[handle] = {until: now + seconds}.      *)
+(* `inbox` in artifactd: claims[handle] = {until: now + seconds}.          *)
 (***************************************************************************)
 Read(h) ==
     /\ \E p \in Addressed :
@@ -69,7 +68,7 @@ Read(h) ==
 
 (***************************************************************************)
 (* The recipient acknowledges a copy it still holds a live claim on.        *)
-(* finish_delivery with "ack", in artifact_store.py and in teams.py. An     *)
+(* `finish` with "ack", for comments and for team messages. An             *)
 (* expired claim cannot acknowledge, which is what forces a lease to        *)
 (* expire or be redelivered.                                                *)
 (***************************************************************************)
@@ -84,7 +83,7 @@ Ack(h) ==
 
 (***************************************************************************)
 (* Time passes. With Expiry, a claim whose deadline passed goes back to     *)
-(* pending: artifact_store.py prunes it on the next read and redelivers.    *)
+(* pending: artifactd prunes it on the next read and redelivers.           *)
 (* Without Expiry (the broken variant), the stale claim keeps blocking.     *)
 (***************************************************************************)
 Advance ==
@@ -97,7 +96,7 @@ Advance ==
     /\ UNCHANGED <<until, acked, resolved>>
 
 (***************************************************************************)
-(* The owner resolves a comment (artifact_store.py set_status). A resolved  *)
+(* The owner resolves a comment (set_status in artifactd). A resolved      *)
 (* comment no longer owes anyone a delivery. Closing a team run is not a    *)
 (* Finish: its delivery rows stay readable.                                 *)
 (***************************************************************************)

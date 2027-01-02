@@ -1,5 +1,11 @@
 use rusqlite::{Connection, OpenFlags};
-use std::{path::Path, time::Duration};
+use std::{
+    fs::{self, OpenOptions, Permissions},
+    io::{Error, ErrorKind},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 const SECONDARY_INDEXES: &[(&str, &str, &[&str], &str)] = &[
     (
@@ -46,6 +52,17 @@ fn open(path: impl AsRef<Path>, mode: OpenFlags) -> rusqlite::Result<Connection>
     Ok(db)
 }
 
+pub(crate) fn create_private(state: &Path) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(state)?;
+    let path = state.join(crate::stores::TEAMS);
+    match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
+        _ if !path.symlink_metadata()?.is_file() => return Err(Error::other("invalid database")),
+        _ => fs::set_permissions(&path, Permissions::from_mode(0o600))?,
+    }
+    Ok(path)
+}
+
 pub fn open_read(path: impl AsRef<Path>) -> rusqlite::Result<Connection> {
     open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
 }
@@ -54,6 +71,7 @@ pub fn open_write(path: impl AsRef<Path>) -> rusqlite::Result<Connection> {
     let db = open(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     ensure_event_columns(&db)?;
     ensure_attempt_columns(&db)?;
+    ensure_question_columns(&db)?;
     ensure_indexes(&db)?;
     Ok(db)
 }
@@ -62,6 +80,10 @@ fn table_columns(db: &Connection, table: &str) -> rusqlite::Result<Vec<String>> 
     let mut stmt = db.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
     rows.collect()
+}
+
+pub(crate) fn has_column(db: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)", [table, column], |r| r.get(0))
 }
 
 fn index_exists(db: &Connection, name: &str) -> rusqlite::Result<bool> {
@@ -201,6 +223,20 @@ fn ensure_event_columns(db: &Connection) -> rusqlite::Result<()> {
     }
 }
 
+fn ensure_question_columns(db: &Connection) -> rusqlite::Result<()> {
+    let known = table_columns(db, "user_questions")?;
+    if known.is_empty() || known.iter().any(|name| name == "request_id") {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    for name in ["project_id", "task_id", "choices", "request_id"] {
+        if !has_column(&tx, "user_questions", name)? {
+            tx.execute(&format!("ALTER TABLE user_questions ADD COLUMN {name} TEXT"), [])?;
+        }
+    }
+    tx.commit()
+}
+
 fn ensure_indexes(db: &Connection) -> rusqlite::Result<()> {
     let count: i64 = db.query_row(
         "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('events_run_seq','events_conclusion_thread','deliveries_recipient_pending','assignments_run','attempts_run','artifacts_run')",
@@ -246,7 +282,7 @@ mod tests {
 
     #[test]
     fn missing_database_is_not_created() {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = crate::testing::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("teams.sqlite3");
         assert!(open_read(&path).is_err());
@@ -257,7 +293,7 @@ mod tests {
 
     #[test]
     fn read_connection_cannot_write() {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = crate::testing::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("teams.sqlite3");
         Connection::open(&path)
@@ -272,7 +308,7 @@ mod tests {
 
     #[test]
     fn write_open_migrates_legacy_events_columns_and_backfills_requests() {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = crate::testing::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("teams.sqlite3");
         {
@@ -308,7 +344,7 @@ mod tests {
 
     #[test]
     fn write_open_migrates_legacy_attempts_idempotently() {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = crate::testing::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("teams.sqlite3");
         {
@@ -340,7 +376,7 @@ mod tests {
 
     #[test]
     fn connections_reject_database_symlinks() {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = crate::testing::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         let target = dir.join("target.sqlite3");
         Connection::open(&target).unwrap();
@@ -353,7 +389,7 @@ mod tests {
 
     #[test]
     fn write_open_creates_secondary_indexes_and_skips_write_lock_when_current() {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = crate::testing::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("teams.sqlite3");
         {

@@ -9,7 +9,7 @@ use std::{
 };
 
 fn temp_state(label: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("relay-{label}-{}", uuid::Uuid::new_v4()));
+    let dir = crate::testing::temp_dir().join(format!("relay-{label}-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -93,10 +93,10 @@ fn output_reference_is_recorded_in_structured_checkpoint_without_raw_content() {
     drop(db);
 
     // The referenced bytes remain readable only through the scoped reference.
-    let (_, body) = store
-        .read_by_reference(&reference.ref_id, &crate::output_store::Principal::owner())
+    let page = store
+        .read_page(&reference.ref_id, &crate::output_store::Principal::owner(), 0, 1024)
         .unwrap();
-    assert_eq!(body, b"private combined report body");
+    assert_eq!(page.bytes, b"private combined report body");
     fs::remove_dir_all(state).unwrap();
 }
 

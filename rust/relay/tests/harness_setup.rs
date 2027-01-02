@@ -1,3 +1,5 @@
+mod ending;
+
 use serde_json::{json, Value};
 use std::{
     fs, io::{Read, Write}, net::TcpListener, os::unix::fs::PermissionsExt, path::{Path, PathBuf},
@@ -227,7 +229,7 @@ fn try_http(port: u16, method: &str, path: &str, body: &str) -> Option<(u16, Val
 fn http(port: u16, method: &str, path: &str, body: &str) -> (u16, Value) { try_http(port, method, path, body).expect("http response") }
 struct Server { child: Child, _root: Temp, port: u16 }
 impl Drop for Server {
-    fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); }
+    fn drop(&mut self) { ending::end(&mut self.child, &self._root.0); }
 }
 fn start_server(root: Temp, reg: &Path) -> Server {
     let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();

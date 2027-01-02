@@ -10,13 +10,13 @@ import tarfile
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[3]
+from helper import ROOT, TARGET
+
 SCRIPT = ROOT / 'scripts/protected-sign-release.py'
 SEED = '11' * 32
 PUBLIC = 'd04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737'
 FILES = {'agent-relay': (b'agent', 0o755), 'artifactd': (b'artifact', 0o755),
-         'LICENSE': (b'license', 0o644), 'README.txt': (b'readme', 0o644),
-         'install-native-service.sh': (b'script', 0o755)}
+         'LICENSE': (b'license', 0o644), 'README.txt': (b'readme', 0o644)}
 
 
 class ProtectedSigning(unittest.TestCase):
@@ -58,7 +58,7 @@ class ProtectedSigning(unittest.TestCase):
                 tar.addfile(info, io.BytesIO(data))
 
     def run_job(self, extra=()):
-        env = dict(os.environ, CARGO_TARGET_DIR=os.environ.get('CARGO_TARGET_DIR', str(ROOT / 'rust/relay/target')))
+        env = dict(os.environ, CARGO_TARGET_DIR=str(TARGET))
         cmd = [str(SCRIPT), '--archive', str(self.archive), '--manifest', str(self.manifest),
                '--version', '1.4.0', '--commit', 'a' * 40, '--platform', 'linux-x86_64',
                '--sequence', '3', '--key-file', str(self.key), '--key-id', 'fixture',

@@ -16,7 +16,7 @@ mod release_manifest;
 #[path = "../src/release_metadata.rs"]
 mod release_metadata;
 
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer, SigningKey};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{env, fs, io::Read, os::unix::fs::PermissionsExt, path::Path};
@@ -135,7 +135,7 @@ fn main() {
     release_metadata::parse_payload(&payload).expect("invalid release payload");
     let manifest_bytes = fs::read(&manifest).expect("read manifest");
     release_manifest::validate(manifest_bytes.as_slice(), &format!("v{version}"), &commit).expect("invalid release manifest");
-    let sig = release_metadata::sign_payload(&payload, &key);
+    let sig = release_metadata::encode_hex(&key.sign(&release_metadata::canonical_bytes(&payload)).to_bytes());
     let pub_hex: String = key
         .verifying_key()
         .to_bytes()

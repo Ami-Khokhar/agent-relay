@@ -10,15 +10,14 @@ import os
 from pathlib import Path
 import pty
 import subprocess
-import sys
 import tarfile
 import time
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from native_update import NativeFixture, write_private  # noqa: E402
-import release_updates as release_updates_mod  # noqa: E402
-from release_updates import BINARY, EXAMPLE, ROOT  # noqa: E402
+from helper import BINARY, ROOT, TARGET
+from native_update import NativeFixture, write_private
+import release_updates as release_updates_mod
+from release_updates import EXAMPLE
 
 PUBLISH = ROOT / 'scripts/publish-signed-release.sh'
 REHEARSAL_SEED = '11' * 32
@@ -28,9 +27,7 @@ class ReleaseRehearsal(unittest.TestCase):
     def setUp(self):
         self.fx = release_updates_mod.ReleaseUpdates()
         self.fx.setUp()
-
-    def tearDown(self):
-        self.fx.tearDown()
+        self.addCleanup(self.fx.doCleanups)
 
     def publish_feed(self, version, sequence, seed=REHEARSAL_SEED):
         archive = self.fx.root / self.fx.artifact_name
@@ -54,7 +51,7 @@ class ReleaseRehearsal(unittest.TestCase):
         else:
             out.mkdir()
         env = os.environ.copy()
-        env['CARGO_TARGET_DIR'] = str(ROOT / 'rust/relay/target')
+        env['CARGO_TARGET_DIR'] = str(TARGET)
         result = subprocess.run(
             [str(PUBLISH), '--archive', str(archive), '--manifest', str(manifest),
              '--version', version, '--commit', payload['commit'],
@@ -101,7 +98,7 @@ class ReleaseRehearsal(unittest.TestCase):
         original_trust = self.fx.root / 'published' / 'agent-relay-release-trust.json'
         # publish_feed overwrote trust with the wrong key; put the first key back.
         first = subprocess.run(
-            [str(ROOT / 'rust/relay/target/debug/examples/release_metadata_fixture'),
+            [str(EXAMPLE),
              str(self.fx.root / 'payload.json'), REHEARSAL_SEED],
             capture_output=True, text=True, timeout=60)
         # Simpler: rewrite trust from a known-good publish of 1.4.0, then replace envelope.
@@ -191,7 +188,7 @@ class ReleaseRehearsal(unittest.TestCase):
         out = fixture.root / 'published-native'
         out.mkdir()
         env = os.environ.copy()
-        env['CARGO_TARGET_DIR'] = str(ROOT / 'rust/relay/target')
+        env['CARGO_TARGET_DIR'] = str(TARGET)
         result = subprocess.run(
             [str(PUBLISH), '--archive', str(archive), '--manifest', str(manifest),
              '--version', version, '--commit', fixture.target_commit,
@@ -219,13 +216,11 @@ class ReleaseRehearsal(unittest.TestCase):
         return feed
 
     def test_native_upgrade_busy_deferral_and_recovery(self):
-        previous = ROOT / 'rust/relay/target/debug/agent-relay'
-        self.assertTrue(previous.exists())
-        target_bytes = previous.read_bytes() + b'\n# rehearsal target build\n'
+        target_bytes = BINARY.read_bytes() + b'\n# rehearsal target build\n'
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            fixture = NativeFixture(self, root, previous.read_bytes(), target_bytes)
+            fixture = NativeFixture(self, root, BINARY.read_bytes(), target_bytes)
             write_private(fixture.agents, json.dumps({'agents': [
                 {'id': 'echo', 'type': 'command', 'command': '/bin/echo'},
                 {'id': 'sleep', 'type': 'command', 'command': '/bin/sleep'},

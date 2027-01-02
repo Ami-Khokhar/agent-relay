@@ -5,7 +5,8 @@
 //! not used), never creates a task or retries a submission, and never copies
 //! a token or registry secret into the report.
 use serde_json::{json, Value};
-use std::{io::Read, time::Duration};
+use crate::service_definition::RELAY_LOG;
+use std::{io::{Read, Seek, SeekFrom}, path::PathBuf, time::Duration};
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const REQUIREMENTS: [&str; 4] = ["readOnly", "resume", "steer", "teamMessaging"];
@@ -130,20 +131,61 @@ fn decide(caller_reason: &str, daemon_healthy: Option<bool>, stale: bool, worker
 fn caller_layer(reachable: bool, endpoint: Value, reason: &str, message: &str) -> Value {
     json!({"reachable":reachable,"endpoint":endpoint,"check":"loopback_health","reason":reason,"message":message})
 }
-fn daemon_layer(reachable: bool, healthy: Option<bool>, revision: Value, versions: &Value, reason: &str) -> Value {
-    json!({"reachable":reachable,"healthy":healthy,"revision":revision,"installedVersion":versions["installedVersion"],"runningMcpVersion":versions["runningMcpVersion"],"mcpRestartRequired":versions["mcpRestartRequired"],"reason":reason})
+fn daemon_layer(reachable: bool, healthy: Option<bool>, answer: Value, versions: &Value, reason: &str) -> Value {
+    json!({"reachable":reachable,"healthy":healthy,"revision":answer["revision"],"startedAt":answer["startedAt"],"installedVersion":versions["installedVersion"],"runningMcpVersion":versions["runningMcpVersion"],"mcpRestartRequired":versions["mcpRestartRequired"],"reason":reason})
 }
 /// Probe the unauthenticated health route. Only called from a caller that
 /// already reached the relay, so an unreachable caller never claims health.
 fn daemon_probe(base: &url::Url, versions: &Value, stale: bool) -> (Value, Option<bool>) {
     match probe(base, "GET", "/healthz", None, None) {
         Probe::Answered(200, Some(body)) if body["ok"] == true =>
-            (daemon_layer(true, Some(true), body.get("revision").cloned().unwrap_or(Value::Null), versions, if stale { "stale_mcp" } else { "ok" }), Some(true)),
+            (daemon_layer(true, Some(true), body, versions, if stale { "stale_mcp" } else { "ok" }), Some(true)),
         Probe::Answered(_, body) =>
-            (daemon_layer(true, Some(false), body.and_then(|b| b.get("revision").cloned()).unwrap_or(Value::Null), versions, "unhealthy"), Some(false)),
+            (daemon_layer(true, Some(false), body.unwrap_or_default(), versions, "unhealthy"), Some(false)),
         _ => (daemon_layer(false, None, Value::Null, versions, "unreachable"), None),
     }
 }
+fn service_layer() -> Value {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let Some(job) = crate::service_definition::defined_relay(&home) else {
+        return match crate::stores::folder() {
+            Ok(state) => json!({"definition":null,"state":state,"log":Some(state.join(RELAY_LOG)).filter(|log| log.exists())}),
+            Err(problem) => json!({"definition":null,"problem":problem}),
+        };
+    };
+    let installed = crate::service_definition::installed_relay(&home, &job.kind)
+        .and_then(|relay| relay.ok_or_else(|| "the Python relay is installed; `agent-relay install` says how to replace it".into()))
+        .and_then(|relay| Ok((crate::install::kept(&relay)?, relay)));
+    match installed {
+        Ok((kept, relay)) => json!({"definition":job.path,"port":relay.port,"state":relay.state,"log":relay.log(),"rollback":kept.map(|version| json!({"revision":version.revision,"replacedAt":version.replaced_at}))}),
+        Err(problem) => json!({"definition":job.path,"problem":problem}),
+    }
+}
+
+fn last_line(log: &str) -> Option<String> {
+    let mut file = std::fs::File::open(log).ok()?;
+    let end = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(end.saturating_sub(4096))).ok()?;
+    let mut tail = Vec::new();
+    file.take(4096).read_to_end(&mut tail).ok()?;
+    let text = String::from_utf8_lossy(&tail);
+    text.lines().rev().find(|line| !line.trim().is_empty()).map(|line| line.trim().chars().take(300).collect())
+}
+
+fn service_that_does_not_answer(service: &Value, base: Option<&url::Url>) -> Option<String> {
+    let definition = service["definition"].as_str()?;
+    if let Some(problem) = service["problem"].as_str() {
+        return Some(format!("The relay service {definition} cannot be used: {problem}."));
+    }
+    let (port, asked) = (service["port"].as_u64()?, base?.port_or_known_default()?);
+    if port != u64::from(asked) {
+        return Some(format!("The relay service listens on port {port}, and this asks port {asked}: fix or remove AGENT_RELAY_URL and AGENT_RELAY_PORT."));
+    }
+    let log = service["log"].as_str()?;
+    let last = last_line(log).map_or("Its log is empty.".into(), |line| format!("The last line of its log is: {line}"));
+    Some(format!("The relay service is installed and does not answer. {last} `agent-relay install` starts it again, and `agent-relay rollback` returns to the version before."))
+}
+
 fn identity_of(detail: &Value) -> Value {
     json!({"harness":detail["identity"]["harness"].clone(),"provider":detail["identity"]["provider"].clone(),"model":detail["identity"]["model"].clone()})
 }
@@ -196,10 +238,10 @@ pub(crate) fn diagnose(agent: Option<&str>, require: Option<&str>, check: bool) 
                 caller = caller_layer(false, endpoint, "token_unavailable", "No owner token is available from AGENT_RELAY_TOKEN or the token file.");
             }
             Ok(token) => {
-                let (reason, reachable, message) = match probe(&base, "GET", "/v1/status", Some(&token), None) {
-                    Probe::Answered(200, _) => ("ok", true, "Authenticated GET /v1/status answered."),
+                let (reason, reachable, message) = match probe(&base, "GET", "/v1/agents", Some(&token), None) {
+                    Probe::Answered(200, _) => ("ok", true, "Authenticated GET /v1/agents answered."),
                     Probe::Answered(401 | 403, _) => ("auth_invalid", true, "Relay answered but refused the owner token (HTTP 401/403)."),
-                    Probe::Answered(..) => ("http_error", true, "Relay answered with an HTTP error for /v1/status."),
+                    Probe::Answered(..) => ("http_error", true, "Relay answered with an HTTP error for /v1/agents."),
                     Probe::Refused => ("connection_refused", false, "Connection refused at the loopback endpoint."),
                     Probe::TimedOut => ("connection_timeout", false, "Timed out connecting to the loopback endpoint."),
                     Probe::Transport => ("transport_error", false, "Transport error reaching the loopback endpoint."),
@@ -223,22 +265,47 @@ pub(crate) fn diagnose(agent: Option<&str>, require: Option<&str>, check: bool) 
     }
 
     let verdict = decide(caller_reason, daemon_healthy, stale, found);
+    let service = service_layer();
+    let base = crate::client::base_url().ok();
+    let silent = Some(&service).filter(|_| verdict.reason == "caller_cannot_reach_relay");
+    let next = silent.and_then(|service| service_that_does_not_answer(service, base.as_ref())).unwrap_or(verdict.next.into());
     let ok = verdict.reason == "ok";
-    json!({"ok":ok,"diagnosis":{"ok":ok,"reason":verdict.reason,"nextAction":verdict.next,"ownerInputRequired":verdict.owner,"retrySafe":verdict.retry},"layers":{"caller":caller,"daemon":daemon,"worker":worker}})
+    json!({"ok":ok,"diagnosis":{"ok":ok,"reason":verdict.reason,"nextAction":next,"ownerInputRequired":verdict.owner,"retrySafe":verdict.retry},"layers":{"caller":caller,"daemon":daemon,"worker":worker,"service":service}})
 }
 
 fn show(value: &Value) -> String {
     match value { Value::Null => "null".into(), Value::Bool(b) => b.to_string(), Value::String(s) => s.clone(), other => other.to_string() }
 }
 
+fn overview(caller: &Value, daemon: &Value, service: &Value) -> Vec<String> {
+    use crate::install::{describe, moment};
+    let endpoint = show(&caller["endpoint"]);
+    let since = daemon["startedAt"].as_str().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+    let mut lines = vec![match daemon["revision"].is_object() {
+        true => format!("Relay {} runs on {endpoint}{}.", describe(&daemon["revision"]), since.map_or(String::new(), |at| format!(" since {}", moment(at.timestamp())))),
+        false => format!("No relay answers on {endpoint}."),
+    }];
+    let rollback = &service["rollback"];
+    lines.push(match (rollback.is_object(), service["definition"].is_null()) {
+        (true, _) => format!("`agent-relay rollback` brings back {}, replaced on {}.", describe(&rollback["revision"]), moment(rollback["replacedAt"].as_i64().unwrap_or_default())),
+        (false, true) => "No relay service is installed, so there is no version to go back to.".into(),
+        (false, false) => "No earlier version is kept, so `agent-relay rollback` has nothing to go back to.".into(),
+    });
+    lines.extend(service["problem"].as_str().map(|problem| format!("Problem: {problem}")));
+    lines.extend(service["state"].as_str().map(|state| format!("State: {state}")));
+    lines.extend(service["log"].as_str().map(|log| format!("Log: {log}")));
+    lines
+}
+
 /// Human-readable lines for the CLI, built only from report values.
 pub(crate) fn render(report: &Value) -> String {
     let layers = &report["layers"];
     let (caller, daemon, worker) = (&layers["caller"], &layers["daemon"], &layers["worker"]);
-    let mut lines = vec![
+    let mut lines = overview(caller, daemon, &layers["service"]);
+    lines.extend([
         format!("caller: reachable={} endpoint={} reason={} ({})", show(&caller["reachable"]), show(&caller["endpoint"]), show(&caller["reason"]), show(&caller["message"])),
         format!("daemon: reachable={} healthy={} revision={} installedVersion={} runningMcpVersion={} mcpRestartRequired={} reason={}", show(&daemon["reachable"]), show(&daemon["healthy"]), show(&daemon["revision"]), show(&daemon["installedVersion"]), show(&daemon["runningMcpVersion"]), show(&daemon["mcpRestartRequired"]), show(&daemon["reason"])),
-    ];
+    ]);
     if worker.is_object() {
         let (r, c) = (&worker["readiness"], &worker["capabilities"]);
         lines.push(format!("worker: agentId={} readiness={}/{} authentication={} readOnly={} resume={} steer={} teamMessaging={} required={}", show(&worker["agentId"]), show(&r["status"]), show(&r["reason"]), show(&r["authentication"]), show(&c["readOnly"]), show(&c["resume"]), show(&c["steer"]), show(&c["teamMessaging"]), show(&worker["required"])));

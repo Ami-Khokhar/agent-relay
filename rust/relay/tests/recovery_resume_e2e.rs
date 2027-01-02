@@ -2,6 +2,8 @@
 //! Disposable local command workers, a disposable git source, and one loopback
 //! native relay process. No provider calls, no paid work, no live state.
 
+mod ending;
+
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -250,7 +252,9 @@ impl Server {
 }
 impl Drop for Server {
     fn drop(&mut self) {
-        self.kill();
+        if let Some(mut child) = self.child.take() {
+            ending::end(&mut child, &self.root);
+        }
     }
 }
 

@@ -34,7 +34,7 @@ fn max_role_prompt() -> u64 {
         32768,
     )
 }
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .bytes()
@@ -43,7 +43,7 @@ fn valid_id(id: &str) -> bool {
 fn non_blank(value: &Value) -> Option<&str> {
     value.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
-/// The registry's `roles`, checked and resolved as `_load_roles` in src/server.py does it.
+/// The registry's `roles`, checked and resolved.
 fn load_roles(config: &Value, base: &Path) -> Result<serde_json::Map<String, Value>, String> {
     let mut roles = serde_json::Map::new();
     let raw = match config.get("roles") {
@@ -83,7 +83,7 @@ fn load_roles(config: &Value, base: &Path) -> Result<serde_json::Map<String, Val
                 let text = fs::read_to_string(&path).map_err(|e| {
                     bad(format!("cannot read promptFile {}: {e}", path.display()))
                 })?;
-                // Python reads with universal newlines, and the role hash and pin cover the text.
+                // The role hash and its pin cover the text, whatever ends its lines.
                 text.replace("\r\n", "\n").replace('\r', "\n")
             }
             _ => return Err(bad("set exactly one of prompt or promptFile".into())),
@@ -119,7 +119,7 @@ fn load_roles(config: &Value, base: &Path) -> Result<serde_json::Map<String, Val
     }
     Ok(roles)
 }
-/// The fields src/server.py validates beyond how to start a worker. Normalizes them in place.
+/// The fields beyond how to start a worker. Normalizes them in place.
 fn validate_agent_metadata(
     obj: &mut serde_json::Map<String, Value>,
     id: &str,
@@ -151,22 +151,10 @@ fn validate_agent_metadata(
         return Err(format!("Invalid inherited environment: {id}"));
     }
     if kind == "http" {
-        let url = obj
-            .get("url")
+        obj.get("url")
             .and_then(Value::as_str)
-            .and_then(|u| url::Url::parse(u).ok())
-            .filter(|u| matches!(u.scheme(), "http" | "https"))
-            .ok_or_else(|| format!("Invalid HTTP agent: {id}"))?;
-        let host = url.host_str().unwrap_or("").trim_matches(&['[', ']'][..]);
-        let loopback = host == "localhost"
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.to_canonical().is_loopback());
-        if url.scheme() == "http" && !loopback {
-            return Err(format!(
-                "HTTP agent {id} would send prompts in cleartext to a non-loopback host; use https or set \"allowInsecureHttp\": true"
-            ));
-        }
+            .and_then(crate::client::loopback_url)
+            .ok_or_else(|| format!("Invalid HTTP agent: {id}: url must be an http address on this computer, such as http://127.0.0.1:9000/run"))?;
     }
     if let Some(options) = obj.get("options") {
         if kind == "http" {
@@ -178,7 +166,7 @@ fn validate_agent_metadata(
     }
     if obj.get("allowInsecureHttp") == Some(&json!(true)) {
         return Err(format!(
-            "agent {id}: allowInsecureHttp is not supported by the native relay, which calls only loopback HTTP adapters"
+            "agent {id}: allowInsecureHttp is not supported, because Relay calls only HTTP adapters on this computer"
         ));
     }
     for field in ["harness", "provider", "model"] {
@@ -284,9 +272,8 @@ fn validate_registry(config: &Value, base: &Path) -> Result<Vec<Value>, String> 
     let roles = load_roles(config, base)?;
     let mut ids = std::collections::HashSet::new();
     for agent in &mut agents {
-        let raw = agent.clone();
         let obj = agent.as_object_mut().ok_or("invalid agent")?;
-        // Python reads a null field as an absent one, except for communication, which it refuses.
+        // A null field counts as absent, except for communication, which is refused.
         obj.retain(|k, v| !v.is_null() || k == "communication");
         if let Some(key) = obj.keys().find(|k| {
             ![
@@ -433,10 +420,6 @@ fn validate_registry(config: &Value, base: &Path) -> Result<Vec<Value>, String> 
         obj.insert("communication".into(), json!(communication));
         if obj.get("inputSeparator").is_some_and(|v| !v.is_string()) {
             return Err(format!("Invalid inputSeparator: {id}"));
-        }
-        if kind != "http" {
-            let entry = crate::doorway_pin::python_entry(&raw, obj, &roles);
-            obj.insert("_pinEntry".into(), entry);
         }
     }
     Ok(agents)
@@ -820,7 +803,7 @@ fn run_outcome_stream(
                 }
             }
             Err(e) => {
-                eprintln!("relay: outcome stream unavailable: {e}");
+                log!("outcome stream unavailable: {e}");
                 break;
             }
         }
@@ -889,7 +872,7 @@ fn handle_outcome_stream(
     let cancel = match prepare_stream_cancel(remote.as_ref(), config.force_cancel_missing) {
         Ok(socket) => socket,
         Err(e) => {
-            eprintln!("relay: outcome stream rejected: {e}");
+            log!("outcome stream rejected: {e}");
             respond_stream_json(
                 req,
                 503,
@@ -956,7 +939,7 @@ fn route_api(
     } = *context;
     if path == "/v1/admin/reload" {
         if !is_owner {
-            // As Python answers: a live worker is known and refused, anyone else is not known.
+            // A live worker is known and refused, anyone else is not known.
             return if auth.and_then(|token| engine.delegator_for_token(token)).is_some() {
                 (403, json!({"error":"forbidden"}))
             } else {
@@ -1109,13 +1092,13 @@ fn route_api(
         {
             (400, json!({"error":"invalid_request"}))
         } else {
-            let action = if path.ends_with("proposals") {
-                "propose"
+            let answer = if path.ends_with("proposals") {
+                crate::preferences::execute("propose", &body).map(|proposal| (201, proposal))
             } else {
-                "history"
+                crate::preferences::execute("history", &body).map(|history| (200, json!({"history":history})))
             };
-            match crate::preferences::execute(action, &body) {
-                Ok(v) => (if action == "propose" { 201 } else { 200 }, v),
+            match answer {
+                Ok(answer) => answer,
                 Err(e) => (400, json!({"error":"invalid_request","message":e})),
             }
         }
@@ -1268,6 +1251,11 @@ fn route_api(
             is_owner,
             context.team_state,
         )
+    } else if path == "/v1/decisions" || path.starts_with("/v1/decisions/") {
+        match decision_caller(auth, is_owner, context) {
+            Some(caller) => crate::decisions::route(engine, method, path, query, &body, &caller),
+            None => (401, json!({"error":"unauthorized"})),
+        }
     } else if path == "/v1/output-references" || path.starts_with("/v1/output-references/") {
         route_output_references(method, path, query, &body, auth, is_owner, engine)
     } else if path == "/v1/teams" || path.starts_with("/v1/teams/") {
@@ -1379,6 +1367,22 @@ fn route_api(
             if is_owner { None } else { auth },
         )
     }
+}
+
+fn decision_caller(auth: Option<&str>, is_owner: bool, context: &TeamContext<'_>) -> Option<crate::decisions::Caller> {
+    use crate::decisions::Caller;
+    if is_owner {
+        return Some(Caller::Owner);
+    }
+    let (token, engine) = (auth?, context.engine);
+    let text = |task: &Value, field: &str| task[field].as_str().map(str::to_owned);
+    let worker = engine.for_worker(token, |task| {
+        Some(Caller::Worker { task: text(task, "id")?, agent: text(task, "agentId")?, project: text(task, "projectId") })
+    });
+    worker.or_else(|| {
+        let (run, participant) = context.team_auth.lock().unwrap().authenticate(token).or_else(|| engine.team_scope(token))?;
+        Some(Caller::Member { run, participant })
+    })
 }
 
 fn output_error(e: String) -> RouteResult {
@@ -1716,7 +1720,7 @@ fn route_teams(
         // only active attempts before the transition makes them terminal.
         let mut auth = team_auth.lock().unwrap();
         let task_ids = (|| -> Result<Vec<String>, String> {
-            let db = crate::team_db::open_read(team_state.join("teams.sqlite3"))
+            let db = crate::team_db::open_read(team_state.join(crate::stores::TEAMS))
                 .map_err(|e| e.to_string())?;
             let mut stmt = db.prepare("SELECT task_id FROM attempts WHERE run_id=? AND superseded_at IS NULL AND status IN ('preparing','queued','running','submission_unknown') AND task_id IS NOT NULL")
                 .map_err(|e| e.to_string())?;
@@ -2047,7 +2051,7 @@ fn is_blocking_request(
     if method != "GET" {
         return false;
     }
-    if path.starts_with("/v1/tasks/") {
+    if path.starts_with("/v1/tasks/") || path.starts_with("/v1/decisions/") {
         return valid_wait_ms(query.get("waitMs"));
     }
     if path.starts_with("/v1/workflows/") {
@@ -2067,21 +2071,21 @@ fn body_wait_is_blocking(bytes: &[u8]) -> bool {
         .is_some_and(|n| (1..=crate::engine::max_wait_ms()).contains(&n))
 }
 
-/// The team board page, answered as src/server.py answers it: no credential is needed, the
-/// page asks for one itself, and only these exact paths name a file.
+/// The team board page. No credential is needed, the page asks for one itself, and only these
+/// exact paths name a file.
 fn respond_board(req: tiny_http::Request, method: &str, path: &str) {
     let asset = match path {
         "/board/" | "/board/index.html" => Some((
             "text/html; charset=utf-8",
-            include_str!("../../../src/team_board/index.html"),
+            include_str!("web/board/index.html"),
         )),
         "/board/board.css" => Some((
             "text/css; charset=utf-8",
-            include_str!("../../../src/team_board/board.css"),
+            include_str!("web/board/board.css"),
         )),
         "/board/board.js" => Some((
             "text/javascript; charset=utf-8",
-            include_str!("../../../src/team_board/board.js"),
+            include_str!("web/board/board.js"),
         )),
         _ => None,
     };
@@ -2105,7 +2109,7 @@ fn respond_json(req: tiny_http::Request, status: u16, body: Value) {
     let _ = req.respond(response);
 }
 
-/// The named registry, else the user's, else the one in the checkout, as src/server.py picks.
+/// The named registry, else the user's, else the one in the checkout.
 pub(crate) fn registry_path() -> Result<PathBuf, String> {
     if let Some(named) =
         crate::client::env_first(&["AGENT_RELAY_AGENTS_FILE", "A2A_AGENTS_FILE"])
@@ -2130,7 +2134,7 @@ pub(crate) fn registry_path() -> Result<PathBuf, String> {
         })?;
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| {
-        eprintln!(
+        log!(
             "warning: user registry not found at {}; falling back to {}",
             user.display(),
             repo.display()
@@ -2150,10 +2154,10 @@ pub(crate) fn load_registry() -> Result<(Vec<Value>, PathBuf), String> {
     Ok((agents, registry))
 }
 
-/// Where the SIGHUP handler writes to wake the reload thread. A handler may not lock or allocate.
-static RELOAD_PIPE: AtomicI32 = AtomicI32::new(-1);
-extern "C" fn request_reload(_: libc::c_int) {
-    unsafe { libc::write(RELOAD_PIPE.load(Ordering::SeqCst), [0u8].as_ptr().cast(), 1) };
+/// Where the signal handler writes to wake the signal thread. A handler may not lock or allocate.
+static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
+extern "C" fn forward_signal(signal: libc::c_int) {
+    unsafe { libc::write(SIGNAL_PIPE.load(Ordering::SeqCst), [signal as u8].as_ptr().cast(), 1) };
 }
 /// Swaps in the registry file's agents; on an error nothing changes.
 fn reload_registry(engine: &crate::engine::Engine) -> Result<(usize, PathBuf), String> {
@@ -2163,11 +2167,17 @@ fn reload_registry(engine: &crate::engine::Engine) -> Result<(usize, PathBuf), S
     Ok((count, registry))
 }
 
+fn create_and_resolve(state: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(state)
+        .and_then(|()| fs::canonicalize(state))
+        .map_err(|e| format!("cannot use the state folder {}: {e}", state.display()))
+}
+
 pub fn run() -> Result<(), String> {
     // Before the port opens: unhandled, SIGHUP ends the daemon.
-    let (mut reloads, wake) = std::io::pipe().map_err(|e| e.to_string())?;
-    RELOAD_PIPE.store(wake.into_raw_fd(), Ordering::SeqCst);
-    let handler = request_reload as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    let (mut signals, wake) = std::io::pipe().map_err(|e| e.to_string())?;
+    SIGNAL_PIPE.store(wake.into_raw_fd(), Ordering::SeqCst);
+    let handler = forward_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
     unsafe { libc::signal(libc::SIGHUP, handler) };
     let host = env("AGENT_RELAY_HOST", "A2A_RELAY_HOST").unwrap_or("127.0.0.1".into());
     if host != "127.0.0.1" && host != "localhost" && host != "::1" {
@@ -2189,22 +2199,23 @@ pub fn run() -> Result<(), String> {
             .unwrap_or(DEFAULT_BODY_READ_TIMEOUT_MS)
             .clamp(100, 60000),
     );
-    let (agents, _) = load_registry()?;
+    let (agents, registry) = load_registry().map_err(|e| format!("Configuration error: {e}"))?;
     crate::preferences::resolved(None, None, None)?;
     crate::pressure::validate_settings()?;
     crate::engine::max_wait_setting()?;
     crate::client::create_token_file()?;
     let owner = Arc::new(crate::client::token()?);
-    let state = env("AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or(home()?.join(".local/state/agent-relay-native"));
-    if env("AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR").is_none() {
-        std::env::set_var("AGENT_RELAY_STATE_DIR", &state);
+    let started_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let python = crate::service_definition::python_relay(&home()?);
+    if let (Some(python), None) = (python, env("AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR")) {
+        return Err(format!("the Python relay ({}) uses the default state folder; name another one with AGENT_RELAY_STATE_DIR", python.path.display()));
     }
-    // Clients take `localhost` as 127.0.0.1, as src/server.py binds it.
+    let state = create_and_resolve(&crate::stores::folder()?)?;
+    crate::release_schema::check_may_change(&state)?;
+    std::env::set_var("AGENT_RELAY_STATE_DIR", &state);
+    // Clients take `localhost` as 127.0.0.1.
     let address = if host == "localhost" { "127.0.0.1" } else { &host };
     let server = Arc::new(Server::http((address, port)).map_err(|e| e.to_string())?);
-    fs::create_dir_all(&state).map_err(|e| e.to_string())?;
     let team_state = Arc::new(state.clone());
     let team_auth = Arc::new(std::sync::Mutex::new(crate::team_auth::TeamAuth::default()));
     let journal = crate::journal::Journal::open(&state)?;
@@ -2217,7 +2228,7 @@ pub fn run() -> Result<(), String> {
     crate::session_resume::recover(&state).map_err(|e| format!("session resume ledger: {e}"))?;
     crate::team_recovery::recover(&state)?;
     if let Err(e) = crate::team_lead_loss::reconcile(&state) {
-        eprintln!("relay: lead-loss reconciliation failed: {e}");
+        log!("lead-loss reconciliation failed: {e}");
     }
     let engine = crate::engine::Engine::new(agents, journal, &state)?;
     let team_registry = engine.agents();
@@ -2226,15 +2237,22 @@ pub fn run() -> Result<(), String> {
     // with an explicit fake `now`.
     let _checkpoint_thread =
         crate::team_checkpoint::spawn_periodic(state.clone(), (*team_registry).clone());
-    let reload_engine = engine.clone();
+    let signalled_engine = engine.clone();
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        unsafe { libc::signal(signal, handler) };
+    }
     std::thread::spawn(move || {
-        while reloads.read_exact(&mut [0]).is_ok() {
-            match reload_registry(&reload_engine) {
-                Ok((count, registry)) => eprintln!(
+        let mut signal = [0];
+        while signals.read_exact(&mut signal).is_ok() {
+            if libc::c_int::from(signal[0]) != libc::SIGHUP {
+                signalled_engine.end_by_signal_with_workers(signal[0].into());
+            }
+            match reload_registry(&signalled_engine) {
+                Ok((count, registry)) => log!(
                     "Reloaded registry from {} ({count} agents)",
                     registry.display()
                 ),
-                Err(message) => eprintln!("Configuration error: {message}"),
+                Err(message) => log!("Configuration error: {message}"),
             }
         }
     });
@@ -2267,10 +2285,10 @@ pub fn run() -> Result<(), String> {
         if crate::update_gate::Gate::refusal(&guard).is_none() {
             if let Err(e) = crate::team_recovery::auto_resume(&engine, &team_state, &team_registry)
             {
-                eprintln!("relay: automatic team recovery failed: {e}");
+                log!("automatic team recovery failed: {e}");
             }
             if let Err(e) = crate::team_lead_loss::reconcile(team_state.as_path()) {
-                eprintln!("relay: lead-loss reconciliation after recovery failed: {e}");
+                log!("lead-loss reconciliation after recovery failed: {e}");
             }
             drop(guard);
             let drain_engine = engine.clone();
@@ -2282,6 +2300,7 @@ pub fn run() -> Result<(), String> {
     let stream_cfg = stream_config();
     crate::team_wake::reconcile(engine.clone(), team_state.clone());
     crate::pressure::start_guard();
+    log!("listening at http://{} (registry: {}, state folder: {})", server.server_addr(), registry.display(), state.display());
     let mut workers = Vec::new();
     // One dispatcher thread owns recv() and classification, so a blocking
     // request can never occupy an ordinary worker: ordinary requests go
@@ -2310,6 +2329,7 @@ pub fn run() -> Result<(), String> {
         let team_state = team_state.clone();
         let team_auth = team_auth.clone();
         let stream_counts = stream_counts.clone();
+        let started_at = started_at.clone();
         workers.push(std::thread::spawn(move || {
             // Lock only to receive: the guard must drop before handling,
             // or one worker would serialize the whole pool.
@@ -2399,8 +2419,10 @@ pub fn run() -> Result<(), String> {
                     } else if path == "/healthz" && method == "GET" {
                         (
                             200,
-                            json!({"ok":true,"revision":{"commit":crate::revision::commit()},"schema":crate::release_schema::CURRENT_DATA_SCHEMA,"limits":engine.limits(max, max_role_prompt())}),
+                            json!({"ok":true,"startedAt":started_at,"revision":crate::revision::report(),"schema":crate::release_schema::CURRENT_DATA_SCHEMA,"limits":engine.limits(max, max_role_prompt())}),
                         )
+                    } else if path == "/healthz" {
+                        (405, json!({"error":"method_not_allowed"}))
                     } else if !path.starts_with("/v1/") {
                         (404, json!({"error":"not_found"}))
                     } else if path.starts_with("/v1/peer/") {
@@ -2731,11 +2753,11 @@ mod tests {
 
     #[test]
     fn output_reference_routes_page_inspect_and_deny() {
-        let dir = std::env::temp_dir().join(format!("relay-out-route-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-out-route-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = crate::output_store::OutputStore::open_with(&dir, crate::output_store::Mode::Persistent, 1 << 20).unwrap();
         let body = "héllo😀 world";
-        let m = store.publish_typed("t1", "a1", "boss", body.as_bytes(), false, "text/plain; charset=utf-8", None).unwrap();
+        let m = store.publish("t1", "a1", "boss", body.as_bytes(), false).unwrap();
         let r = store.create_reference(&m.object_id, "task", "reader1", "owner").unwrap();
         let owner = vec![crate::output_store::Principal::owner()];
         let q = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>();
@@ -2767,7 +2789,7 @@ mod tests {
         let stranger = vec![crate::output_store::Principal::new("task", "other").unwrap()];
         let (code, _) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}/metadata", r.ref_id), &q(&[]), &stranger);
         assert_eq!(code, 403);
-        store.revoke_reference(&r.ref_id).unwrap();
+        store.revoke_references_for_scope("task", "reader1").unwrap();
         let (code, v) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}", r.ref_id), &q(&[("offset", "0")]), &owner);
         assert_eq!(code, 403, "{v}");
         let _ = std::fs::remove_dir_all(dir);

@@ -1,5 +1,5 @@
 //! The change feed behind `GET /v1/workflows/events`: step and run status changes in one order.
-//! Like Python's it lives in memory only, and the oldest events fall off the back.
+//! It lives in memory only, and the oldest events fall off the back.
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -64,7 +64,7 @@ pub(crate) fn record(run: &Value) {
         feed.seen.insert(id, (status, steps.into_iter().collect()));
         return;
     }
-    // A run loaded after a restart has no baseline, and Python's feed does not replay it either.
+    // A run loaded after a restart has no baseline, and the feed does not replay it.
     let Some((last_run, last_steps)) = feed.seen.get_mut(&id) else {
         return;
     };
@@ -72,8 +72,8 @@ pub(crate) fn record(run: &Value) {
     let settled = steps
         .iter()
         .all(|(_, s)| ["completed", "failed", "skipped", "cancelled"].contains(&s.as_str()));
-    // Python skips the dependents of a failed step and then reports the run's end ahead of the
-    // steps that ended with it, so hold those changes until the engine gets there.
+    // The run's end is reported ahead of the steps that ended with it, so hold those changes
+    // until the engine gets there.
     if !ended && (settled || has_doomed_step(run)) {
         return;
     }
@@ -83,7 +83,7 @@ pub(crate) fn record(run: &Value) {
         *last_run = status;
     }
     for (step, now) in steps {
-        // "ready" is a retry between attempts, which Python relaunches before reporting.
+        // "ready" is a retry between attempts and not a change to report.
         let last = last_steps
             .entry(step.clone())
             .or_insert_with(|| "pending".into());
@@ -128,7 +128,7 @@ fn wait_events(session: &str, after: u64, wait: Duration) -> Vec<Value> {
 }
 
 pub(crate) fn route(query: &BTreeMap<String, String>) -> (u16, Value) {
-    // Python's query parser drops blank values, so they read as absent.
+    // A blank value reads as absent.
     let get = |key: &str| query.get(key).map(String::as_str).filter(|v| !v.is_empty());
     let Some(session) = get("sessionId").filter(|s| s.chars().count() <= 128) else {
         return (400, json!({"error":"invalid_session_id"}));
@@ -147,12 +147,7 @@ pub(crate) fn route(query: &BTreeMap<String, String>) -> (u16, Value) {
     let wait = match get("waitMs").map(str::parse::<u64>) {
         None => 0,
         Some(Ok(ms)) if (1..=max_wait).contains(&ms) => ms,
-        Some(_) => {
-            return (
-                400,
-                json!({"error":"invalid_wait","message":format!("waitMs must be an integer from 1 to {max_wait}; GET /v1/tasks/:id?waitMs= waits on an existing task")}),
-            )
-        }
+        Some(_) => return crate::engine::invalid_wait(),
     };
     let events = wait_events(session, after, Duration::from_millis(wait));
     (200, json!({"events":events}))

@@ -30,7 +30,7 @@ impl Swap {
         if !digest_ok(old) || !digest_ok(new) || old == new {
             return Err("invalid swap digests".into());
         }
-        let dir = crate::release_checkout::private_dir(dir)?;
+        let dir = crate::release_status::private_dir(dir)?;
         let meta = fs::metadata(&dir).map_err(|_| "invalid package directory")?;
         if meta.mode() & 0o077 != 0 {
             return Err("package directory must be private".into());

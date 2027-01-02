@@ -16,15 +16,12 @@ fn now() -> f64 {
 }
 pub fn route(method: &str, path: &str, body: &Value, state: &Path) -> (u16, Value) {
     let parts: Vec<_> = path.trim_start_matches("/v1/teams/").split('/').collect();
-    if parts.len() < 2 || parts.len() > 3 {
-        return (404, json!({"error":"not_found"}));
-    }
-    let (id, action) = (parts[0], parts[1]);
-    let answer = action == "questions" && parts.len() == 3;
-    if parts.len() != 2 && !answer {
-        return (404, json!({"error":"not_found"}));
-    }
-    if id.trim().is_empty() || (answer && parts[2].trim().is_empty()) {
+    let (id, action, question) = match parts.as_slice() {
+        [id, action] => (*id, *action, None),
+        [id, "questions", question] => (*id, "questions", Some(*question)),
+        _ => return (404, json!({"error":"not_found"})),
+    };
+    if id.trim().is_empty() || question.is_some_and(|question| question.trim().is_empty()) {
         return error(
             400,
             "invalid_id",
@@ -32,11 +29,18 @@ pub fn route(method: &str, path: &str, body: &Value, state: &Path) -> (u16, Valu
         );
     }
     if method != "POST"
-        && !(method == "GET" && !answer && ["summary", "artifacts", "questions"].contains(&action))
+        && !(method == "GET" && question.is_none() && ["summary", "artifacts", "questions"].contains(&action))
     {
         return (405, json!({"error":"method_not_allowed"}));
     }
-    let path = state.join("teams.sqlite3");
+    if method == "POST" && action == "questions" {
+        let recorded = match question {
+            Some(question) => crate::decisions::settle(state, question, Some(id), "lead", body).map(|_| ()),
+            None => crate::decisions::ask_as_lead(state, id, "lead", body),
+        };
+        return recorded.map_or_else(|refusal| refusal, |()| recorded_team(state, id));
+    }
+    let path = state.join(crate::stores::TEAMS);
     let db = match if method == "GET" {
         crate::team_db::open_read(path)
     } else {
@@ -66,16 +70,11 @@ pub fn route(method: &str, path: &str, body: &Value, state: &Path) -> (u16, Valu
                 .ok_or("run disappeared during transaction")?;
             return Ok((200, json!({action:team[action].clone()})));
         }
-        let fields: &[&str] = if answer {
-            &["answer"]
-        } else {
-            match action {
-                "summary" => &["summary"],
-                "questions" => &["question"],
-                "artifacts" => &["kind", "title", "uri"],
-                "conclusions" => &["threadId", "summary", "rationale"],
-                _ => return Ok((404, json!({"error":"not_found"}))),
-            }
+        let fields: &[&str] = match action {
+            "summary" => &["summary"],
+            "artifacts" => &["kind", "title", "uri"],
+            "conclusions" => &["threadId", "summary", "rationale"],
+            _ => return Ok((404, json!({"error":"not_found"}))),
         };
         if fields
             .iter()
@@ -97,21 +96,16 @@ pub fn route(method: &str, path: &str, body: &Value, state: &Path) -> (u16, Valu
             ));
         }
         if fields.iter().any(|k| get(k).trim().is_empty()) {
-            let (c, m) = if answer {
-                ("invalid_answer", "Question answer is required")
-            } else {
-                match action {
-                    "summary" => ("invalid_summary", "Lead summary is required"),
-                    "questions" => ("invalid_question", "Question is required"),
-                    "artifacts" => (
-                        "invalid_artifact",
-                        "Artifact kind, title, and URI are required",
-                    ),
-                    _ => (
-                        "invalid_conclusion",
-                        "Conclusion summary and rationale are required",
-                    ),
-                }
+            let (c, m) = match action {
+                "summary" => ("invalid_summary", "Lead summary is required"),
+                "artifacts" => (
+                    "invalid_artifact",
+                    "Artifact kind, title, and URI are required",
+                ),
+                _ => (
+                    "invalid_conclusion",
+                    "Conclusion summary and rationale are required",
+                ),
             };
             return Ok(error(400, c, m));
         }
@@ -145,81 +139,50 @@ pub fn route(method: &str, path: &str, body: &Value, state: &Path) -> (u16, Valu
                 "Actor is not a participant in this run",
             ));
         }
-        if ["summary", "questions"].contains(&action) && lead != "lead" {
+        if action == "summary" && lead != "lead" {
             return Ok(error(
                 403,
                 "lead_required",
-                if answer {
-                    "Only the lead may record a user answer"
-                } else if action == "questions" {
-                    "Only the lead may route a question to the user"
-                } else {
-                    "Only the lead may update the run summary"
-                },
+                "Only the lead may update the run summary",
             ));
         }
         let eid = uuid::Uuid::new_v4().simple().to_string();
         let t = now();
         let mut thread: Option<&str> = None;
         let mut recipient: Option<&str> = None;
-        let (kind, text) = if answer {
-            let q = parts[2];
-            let row:Option<Option<String>>=db.query_row("SELECT answer_event_id FROM user_questions WHERE event_id=? AND event_id IN (SELECT id FROM events WHERE run_id=?)",params![q,id],|r|r.get(0)).optional()?;
-            match row {
-                None => {
+        let (kind, text) = match action {
+            "summary" => ("summary", get("summary").trim().to_owned()),
+            "artifacts" => {
+                let artifact = json!({"id":uuid::Uuid::new_v4().simple().to_string(),"run_id":id,"actor":"lead","kind":get("kind").trim(),"title":get("title").trim(),"uri":get("uri").trim(),"created":t});
+                db.execute(
+                    "INSERT INTO artifacts VALUES(?,?,?,?,?,?,?)",
+                    params![
+                        artifact["id"].as_str(),
+                        id,
+                        "lead",
+                        artifact["kind"].as_str(),
+                        artifact["title"].as_str(),
+                        artifact["uri"].as_str(),
+                        t
+                    ],
+                )?;
+                ("artifact", artifact.to_string())
+            }
+            _ => {
+                let th = get("threadId");
+                let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE run_id=? AND (id=? OR thread_id=?))",params![id,th,th],|r|r.get(0))?;
+                if !exists {
                     return Ok(error(
                         404,
-                        "question_not_found",
-                        "User question was not found",
-                    ))
+                        "thread_not_found",
+                        "Thread was not found in this run",
+                    ));
                 }
-                Some(Some(_)) => {
-                    return Ok(error(
-                        409,
-                        "question_resolved",
-                        "User question already has an answer",
-                    ))
+                thread = Some(th);
+                if body["needsLead"].as_bool() == Some(true) {
+                    recipient = Some(&lead);
                 }
-                _ => {}
-            };
-            thread = Some(q);
-            ("user_answer", get("answer").trim().to_owned())
-        } else {
-            match action {
-                "summary" => ("summary", get("summary").trim().to_owned()),
-                "questions" => ("user_question", get("question").trim().to_owned()),
-                "artifacts" => {
-                    let artifact = json!({"id":uuid::Uuid::new_v4().simple().to_string(),"run_id":id,"actor":"lead","kind":get("kind").trim(),"title":get("title").trim(),"uri":get("uri").trim(),"created":t});
-                    db.execute(
-                        "INSERT INTO artifacts VALUES(?,?,?,?,?,?,?)",
-                        params![
-                            artifact["id"].as_str(),
-                            id,
-                            "lead",
-                            artifact["kind"].as_str(),
-                            artifact["title"].as_str(),
-                            artifact["uri"].as_str(),
-                            t
-                        ],
-                    )?;
-                    ("artifact", artifact.to_string())
-                }
-                _ => {
-                    let th = get("threadId");
-                    let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE run_id=? AND (id=? OR thread_id=?))",params![id,th,th],|r|r.get(0))?;
-                    if !exists {
-                        return Ok(error(
-                            404,
-                            "thread_not_found",
-                            "Thread was not found in this run",
-                        ));
-                    }
-                    thread = Some(th);
-                    if body["needsLead"].as_bool() == Some(true) {
-                        recipient = Some(&lead);
-                    }
-                    ("conclusion",json!({"summary":get("summary"),"rationale":get("rationale"),"action":body.get("action"),"needs_lead":body["needsLead"].as_bool().unwrap_or(false)}).to_string())
-                }
+                ("conclusion",json!({"summary":get("summary"),"rationale":get("rationale"),"action":body.get("action"),"needs_lead":body["needsLead"].as_bool().unwrap_or(false)}).to_string())
             }
         };
         db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created) VALUES(?,?,?,'lead',?,?,NULL,?,?)",params![eid,id,kind,recipient,thread,text,t])?;
@@ -229,15 +192,6 @@ pub fn route(method: &str, path: &str, body: &Value, state: &Path) -> (u16, Valu
                 params![eid, r],
             )?;
         }
-        if kind == "user_question" {
-            db.execute("INSERT INTO user_questions(event_id) VALUES(?)", [&eid])?;
-        }
-        if answer {
-            db.execute(
-                "UPDATE user_questions SET answer_event_id=? WHERE event_id=?",
-                params![eid, parts[2]],
-            )?;
-        }
         db.execute("UPDATE runs SET updated=? WHERE id=?", params![t, id])?;
         let team =
             crate::teams::snapshot(&db, id, true)?.ok_or("run disappeared during transaction")?;
@@ -245,4 +199,13 @@ pub fn route(method: &str, path: &str, body: &Value, state: &Path) -> (u16, Valu
         Ok((200, json!({"ok":true,"team":team})))
     })();
     result.unwrap_or_else(|_| (500, json!({"error":"internal_error"})))
+}
+fn recorded_team(state: &Path, id: &str) -> (u16, Value) {
+    let team = crate::team_db::open_read(state.join(crate::stores::TEAMS))
+        .map_err(|e| e.to_string())
+        .and_then(|db| crate::teams::snapshot(&db, id, true));
+    match team {
+        Ok(Some(team)) => (200, json!({"ok":true,"team":team})),
+        _ => (500, json!({"error":"internal_error"})),
+    }
 }

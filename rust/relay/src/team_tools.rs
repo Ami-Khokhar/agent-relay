@@ -103,7 +103,7 @@ pub fn call(
         Ok(v) => {
             Ok(json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v}))
         }
-        Err(e) => Ok(json!({"content":[{"type":"text","text":e}],"isError":true})),
+        Err(e) => Ok(e.tool_result()),
     }
 }
 fn valid(v: &Value, rule: &Value) -> bool {

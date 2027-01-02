@@ -154,6 +154,7 @@ fn known_refusal(code: u16, response: ureq::Response) -> bool {
         ) | (401, "unauthorized")
             | (404, "unknown_agent")
             | (413, "command_input_too_large")
+            | (503, "agent_not_launchable")
     )
 }
 enum Reply {

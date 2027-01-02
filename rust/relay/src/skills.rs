@@ -59,13 +59,12 @@ fn catalog() -> Option<(Value, Value)> {
     ))
 }
 
-/// The `serverInfo` of every MCP reply, as `_installed_server_info` in src/mcp_server.py.
+/// The `serverInfo` of every MCP reply.
 pub(crate) fn server_info() -> Value {
-    let version = crate::owner_tools::installed_version().unwrap_or("unknown");
-    json!({"name":"agent-relay","version":version})
+    json!({"name":"agent-relay","version":crate::revision::VERSION})
 }
 
-pub fn handle(request: &Value, tools: &[Value]) -> Option<Result<Value, (i32, String)>> {
+pub fn handle(request: &Value, tools: &[Value], instructions: &str) -> Option<Result<Value, (i32, String)>> {
     let method = request["method"].as_str().unwrap_or("");
     let enabled = std::env::var("AGENT_RELAY_MCP_SKILLS").unwrap_or_else(|_| "1".into()) == "1";
     if !enabled {
@@ -111,7 +110,7 @@ pub fn handle(request: &Value, tools: &[Value]) -> Option<Result<Value, (i32, St
                 capabilities["resources"] = json!({"subscribe": true});
                 capabilities["extensions"] = json!({"io.modelcontextprotocol/skills":{}});
             }
-            json!({"supportedVersions":[VERSION],"capabilities":capabilities,"instructions":"Use the available tools to work with Agent Relay."})
+            json!({"supportedVersions":[VERSION],"capabilities":capabilities,"instructions":instructions})
         }
         "tools/list" => json!({"tools":tools}),
         "tools/call" => return None,
@@ -178,7 +177,7 @@ mod tests {
         let request = json!({"id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":VERSION,"io.modelcontextprotocol/clientCapabilities":{}}}});
         assert!(modern(&request));
         assert_eq!(
-            handle(&request, &[]).unwrap().unwrap()["cacheScope"],
+            handle(&request, &[], "").unwrap().unwrap()["cacheScope"],
             "private"
         );
     }

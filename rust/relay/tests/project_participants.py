@@ -17,7 +17,7 @@ class ProjectParticipantsTest(unittest.TestCase):
         self.a = Peer(os.path.realpath(self.tmp.name), 'a', 'token-a')
         self.addCleanup(self.a.stop)
 
-    def req(self, method, path, body=None, token=None):
+    def req(self, method, path, body=None, token='token-a'):
         return self.a.request(method, path, body, token=token)
 
     def project(self, name, parent=None):

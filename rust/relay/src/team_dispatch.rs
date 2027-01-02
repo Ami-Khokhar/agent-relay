@@ -55,7 +55,7 @@ pub(crate) fn persist_with_generation(
     timeout: Duration,
 ) -> Result<(), String> {
     let mut db =
-        crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
+        crate::team_db::open_write(state.join(crate::stores::TEAMS)).map_err(|e| e.to_string())?;
     db.busy_timeout(timeout).map_err(|e| e.to_string())?;
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -125,7 +125,7 @@ pub(crate) fn persist_with_generation(
     Ok(())
 }
 fn ensure_offer_for_settled_attempt(state: &Path, run: &str, attempt: &str, now: f64) {
-    let Ok(db) = crate::team_db::open_read(state.join("teams.sqlite3")) else { return };
+    let Ok(db) = crate::team_db::open_read(state.join(crate::stores::TEAMS)) else { return };
     let row: Option<(String, String, Option<f64>)> = db.query_row(
         "SELECT assignment_id,status,superseded_at FROM attempts WHERE id=? AND run_id=?",
         params![attempt, run],
@@ -142,7 +142,7 @@ fn ensure_offer_for_settled_attempt(state: &Path, run: &str, attempt: &str, now:
     crate::team_recovery::on_attempt_settled(state, run, &assignment, attempt, &status, now);
 }
 fn record_provenance(state: &Path, run: &str, assignment: &str, revision: i64, after_seq: i64) -> Result<(), String> {
-    let mut db = crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
+    let mut db = crate::team_db::open_write(state.join(crate::stores::TEAMS)).map_err(|e| e.to_string())?;
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
@@ -167,7 +167,7 @@ fn record_provenance(state: &Path, run: &str, assignment: &str, revision: i64, a
     tx.commit().map_err(|e| e.to_string())
 }
 fn snapshot(state: &Path, run: &str) -> Result<Value, String> {
-    let db = crate::team_db::open_read(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
+    let db = crate::team_db::open_read(state.join(crate::stores::TEAMS)).map_err(|e| e.to_string())?;
     crate::teams::snapshot(&db, run, true)?.ok_or_else(|| "run not found".to_owned())
 }
 
@@ -469,7 +469,7 @@ mod tests {
     use rusqlite::Connection;
 
     fn state() -> (PathBuf, Connection) {
-        let dir = std::env::temp_dir().join(format!("team-dispatch-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("team-dispatch-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let db = Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(include_str!("team_schema.sql")).unwrap();

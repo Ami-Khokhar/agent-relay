@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY, run_id TEXT NOT NULL, a
 CREATE UNIQUE INDEX IF NOT EXISTS attempts_one_successor ON attempts(replaces_attempt_id) WHERE replaces_attempt_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS deliveries(event_id TEXT NOT NULL, recipient TEXT NOT NULL, acknowledged REAL, receipt TEXT, lease_until REAL, ack_receipt TEXT, PRIMARY KEY(event_id,recipient));
 CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY, run_id TEXT NOT NULL, actor TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, uri TEXT NOT NULL, created REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS user_questions(event_id TEXT PRIMARY KEY, answer_event_id TEXT);
+CREATE TABLE IF NOT EXISTS user_questions(event_id TEXT PRIMARY KEY, answer_event_id TEXT, project_id TEXT, task_id TEXT, choices TEXT, request_id TEXT);
 CREATE TABLE IF NOT EXISTS dispatch_provenance(run_id TEXT NOT NULL, assignment_id TEXT NOT NULL, assignment_revision INTEGER NOT NULL, source_repo TEXT, base_commit TEXT, branch TEXT, worktree TEXT, after_seq INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL, PRIMARY KEY(run_id,assignment_id,assignment_revision));
 CREATE INDEX IF NOT EXISTS events_run_seq ON events(run_id, seq);
 CREATE INDEX IF NOT EXISTS events_conclusion_thread ON events(run_id, thread_id) WHERE kind='conclusion' AND thread_id IS NOT NULL;

@@ -18,16 +18,13 @@ package graph, so adding it to `rust/relay/Cargo.toml` changes this crate's
 `serde_json::Map` from sorted keys to insertion order. The relay relies on that
 canonical key order for digests and shared JSON contracts.
 
-While the SDK was temporarily added, existing tests failed, including
-`release_consent::tests::python_consumes_record_once` (`consent record digest
-does not match its stored identity`) and
-`release_operations::tests::activation_cli_fixture` (`release identity digest
-differs`). Removing the SDK restored the consent test and removed the digest
-mismatch. The SDK is therefore not added and no substitute dependency is added.
-Revisit it only if its `serde_json` feature becomes optional or the client is
-isolated in another package or process without feature unification. This proof
-uses a minimal hand-written stdio JSON-RPC client over the existing
-`serde_json`.
+While the SDK was temporarily added, existing tests failed with `consent record
+digest does not match its stored identity` and `release identity digest
+differs`. Removing the SDK removed the digest mismatch. The SDK is therefore
+not added and no substitute dependency is added. Revisit it only if its
+`serde_json` feature becomes optional or the client is isolated in another
+package or process without feature unification. This proof uses a minimal
+hand-written stdio JSON-RPC client over the existing `serde_json`.
 
 ## What the client exercises
 `rust/relay/src/acp_client.rs` spawns the given command with piped stdin and

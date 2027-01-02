@@ -12,7 +12,7 @@ use std::{
     sync::Mutex,
 };
 
-const FIELDS: [&str; 23] = [
+const FIELDS: [&str; 24] = [
     "id",
     "parentTaskId",
     "rootTaskId",
@@ -36,20 +36,13 @@ const FIELDS: [&str; 23] = [
     "delegator",
     "notify",
     "urgency",
+    "projectId",
 ];
 
 pub const ALERT_WINDOW_SECONDS: f64 = 60.0;
 
 const REPLAY_OUTCOMES_SQL: &str = "SELECT id, taskId, delegator, status, finishedAt, seq FROM task_outcomes WHERE delegator=?1 AND acknowledgedAt IS NULL AND stale=0 AND (?2 IS NULL OR seq>?2) AND ((status='completed' AND COALESCE(notify,'all') IN ('all','automatic','completion')) OR (status IN ('failed','timed_out','interrupted') AND COALESCE(notify,'all') IN ('all','automatic','failure','attention')) OR (status='cancelled' AND COALESCE(notify,'all') IN ('all','automatic','attention'))) ORDER BY seq LIMIT ?3";
 
-type TerminalTask = (
-    String,
-    Option<String>,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
 type StoredTask = (
     String,
     Option<String>,
@@ -75,8 +68,10 @@ impl Journal {
             .mode(0o600)
             .open(dir.join("executions.lock"))
             .map_err(|e| e.to_string())?;
-        let lock = FileLock::try_new(lock).map_err(|e| e.to_string())?;
-        let path = dir.join("executions.sqlite3");
+        let lock = FileLock::try_new(lock)
+            .map_err(|e| format!("another relay already uses the state folder {}: {e}", dir.display()))?;
+        crate::release_schema::check_reads(dir, crate::release_schema::CURRENT_DATA_SCHEMA)?;
+        let path = dir.join(crate::stores::TASKS);
         OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -117,7 +112,7 @@ impl Journal {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        db.execute_batch(&format!("CREATE TABLE IF NOT EXISTS tasks ({columns}); CREATE INDEX IF NOT EXISTS tasks_created ON tasks (createdAt DESC, id DESC);" )).map_err(|e| e.to_string())?;
+        db.execute_batch(&format!("CREATE TABLE IF NOT EXISTS tasks ({columns}); CREATE INDEX IF NOT EXISTS tasks_created_order ON tasks ({} DESC, id DESC); DROP INDEX IF EXISTS tasks_created;", crate::ledger::CREATED_OR_EMPTY)).map_err(|e| e.to_string())?;
         let has_delegator: bool = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='delegator')",
@@ -150,6 +145,17 @@ impl Journal {
             .map_err(|e| e.to_string())?;
         if !has_urgency {
             db.execute_batch("ALTER TABLE tasks ADD COLUMN \"urgency\" TEXT;")
+                .map_err(|e| e.to_string())?;
+        }
+        let has_project: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='projectId')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !has_project {
+            db.execute_batch("ALTER TABLE tasks ADD COLUMN \"projectId\" TEXT;")
                 .map_err(|e| e.to_string())?;
         }
         let has_ack: bool = db
@@ -218,48 +224,23 @@ impl Journal {
             "workflowId",
             "teamId",
             "status",
+            "projectId",
         ] {
             db.execute_batch(&format!(
-                "CREATE INDEX IF NOT EXISTS \"tasks_{field}\" ON tasks (\"{field}\");"
+                "CREATE INDEX IF NOT EXISTS \"tasks_{field}_created\" ON tasks (\"{field}\", {} DESC, id DESC); DROP INDEX IF EXISTS \"tasks_{field}\";",
+                crate::ledger::CREATED_OR_EMPTY
             ))
             .map_err(|e| e.to_string())?;
         }
         db.execute("UPDATE tasks SET status='interrupted', finishedAt=strftime('%Y-%m-%dT%H:%M:%fZ','now'), runtimeMs=NULL WHERE status IN ('queued','running')", []).map_err(|e| e.to_string())?;
-        let terminal: Vec<TerminalTask> = {
-            let mut stmt = db
-                .prepare("SELECT id, delegator, status, finishedAt, notify, urgency FROM tasks WHERE status IN ('completed','failed','timed_out','cancelled','interrupted')")
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                        r.get::<_, Option<String>>(5)?,
-                    ))
-                })
-                .map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?
-        };
-        for (id, delegator, status, finished_at, notify, urgency) in terminal {
-            if let Some(delegator) = delegator.filter(|d| !d.trim().is_empty()) {
-                insert_outcome(
-                    &db,
-                    &id,
-                    &delegator,
-                    &status,
-                    finished_at.as_deref(),
-                    notify.as_deref(),
-                    urgency.as_deref(),
-                )?;
-            }
-        }
+        db.execute(
+            "INSERT INTO task_outcomes (id, taskId, delegator, status, finishedAt, notify, urgency) SELECT 'task-outcome:' || id, id, delegator, status, finishedAt, notify, urgency FROM tasks WHERE status IN ('completed','failed','timed_out','cancelled','interrupted') AND trim(delegator) <> '' AND NOT EXISTS (SELECT 1 FROM task_outcomes o WHERE o.taskId = tasks.id) ORDER BY tasks.rowid",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
         let interrupted: Vec<(Value, String)> = {
             let mut stmt = db
-                .prepare("SELECT id, sessionId, workflowId, teamId, delegator FROM tasks WHERE status='interrupted'")
+                .prepare("SELECT id, sessionId, workflowId, teamId, delegator, projectId FROM tasks WHERE status='interrupted' ORDER BY rowid")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |r| {
@@ -272,6 +253,7 @@ impl Journal {
                             "sessionId": r.get::<_, Option<String>>(1)?,
                             "workflowId": r.get::<_, Option<String>>(2)?,
                             "teamId": r.get::<_, Option<String>>(3)?,
+                            "projectId": r.get::<_, Option<String>>(5)?,
                         }),
                         delegator.unwrap_or_default(),
                     ))
@@ -285,7 +267,7 @@ impl Journal {
                 crate::events::on_task(&task, &delegator);
             }
         }
-        if crate::release_schema::CURRENT_DATA_SCHEMA >= 2 {
+        if crate::release_schema::CURRENT_DATA_SCHEMA > crate::release_schema::DATA_SCHEMA {
             let has_generation: bool = db
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='schemaGeneration')",
@@ -298,13 +280,14 @@ impl Journal {
                     .map_err(|e| e.to_string())?;
             }
         }
-        let schema_path = dir.join("app-schema.json");
-        let schema_body = format!("{{\"schema\":{}}}\n", crate::release_schema::CURRENT_DATA_SCHEMA);
-        fs::write(&schema_path, schema_body).map_err(|e| e.to_string())?;
+        crate::release_schema::record_start(dir)?;
         Ok(Self {
             _lock: lock,
             db: Mutex::new(db),
         })
+    }
+    pub(crate) fn read<T>(&self, query: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, String> {
+        query(&self.db.lock().unwrap_or_else(|e| e.into_inner())).map_err(|e| e.to_string())
     }
     pub fn task_status(&self, task_id: &str) -> Result<Option<String>, String> {
         let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -391,7 +374,8 @@ impl Journal {
             .join(",");
         let sql = format!("INSERT INTO tasks ({columns}) VALUES ({}) ON CONFLICT(id) DO UPDATE SET {updates} WHERE tasks.status IN ('queued','running') AND NOT (tasks.status='running' AND excluded.status='queued')", vec!["?"; FIELDS.len()].join(","));
         let _ = status;
-        db.execute(&sql, params_from_iter(row.iter()))
+        db.prepare_cached(&sql)
+            .and_then(|mut stmt| stmt.execute(params_from_iter(row.iter())))
             .map_err(|e| e.to_string())?;
         let stored: Option<StoredTask> = db
             .query_row(
@@ -743,13 +727,30 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     fn dir() -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!(
+        let p = crate::testing::temp_dir().join(format!(
             "relay-journal-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(&p).unwrap();
         p
+    }
+    #[test]
+    fn a_long_history_costs_no_writes_at_the_next_start() {
+        let p = dir();
+        let finished = |n: usize| json!({"id": format!("task-{n}"), "status": "completed"});
+        let journal = Journal::open(&p).unwrap();
+        for n in 0..200 {
+            journal.record(&finished(n), "owner").unwrap();
+        }
+        drop(journal);
+        let file = p.join("executions.sqlite3");
+        let transactions = || u32::from_be_bytes(fs::read(&file).unwrap()[24..28].try_into().unwrap());
+        drop(Journal::open(&p).unwrap());
+        let before = transactions();
+        drop(Journal::open(&p).unwrap());
+        assert!(transactions() - before < 20, "{} writes", transactions() - before);
+        fs::remove_dir_all(p).unwrap();
     }
     #[test]
     fn lock_reopen_and_recover() {
@@ -1212,6 +1213,59 @@ mod tests {
                 .unwrap(),
             "interrupted"
         );
+        drop(db);
+        drop(j);
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    fn filtered_page_plan(db: &Connection, field: &str, cursor: Option<[&str; 2]>) -> String {
+        let mut args = vec!["value".to_string()];
+        let cursor = cursor.map(|c| c.map(String::from).to_vec());
+        let sql = crate::ledger::tasks_sql(vec![format!("\"{field}\" = ?")], &mut args, cursor, 50, false);
+        let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let steps = stmt
+            .query_map(rusqlite::params_from_iter(args.iter()), |r| r.get(3))
+            .unwrap();
+        steps.collect::<Result<Vec<String>, _>>().unwrap().join(" ")
+    }
+
+    #[test]
+    fn migrates_legacy_filter_indexes_to_composite_created_indexes() {
+        let p = dir();
+        {
+            let db = Connection::open(p.join("executions.sqlite3")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE tasks (id TEXT PRIMARY KEY, parentTaskId TEXT, rootTaskId TEXT, depth INTEGER, sessionId TEXT, agentId TEXT, workflowId TEXT, stepId TEXT, teamId TEXT, assignmentId TEXT, participantId TEXT, status TEXT, createdAt TEXT, startedAt TEXT, finishedAt TEXT, runtimeMs INTEGER, inputChars INTEGER, outputChars INTEGER, inputTokens INTEGER, outputTokens INTEGER);
+                 CREATE INDEX tasks_agentId ON tasks (\"agentId\");
+                 INSERT INTO tasks(id,agentId,status,createdAt) VALUES('t1','a1','completed','2026-01-01T00:00:01Z');
+                 INSERT INTO tasks(id,agentId,status,createdAt) VALUES('t2','a1','failed','2026-01-01T00:00:02Z');",
+            )
+            .unwrap();
+            let before_plan = filtered_page_plan(&db, "agentId", None);
+            assert!(before_plan.contains("TEMP B-TREE"), "expected temp b-tree before migration: {before_plan}");
+        }
+        let j = Journal::open(&p).unwrap();
+        let db = j.db.lock().unwrap();
+        for field in ["rootTaskId", "sessionId", "agentId", "workflowId", "teamId", "status", "projectId"] {
+            let index = format!("SEARCH tasks USING INDEX tasks_{field}_created");
+            assert_eq!(filtered_page_plan(&db, field, None), format!("{index} ({field}=?)"));
+            for created in ["", "2026-01-01T00:00:00Z"] {
+                assert_eq!(
+                    filtered_page_plan(&db, field, Some([created, "t1"])),
+                    format!("{index} ({field}=? AND <expr><?)")
+                );
+            }
+            let legacy: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?)",
+                    [format!("tasks_{field}")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!legacy, "legacy index tasks_{field} should be dropped");
+        }
+        let count: i64 = db.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2);
         drop(db);
         drop(j);
         fs::remove_dir_all(p).unwrap();

@@ -157,8 +157,15 @@ pub fn check_generation(db: &Connection, run: &str, generation: Option<i64>) -> 
 }
 
 /// Gate for new dispatch/assignment work: stale generation, owner
-/// cancellation, lead absence and expired parent authority all refuse.
-pub fn check_new_work(db: &Connection, run: &str, generation: Option<i64>, now: f64) -> Result<(), (u16, Value)> {
+/// cancellation and lead absence refuse, and expired parent authority
+/// refuses every request that does not carry the owner's answer.
+pub fn check_new_work(
+    db: &Connection,
+    run: &str,
+    generation: Option<i64>,
+    request: Option<&str>,
+    now: f64,
+) -> Result<(), (u16, Value)> {
     check_generation(db, run, generation)?;
     ensure(db).map_err(|_| err(500, "internal_error", "Lead state unavailable"))?;
     let status: Option<String> = db
@@ -178,14 +185,28 @@ pub fn check_new_work(db: &Connection, run: &str, generation: Option<i64>, now: 
         }
         _ => {}
     }
-    if parent_expired(db, run, now).unwrap_or(false) {
-        return Err(err(409, "time_limit", "Team run elapsed-time limit has been reached"));
+    check_time_limit(db, run, request, now)
+}
+
+pub fn check_time_limit(
+    db: &Connection,
+    run: &str,
+    request: Option<&str>,
+    now: f64,
+) -> Result<(), (u16, Value)> {
+    let unavailable = |_| err(500, "internal_error", "Team time limit unavailable");
+    if !parent_expired(db, run, now).map_err(unavailable)? {
+        return Ok(());
     }
-    Ok(())
+    let answers = crate::team_wake::answer_requests(db, run).map_err(|e| unavailable(e.to_string()))?;
+    if request.is_some_and(|request| answers.contains(request)) {
+        return Ok(());
+    }
+    Err(err(409, "time_limit", "Team run elapsed-time limit has been reached"))
 }
 
 pub fn check_dispatch_allowed(state: &Path, run: &str, body: &Value, now: f64) -> Result<(), (u16, Value)> {
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     if !path.exists() {
         return Ok(());
     }
@@ -197,7 +218,7 @@ pub fn check_dispatch_allowed(state: &Path, run: &str, body: &Value, now: f64) -
         },
     };
     let db = crate::team_db::open_write(path).map_err(|_| err(500, "internal_error", "Lead state unavailable"))?;
-    check_new_work(&db, run, generation, now)
+    check_new_work(&db, run, generation, body["requestId"].as_str(), now)
 }
 
 fn create_notice(
@@ -389,7 +410,7 @@ fn reconcile_run_tx(db: &Connection, run: &str, now: f64) -> Res<Value> {
 }
 
 fn open_write(state: &Path) -> Res<Connection> {
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     if !path.exists() {
         return Err("run_not_found".into());
     }
@@ -400,7 +421,7 @@ fn open_write(state: &Path) -> Res<Connection> {
 /// team_recovery::recover; E8 may also call reconcile_run_at after its own
 /// recovery pass). Idempotent across restarts.
 pub fn reconcile_at(state: &Path, now: f64) -> Res<Value> {
-    if !state.join("teams.sqlite3").exists() {
+    if !state.join(crate::stores::TEAMS).exists() {
         return Ok(json!({"runs":0}));
     }
     let db = open_write(state)?;
@@ -426,26 +447,6 @@ pub fn reconcile(state: &Path) -> Res<Value> {
 pub fn reconcile_run_at(state: &Path, run: &str, now: f64) -> Res<Value> {
     let db = open_write(state)?;
     reconcile_run_tx(&db, run, now)
-}
-
-pub fn record_stop_at(state: &Path, run: &str, attempt: &str, confirmed: bool, now: f64) -> Res<()> {
-    let db = open_write(state)?;
-    ensure(&db)?;
-    let assignment: Option<String> = db
-        .query_row("SELECT assignment_id FROM attempts WHERE id=? AND run_id=?", params![attempt, run], |r| r.get(0))
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let (state_name, flag) = if confirmed {
-        ("confirmed_stopped", 1)
-    } else {
-        ("unconfirmed", 0)
-    };
-    db.execute(
-        "INSERT INTO e9_remote_stops(attempt_id,run_id,assignment_id,state,confirmed,updated) VALUES(?,?,?,?,?,?) ON CONFLICT(attempt_id) DO UPDATE SET state=excluded.state,confirmed=excluded.confirmed,updated=excluded.updated",
-        params![attempt, run, assignment, state_name, flag, now],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 fn status_value(db: &Connection, run: &str) -> Res<Value> {
@@ -646,7 +647,7 @@ pub fn transition_at(state: &Path, run: &str, action: &str, body: &Value, actor:
     if code == 200 && action == "cancel" {
         // Owner cancellation is also an execution event: capture immediate
         // checkpoints (and opted-in final snapshots through the checkpoint hook).
-        let cancelled: Vec<(String, String)> = crate::team_db::open_read(state.join("teams.sqlite3"))
+        let cancelled: Vec<(String, String)> = crate::team_db::open_read(state.join(crate::stores::TEAMS))
             .ok()
             .and_then(|db| {
                 let mut stmt = db.prepare("SELECT id,assignment_id FROM attempts WHERE run_id=? AND status='cancelled' AND updated=?").ok()?;
@@ -709,7 +710,7 @@ mod tests {
     use rusqlite::Connection;
 
     fn fixture(limits: &str, created: f64) -> (std::path::PathBuf, Connection) {
-        let dir = std::env::temp_dir().join(format!("e9-lead-loss-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("e9-lead-loss-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let db = Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(include_str!("team_schema.sql")).unwrap();
@@ -867,19 +868,6 @@ mod tests {
         assert_eq!(flag2, 0); // default false
         let (c3, _) = crate::team_assign::assign("run", &json!({"participantId":"worker-c","assignment":"bad","independentCompletion":"yes"}), &dir);
         assert_eq!(c3, 400);
-        drop(db);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn confirmed_stop_updates_honest_reporting() {
-        let (dir, db) = fixture("{\"max_elapsed_seconds\":100000}", 0.0);
-        transition_at(&dir, "run", "cancel", &json!({}), "owner", true, 10.0);
-        record_stop_at(&dir, "run", "att-a1", true, 20.0).unwrap();
-        let (_, status) = status_at(&dir, "run");
-        let a1 = status["stops"].as_array().unwrap().iter().find(|s| s["attemptId"] == "att-a1").unwrap().clone();
-        assert_eq!(a1["stopConfirmed"], true);
-        assert_eq!(a1["state"], "confirmed_stopped");
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }

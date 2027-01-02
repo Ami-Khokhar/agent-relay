@@ -8,11 +8,17 @@
   var cfg = {
     slug: script.dataset ? script.dataset.slug : "",
     version: script.dataset ? Number(script.dataset.version) : 0,
-    parent: script.dataset ? script.dataset.parent || window.location.origin : ""
+    parent: script.dataset ? script.dataset.parent || "" : ""
   };
   var SLUG = cfg.slug || "";
   var VERSION = cfg.version || 0;
-  if (!SLUG || window.parent === window) return;
+  // `data-parent` may carry a trailing slash or a path; postMessage compares
+  // origins, so normalize once and fail closed when no parent is named.
+  const parentOrigin = (function () {
+    if (!cfg.parent) return "";
+    try { return new URL(cfg.parent).origin; } catch (error) { return ""; }
+  })();
+  if (!SLUG || !parentOrigin || window.parent === window) return;
 
   var LAYER_ID = "__artifacts_layer";
   var BAR_ID = "__artifacts_bar";
@@ -237,20 +243,20 @@
     return blob;
   }
 
-  // `data-parent` may carry a trailing slash or a path; postMessage compares
-  // origins, so normalize once and fail closed when no parent is named.
-  const parentOrigin = (function () {
-    if (!cfg.parent) return "";
-    try { return new URL(cfg.parent).origin; } catch (error) { return ""; }
-  })();
-
   function post(message) {
-    if (!parentOrigin) return;
     message.slug = SLUG;
     window.parent.postMessage(message, parentOrigin);
   }
 
-  function draw(comments) {
+  var shown = null;
+  function show(comments) {
+    if (JSON.stringify(comments) === JSON.stringify(shown)) return;
+    shown = comments;
+    draw();
+  }
+
+  function draw() {
+    var comments = shown || [];
     var host = layer();
     host.textContent = "";
     pinned = comments.length;
@@ -367,14 +373,14 @@
   window.addEventListener(
     "message",
     function (event) {
-      if (!parentOrigin || event.origin !== parentOrigin || event.source !== window.parent) return;
+      if (event.origin !== parentOrigin || event.source !== window.parent) return;
       var data = event.data || {};
       switch (data.type) {
         case "mode":
           setMode(data.on);
           break;
         case "comments":
-          draw(data.comments || []);
+          show(data.comments || []);
           break;
         case "focus":
           highlight(data.anchor || {});
@@ -386,6 +392,8 @@
     false
   );
 
+  window.addEventListener("load", draw);
+  window.addEventListener("resize", draw);
   document.addEventListener("click", onClick, true);
   bar();
   setBar();

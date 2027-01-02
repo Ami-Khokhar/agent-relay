@@ -1,4 +1,4 @@
-//! Read the private Python lab doorway without modifying its state.
+//! Read the private doorway state without modifying it.
 use clap::{Args, Subcommand};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
@@ -13,53 +13,77 @@ use std::{
 
 #[derive(Args)]
 pub(crate) struct Doorway {
-    #[arg(long)]
+    #[arg(long, help = "The doorway's state folder; without it, ~/.agent-relay/doorway")]
     state: Option<PathBuf>,
-    #[arg(long, default_value_t = 43124)]
+    #[arg(long, default_value_t = crate::development_build::port(43124), help = "Port of your relay")]
     relay_port: u16,
-    #[arg(long)]
+    #[arg(long, help = "Port of the doorway's inbox, for jobs that came from it")]
     inbox_port: Option<u16>,
     #[command(subcommand)]
     action: Action,
 }
 #[derive(Subcommand)]
 enum Action {
+    #[command(about = "List the jobs that wait for your yes")]
     Pending,
+    #[command(about = "Show one job and the digest that approve needs")]
     Inspect {
+        #[arg(help = "ID of the job")]
         job: String,
     },
+    #[command(about = "Start a job, exactly as you read it")]
     Approve {
+        #[arg(help = "ID of the job")]
         job: String,
+        #[arg(help = "The approvalDigest that inspect printed")]
         digest: String,
     },
+    #[command(about = "Refuse a job that waits")]
     Deny {
+        #[arg(help = "ID of the job")]
         job: String,
     },
+    #[command(about = "Read from the relay how far a job is")]
     Refresh {
+        #[arg(help = "ID of the job")]
         job: String,
     },
+    #[command(about = "Close a job whose start got no clear answer, without starting it again")]
     ResolveUnknown {
+        #[arg(help = "ID of the job")]
         job: String,
     },
+    #[command(about = "Make a key for a connected app; it is shown once")]
     KeyAdd {
+        #[arg(help = "Name for the key")]
         name: String,
+        #[arg(help = "What the app may ask for, by profile name")]
         profiles: Vec<String>,
     },
+    #[command(about = "Make a key stop working")]
     KeyRevoke {
+        #[arg(help = "Name of the key")]
         name: String,
     },
+    #[command(about = "Make the key that connects this computer to an inbox")]
     InitRunnerKey,
+    #[command(about = "Fetch new jobs from the inbox and tell it how the others are doing")]
     SyncOnce,
+    #[command(about = "Make a key for an app that connects to the inbox; it is shown once")]
     InboxKeyAdd {
+        #[arg(help = "Name for the key")]
         name: String,
+        #[arg(help = "What the app may ask for, by profile name")]
         profiles: Vec<String>,
     },
+    #[command(about = "Serve the inbox to connected apps, on this computer only")]
     ServeInbox {
-        #[arg(long, default_value_t = 43129)]
+        #[arg(long, default_value_t = 43129, help = "Port to serve on")]
         port: u16,
     },
+    #[command(about = "Serve the doorway to connected apps, on this computer only")]
     Serve {
-        #[arg(long, default_value_t = 43128)]
+        #[arg(long, default_value_t = 43128, help = "Port to serve on")]
         port: u16,
     },
 }
@@ -160,7 +184,7 @@ pub(crate) fn profiles(root: &Path) -> Result<Value, String> {
     }
     Ok(value)
 }
-// Python json.dumps(..., ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+// Stored approvals carry the hash of this text: ASCII, sorted keys and no spaces.
 pub(crate) fn fingerprint(value: &Value) -> Result<String, String> {
     let encoded = serde_json::to_string(value).map_err(|_| "cannot encode approval")?;
     let mut ascii = String::new();

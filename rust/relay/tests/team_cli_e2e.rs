@@ -1,11 +1,13 @@
 //! A dispatched shell worker without MCP uses the freshly built team CLI.
+mod ending;
+
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
     net::TcpListener,
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -76,15 +78,14 @@ fn read_json(path: PathBuf) -> Value {
 struct Relay {
     child: Child,
     root: PathBuf,
+    port: u16,
     url: String,
 }
 
 impl Drop for Relay {
     fn drop(&mut self) {
         let _ = fs::write(self.root.join("stop"), "");
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.root);
+        ending::end(&mut self.child, &self.root);
     }
 }
 
@@ -127,15 +128,27 @@ impl Relay {
             }
             agents.push(agent);
         }
-        let registry = root.join("agents.json");
-        fs::write(&registry, json!({"agents":agents}).to_string()).unwrap();
+        agents.push(json!({"id":"quick","type":"command","command":"/bin/echo","cwd":root,
+            "readOnly":{"args":["--read-only"]}}));
+        fs::write(root.join("agents.json"), json!({"agents":agents}).to_string()).unwrap();
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
+        let mut relay = Self {
+            child: Self::serve(&root, port),
+            root,
+            port,
+            url: format!("http://127.0.0.1:{port}"),
+        };
+        relay.wait_until_healthy();
+        relay
+    }
+
+    fn serve(root: &Path, port: u16) -> Child {
         let log = fs::File::create(root.join("server.log")).unwrap();
-        let child = Command::new(BIN)
+        Command::new(BIN)
             .arg("serve")
             .env_clear()
             .env(
@@ -144,7 +157,7 @@ impl Relay {
             )
             .env("HOME", root.join("home"))
             .env("XDG_STATE_HOME", root.join("xdg"))
-            .env("AGENT_RELAY_AGENTS_FILE", registry)
+            .env("AGENT_RELAY_AGENTS_FILE", root.join("agents.json"))
             .env("AGENT_RELAY_STATE_DIR", root.join("state"))
             .env("AGENT_RELAY_TOKEN", OWNER)
             .env("AGENT_RELAY_PORT", port.to_string())
@@ -152,28 +165,47 @@ impl Relay {
             .env("AGENT_RELAY_PREFERENCES_FILE", root.join("preferences.json"))
             .env("AGENT_RELAY_SYSCTL", "")
             .env("AGENT_RELAY_PMSET", "")
-            .current_dir(&root)
+            .current_dir(root)
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log))
             .spawn()
-            .unwrap();
-        let mut relay = Self {
-            child,
-            root,
-            url: format!("http://127.0.0.1:{port}"),
-        };
+            .unwrap()
+    }
+
+    fn wait_until_healthy(&mut self) {
         wait_for(
             || {
                 assert!(
-                    relay.child.try_wait().unwrap().is_none(),
+                    self.child.try_wait().unwrap().is_none(),
                     "relay exited: {}",
-                    fs::read_to_string(relay.root.join("server.log")).unwrap_or_default()
+                    fs::read_to_string(self.root.join("server.log")).unwrap_or_default()
                 );
-                ureq::get(&format!("{}/healthz", relay.url)).call().is_ok()
+                ureq::get(&format!("{}/healthz", self.url)).call().is_ok()
             },
             "relay startup",
         );
-        relay
+    }
+
+    fn restart(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        self.child = Self::serve(&self.root, self.port);
+        self.wait_until_healthy();
+    }
+
+    fn teams_db(&self) -> rusqlite::Connection {
+        let db = rusqlite::Connection::open(self.root.join("state/teams.sqlite3")).unwrap();
+        db.busy_timeout(Duration::from_secs(10)).unwrap();
+        db
+    }
+
+    fn a_day_passes(&self, team: &str) {
+        self.teams_db()
+            .execute_batch(&format!(
+                "UPDATE runs SET created=created-86400,window_started=window_started-86400 WHERE id='{team}';
+                 UPDATE events SET created=created-86400 WHERE run_id='{team}';"
+            ))
+            .unwrap();
     }
 
     fn api(&self, method: &str, path: &str, token: &str, body: Option<Value>) -> (u16, Value) {
@@ -242,6 +274,70 @@ impl Relay {
         );
         self.ready(worker);
         result["attempt"]["task_id"].as_str().unwrap().to_owned()
+    }
+
+    fn finished_team(&self, objective_worker: &str) -> (String, String) {
+        let (team, assignment) = self.create_team(objective_worker);
+        self.ok(
+            "POST",
+            &format!("/v1/teams/{team}/dispatch"),
+            Some(json!({"assignmentId":assignment,"requestId":"dispatch"})),
+        );
+        self.completed_attempts(&team, 1);
+        (team, assignment)
+    }
+
+    fn attempts(&self, team: &str) -> Vec<Value> {
+        self.view(team)["attempts"].as_array().unwrap().clone()
+    }
+
+    fn completed_attempts(&self, team: &str, count: usize) -> Vec<Value> {
+        wait_for(
+            || {
+                let attempts = self.attempts(team);
+                attempts.len() >= count && attempts.iter().all(|a| a["status"] == "completed")
+            },
+            &format!("{count} completed attempts"),
+        );
+        let attempts = self.attempts(team);
+        assert_eq!(attempts.len(), count, "{attempts:?}");
+        attempts
+    }
+
+    fn unread(&self, team: &str, token: &str) -> Vec<Value> {
+        let path = format!("/v1/teams/{team}/inbox?unreadOnly=true");
+        let (status, inbox) = self.api("GET", &path, token, None);
+        assert_eq!(status, 200, "{inbox}");
+        inbox["events"].as_array().unwrap().clone()
+    }
+
+    fn credential(&self, team: &str, participant: &str) -> String {
+        self.ok(
+            "POST",
+            &format!("/v1/teams/{team}/credentials"),
+            Some(json!({"participantId":participant})),
+        )["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn ask(&self, team: &str, token: &str, recipient: &str, question: &str) -> String {
+        let assignment = self.view(team)["assignments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["participant_id"] != recipient)
+            .unwrap()["id"]
+            .clone();
+        let (status, asked) = self.api(
+            "POST",
+            &format!("/v1/teams/{team}/messages"),
+            token,
+            Some(json!({"recipientId":recipient,"body":question,"kind":"question","assignmentId":assignment})),
+        );
+        assert_eq!(status, 200, "{asked}");
+        event(&self.view(team), question)["id"].as_str().unwrap().to_owned()
     }
 
     fn ready(&self, worker: &str) -> Value {
@@ -331,6 +427,221 @@ fn event<'a>(team: &'a Value, body: &str) -> &'a Value {
         .iter()
         .find(|e| e["body"] == body)
         .unwrap_or_else(|| panic!("event not found: {body}"))
+}
+
+fn two_wake_rounds() {
+    std::thread::sleep(Duration::from_secs(5));
+}
+
+const EXACT: &str = "\n  Linux only:\n\t- naïve ✓  \n\n";
+
+#[test]
+fn an_answer_reaches_the_inbox_of_the_lead_that_asked_in_its_exact_words() {
+    let relay = Relay::start();
+    let (team, _) = relay.create_team("quick");
+    let questions = format!("/v1/teams/{team}/questions");
+    relay.ok("POST", &questions, Some(json!({"question":"Which platform?"})));
+    let question = event(&relay.view(&team), "Which platform?")["id"].clone();
+    let answer = format!("{questions}/{}", question.as_str().unwrap());
+    assert_eq!(relay.api("POST", &answer, OWNER, Some(json!({"answer":" \n"}))).0, 400);
+    relay.ok("POST", &answer, Some(json!({"answer":EXACT})));
+
+    let (status, repeated) = relay.api("POST", &answer, OWNER, Some(json!({"answer":EXACT})));
+    assert_eq!((status, &repeated["error"]), (409, &json!("question_resolved")));
+    let unread = relay.unread(&team, OWNER);
+    assert_eq!(unread.len(), 1, "{unread:?}");
+    assert_eq!(unread[0]["kind"], "user_answer");
+    assert_eq!(unread[0]["body"], EXACT);
+    assert_eq!(unread[0]["thread_id"], question);
+    let worker = relay.credential(&team, "worker");
+    let (_, shared) = relay.api("GET", &format!("/v1/teams/{team}"), &worker, None);
+    assert_eq!(event(&shared["team"], EXACT)["kind"], "user_answer");
+}
+
+#[test]
+fn only_an_answer_passes_the_time_limit_and_the_close() {
+    let relay = Relay::start();
+    let (team, assignment) = relay.create_team("quick");
+    let base = format!("/v1/teams/{team}");
+    for question in ["Which platform?", "Which version?"] {
+        relay.ok("POST", &format!("{base}/questions"), Some(json!({"question":question})));
+    }
+    let question = event(&relay.view(&team), "Which platform?")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let worker = relay.credential(&team, "worker");
+    let request = relay.ask(&team, &worker, "lead", "Is this enough?");
+    relay.a_day_passes(&team);
+    relay.ok(
+        "POST",
+        &format!("{base}/questions/{question}"),
+        Some(json!({"answer":"Linux"})),
+    );
+    assert_eq!(relay.unread(&team, OWNER).last().unwrap()["body"], "Linux");
+
+    for (action, body) in [
+        ("messages", json!({"recipientId":"worker","body":"One more thing"})),
+        ("messages", json!({"recipientId":"worker","body":"More","replyTo":request,"kind":"request"})),
+        ("messages", json!({"recipientId":"worker","body":"More","replyTo":request,"requestKind":"question"})),
+        ("assignments", json!({"participantId":"peer","assignment":"More","purpose":"research"})),
+        ("dispatch", json!({"assignmentId":assignment,"requestId":"late"})),
+        ("questions", json!({"question":"Another one?"})),
+        ("summary", json!({"summary":"Late"})),
+    ] {
+        let (status, refused) =
+            relay.api("POST", &format!("{base}/{action}"), OWNER, Some(body));
+        assert_eq!((status, &refused["error"]), (409, &json!("time_limit")), "{action}");
+    }
+
+    let open = event(&relay.view(&team), "Which version?")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let answer = format!("{base}/questions/{open}");
+    relay.ok("POST", &format!("{base}/close"), Some(json!({})));
+    relay.ok("POST", &answer, Some(json!({"answer":"2"})));
+    assert_eq!(relay.unread(&team, OWNER).last().unwrap()["body"], "2");
+}
+
+#[test]
+fn a_late_answer_starts_the_idle_asker_once() {
+    let mut relay = Relay::start();
+    let (team, assignment) = relay.finished_team("quick");
+    let worker = relay.credential(&team, "worker");
+    let question = relay.ask(&team, &worker, "lead", "Which version?");
+    let claimed = relay.ok("POST", "/v1/inbox/claim", Some(json!({"recipient":"lead"})));
+    let receipt = claimed["items"][0]["receipt"].clone();
+    let questions = format!("/v1/teams/{team}/questions");
+    relay.ok("POST", &questions, Some(json!({"question":"The worker needs a version"})));
+    let for_owner = event(&relay.view(&team), "The worker needs a version")["id"].clone();
+
+    relay.a_day_passes(&team);
+    relay
+        .teams_db()
+        .execute_batch(&format!(
+            "INSERT INTO events(id,run_id,kind,actor,recipient,body,created) VALUES('new work','{team}','message','lead','worker','One more thing',unixepoch());
+             INSERT INTO deliveries(event_id,recipient) VALUES('new work','worker');"
+        ))
+        .unwrap();
+    let messages = format!("/v1/teams/{team}/messages");
+    let late = json!({"recipientId":"lead","body":"Anyone?","assignmentId":assignment});
+    let (status, refused) = relay.api("POST", &messages, &worker, Some(late));
+    assert_eq!((status, &refused["error"]), (409, &json!("time_limit")));
+
+    relay.ok(
+        "POST",
+        &format!("{questions}/{}", for_owner.as_str().unwrap()),
+        Some(json!({"answer":"Version 2"})),
+    );
+    relay.ok(
+        "POST",
+        &messages,
+        Some(json!({"recipientId":"worker","replyTo":question,"body":EXACT})),
+    );
+    let woken = relay.completed_attempts(&team, 2);
+    let words = json!(EXACT).to_string();
+    assert!(woken[1]["prompt"].as_str().unwrap().contains(&words), "{woken:?}");
+    let unread = relay.unread(&team, &worker);
+    assert_eq!(unread.iter().filter(|e| e["body"] == EXACT).count(), 1, "{unread:?}");
+    let for_lead = relay.unread(&team, OWNER);
+    assert_eq!(for_lead.len(), 1, "{for_lead:?}");
+    assert_eq!(for_lead[0]["body"], "Version 2");
+    relay.ok(
+        "POST",
+        "/v1/inbox/ack",
+        Some(json!({"recipient":"lead","surface":"team","sourceId":team,"id":question,"receipt":receipt})),
+    );
+
+    relay.restart();
+    two_wake_rounds();
+    relay.completed_attempts(&team, 2);
+}
+
+#[test]
+fn an_answer_from_before_the_time_limit_starts_nobody_after_it() {
+    let mut relay = Relay::start();
+    let (team, assignment) = relay.create_team("shell");
+    let task = relay.dispatch(&team, &assignment, "shell");
+    let worker = relay.context("shell")["AGENT_RELAY_TEAM_TOKEN"].clone();
+    let question = relay.ask(&team, &worker, "lead", "Which version?");
+    relay.ok(
+        "POST",
+        &format!("/v1/teams/{team}/messages"),
+        Some(json!({"recipientId":"worker","replyTo":question,"body":"Version 2"})),
+    );
+    relay.a_day_passes(&team);
+    relay.finish("shell", &task);
+    relay.restart();
+    two_wake_rounds();
+    relay.completed_attempts(&team, 1);
+    assert_eq!(relay.unread(&team, &relay.credential(&team, "worker"))[1]["body"], "Version 2");
+}
+
+#[test]
+fn a_blocker_and_a_review_request_each_start_an_idle_teammate_once() {
+    let relay = Relay::start();
+    let (team, _) = relay.finished_team("quick");
+    for (index, kind) in ["blocker", "review_request"].into_iter().enumerate() {
+        let sent = relay.ok(
+            "POST",
+            &format!("/v1/teams/{team}/messages"),
+            Some(json!({"recipientId":"worker","body":kind,"kind":kind})),
+        );
+        let woken = sent["wake"].as_array().unwrap().iter().filter(|w| w["status"] == "dispatched");
+        assert_eq!(woken.count(), 1, "{kind}: {}", sent["wake"]);
+        relay.completed_attempts(&team, index + 2);
+    }
+    two_wake_rounds();
+    relay.completed_attempts(&team, 3);
+}
+
+#[test]
+fn a_message_the_worker_replied_to_or_acknowledged_starts_no_second_run() {
+    let relay = Relay::start();
+    for (worker, command) in [("shell", "reply"), ("stdio", "ack")] {
+        let (team, assignment) = relay.create_team(worker);
+        let task = relay.dispatch(&team, &assignment, worker);
+        relay.ok(
+            "POST",
+            &format!("/v1/teams/{team}/messages"),
+            Some(json!({"recipientId":"worker","body":"Which version?","kind":"question"})),
+        );
+        let id = event(&relay.view(&team), "Which version?")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut args = vec!["team", command, &id];
+        if command == "reply" {
+            args.push("Version 2");
+        }
+        relay.success(worker, &args);
+        relay.finish(worker, &task);
+        two_wake_rounds();
+        assert_eq!(relay.attempts(&team).len(), 1, "{command}");
+    }
+}
+
+#[test]
+fn a_question_that_the_lead_answered_for_a_busy_teammate_starts_no_run_for_it() {
+    let relay = Relay::start();
+    let (team, assignment) = relay.create_team("shell");
+    relay.ok(
+        "POST",
+        &format!("/v1/teams/{team}/assignments"),
+        Some(json!({"participantId":"peer","assignment":"Review the project","purpose":"research"})),
+    );
+    let task = relay.dispatch(&team, &assignment, "shell");
+    let peer = relay.credential(&team, "peer");
+    let question = relay.ask(&team, &peer, "worker", "Which version?");
+    relay.ok(
+        "POST",
+        &format!("/v1/teams/{team}/messages"),
+        Some(json!({"recipientId":"peer","replyTo":question,"body":"Version 2"})),
+    );
+    relay.finish("shell", &task);
+    two_wake_rounds();
+    relay.completed_attempts(&team, 1);
 }
 
 #[test]
@@ -521,6 +832,7 @@ fn team_cli_fails_closed_without_owner_fallback() {
         vec!["team", "inbox"],
         vec!["team", "send", "lead", "Unauthorized message"],
         vec!["team", "reply", &request, "Unauthorized reply"],
+        vec!["team", "ack", &request],
     ];
     let owner_env = json!({
         "AGENT_RELAY_TOKEN":OWNER,
@@ -573,6 +885,7 @@ fn team_cli_fails_closed_without_owner_fallback() {
         vec!["team", "status", "--token", token.as_str()],
         vec!["team", "inbox", "lead"],
         vec!["team", "reply", other_request.as_str(), "Cross-team reply"],
+        vec!["team", "ack", other_request.as_str()],
         vec!["team", "send", "outsider", "Unknown recipient"],
         vec!["inbox", "peek", "--as", "lead", "--json"],
     ] {

@@ -1,38 +1,23 @@
 """Native doorway MCP over actual disposable loopback sockets."""
 import http.client
 import json
-import os
-from pathlib import Path
 import socket
-import subprocess
 import tempfile
 import time
 import unittest
-from doorway_dispatch import BINARY, door
+
+from helper import Doorway, free_port
 
 
 class DoorwayMcp(unittest.TestCase):
     def test_scoped_mcp_and_http_guards(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            profiles = {'safe': {'agentId': 'echo', 'cwd': tmp, 'input': 'private input'}}
-            path = root / 'lab-profiles.json'
-            path.write_text(json.dumps(profiles))
-            path.chmod(0o600)
-            db = door.connect(root / 'lab.sqlite3')
-            (root / 'lab.sqlite3').chmod(0o600)
-            token = door.issue(db, 'sample', ['safe'], profiles)
-            with socket.socket() as sock:
-                sock.bind(('127.0.0.1', 0))
-                port = sock.getsockname()[1]
-            env = os.environ.copy()
-            for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID'):
-                env.pop(key, None)
-            worker = subprocess.run([str(BINARY), 'doorway', '--state', tmp, 'serve', '--port', str(port)],
-                                    env=dict(env, AGENT_RELAY_WORKER_TOKEN='worker'), capture_output=True)
+            doorway = Doorway(tmp, {'safe': {'agentId': 'echo', 'cwd': tmp, 'input': 'private input'}})
+            token, principal = doorway.add_key('key-add', 'sample', 'safe')
+            worker = doorway.run('serve', '--port', free_port(), AGENT_RELAY_WORKER_TOKEN='worker')
             self.assertNotEqual(worker.returncode, 0)
-            proc = subprocess.Popen([str(BINARY), 'doorway', '--state', tmp, 'serve', '--port', str(port)],
-                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            service = doorway.serve('serve')
+            port = service.port
             def send(payload, headers=None, method='POST', path='/mcp'):
                 conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
                 data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
@@ -46,14 +31,7 @@ class DoorwayMcp(unittest.TestCase):
             def rpc(method, params=None):
                 return send({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params or {}})
             try:
-                for _ in range(100):
-                    try:
-                        code, init = rpc('initialize', {'protocolVersion': '2025-06-18'})
-                        break
-                    except OSError:
-                        time.sleep(0.02)
-                else:
-                    self.fail('doorway server did not start')
+                code, init = rpc('initialize', {'protocolVersion': '2025-06-18'})
                 self.assertEqual(code, 200)
                 self.assertEqual(init['result']['protocolVersion'], '2025-06-18')
                 self.assertEqual(send({'jsonrpc': '2.0', 'method': 'notifications/initialized'})[0], 202)
@@ -91,14 +69,15 @@ class DoorwayMcp(unittest.TestCase):
                 self.assertEqual(json.loads(status['result']['content'][0]['text']), job)
                 self.assertNotIn(tmp, json.dumps(status))
                 self.assertNotIn('private input', json.dumps(status))
-                self.assertEqual(db.execute('SELECT count(*) FROM jobs').fetchone()[0], 1)
-                principal = token.split('.')[0].removeprefix('relay_')
-                db.execute('UPDATE keys SET window=?,count=30 WHERE id=?', (int(time.time()) // 60, principal))
+                self.assertEqual(doorway.read('SELECT count(*) FROM jobs')[0], 1)
+                doorway.read('UPDATE keys SET window=?,count=30 WHERE id=?', int(time.time()) // 60, principal)
                 self.assertEqual(rpc('tools/list')[0], 429)
-                db.execute('UPDATE keys SET count=0 WHERE id=?', (principal,))
-                door.revoke(db, 'sample')
+                doorway.read('UPDATE keys SET count=0 WHERE id=?', principal)
+                self.assertEqual(doorway.run('key-revoke', 'sample').returncode, 0)
                 self.assertEqual(rpc('tools/list')[0], 401)
             finally:
-                proc.terminate()
-                proc.communicate(timeout=5)
-                db.close()
+                service.stop()
+
+
+if __name__ == '__main__':
+    unittest.main()

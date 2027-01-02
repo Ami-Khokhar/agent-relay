@@ -24,7 +24,7 @@ pub(crate) fn resume_expected(
     let Some(assignment) = body.get("assignmentId").and_then(Value::as_str) else {
         return (400, json!({"error":"invalid_request"}));
     };
-    let db = match crate::team_db::open_read(state.join("teams.sqlite3")) {
+    let db = match crate::team_db::open_read(state.join(crate::stores::TEAMS)) {
         Ok(db) => db,
         Err(_) => return (404, json!({"error":"run_not_found"})),
     };
@@ -179,7 +179,7 @@ mod tests {
 
     #[test]
     fn resume_refuses_a_prior_attempt_that_is_no_longer_the_latest() {
-        let dir = std::env::temp_dir().join(format!("team-resume-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("team-resume-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(include_str!("team_schema.sql")).unwrap();
@@ -210,7 +210,7 @@ mod tests {
     }
 
     fn offered_editing_fixture() -> (std::path::PathBuf, rusqlite::Connection) {
-        let dir = std::env::temp_dir().join(format!("team-resume895-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("team-resume895-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(include_str!("team_schema.sql")).unwrap();

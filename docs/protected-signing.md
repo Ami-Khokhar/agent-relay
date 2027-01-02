@@ -12,9 +12,8 @@ Build the native package for the intended host with `scripts/package-native.sh`.
 Prepare `agent-relay-manifest.json` with the approved tag, commit and the final
 native file inventory under `native/<os>-<arch>/` (using `arm64` for the
 manifest and archive on ARM; the metadata platform uses `aarch64`). The
-inventory must include both binaries, LICENSE, README.txt,
-install-native-service.sh and SHA256SUMS, with their actual modes and SHA-256
-hashes. Package files must be owner-readable and executables owner-executable;
+inventory must include both binaries, LICENSE, README.txt and SHA256SUMS, with
+their actual modes and SHA-256 hashes. Package files must be owner-readable and executables owner-executable;
 private modes such as 0600 and 0700 are accepted. Ensure the build and source revision were independently reviewed: file
 hashes do not prove build provenance or the architecture of a binary.
 

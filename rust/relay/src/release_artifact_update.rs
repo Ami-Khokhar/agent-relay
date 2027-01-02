@@ -88,11 +88,8 @@ pub(crate) fn finish(
             .as_str()
             .ok_or("invalid service kind")?;
         let service = crate::release_artifact_service::inspect(home, &installed, kind)?;
-        let prior_revision = if service.is_some() {
-            crate::release_artifact_service::prior_revision()
-        } else {
-            None
-        };
+        let prior_revision = service.as_ref().and_then(|s| crate::release_artifact_service::prior_revision(s.port));
+        let service = service.map(|s| s.receipt());
         record = json!({"priorRevision":prior_revision, "transactionId":id, "bindingDigest":binding["bindingDigest"], "prior":prior, "target":target, "service":service, "phase":"updating"});
         save(&record_path, &record)?;
     }
@@ -113,7 +110,8 @@ pub(crate) fn finish(
         .as_str()
         .ok_or("invalid service kind")?;
     let observed = crate::release_artifact_service::inspect(home, &installed, kind)?;
-    if serde_json::to_value(observed).map_err(|_| "invalid artifact service receipt")? != service {
+    let port = observed.as_ref().map_or(0, |s| s.port);
+    if json!(observed.map(|s| s.receipt())) != service {
         return Err(
             "artifact service definition changed; retry recovery after restoring it".into(),
         );
@@ -173,8 +171,9 @@ pub(crate) fn finish(
             Ok(())
         } else {
             crate::release_artifact_service::restart(home, &installed, &service).and_then(|_| {
-                crate::release_artifact_service::healthy(
-                    binding["targetCommit"].as_str().unwrap_or(""),
+                crate::release_artifact_service::wait_health(
+                    port,
+                    crate::release_artifact_service::runs(binding["targetCommit"].as_str().unwrap_or(""), binding["identity"]["source"].as_str()),
                     Duration::from_secs(10),
                 )
             })
@@ -189,7 +188,7 @@ pub(crate) fn finish(
         save(&record_path, &record)?;
     }
     let observed = crate::release_artifact_service::inspect(home, &installed, kind)?;
-    if serde_json::to_value(observed).map_err(|_| "invalid artifact service receipt")? != service {
+    if json!(observed.map(|s| s.receipt())) != service {
         return Err(
             "artifact service definition changed; retry recovery after restoring it".into(),
         );
@@ -209,7 +208,8 @@ pub(crate) fn finish(
             format!("artifactd restored but service restart failed: {e}; retry recovery")
         })?;
         crate::release_artifact_service::wait_health(
-            record["priorRevision"].as_str(),
+            port,
+            |seen| record["priorRevision"].as_str().is_none_or(|prior| seen == Some(prior)),
             Duration::from_secs(10),
         )
         .map_err(|e| format!("artifactd restored but service unhealthy: {e}; retry recovery"))?;

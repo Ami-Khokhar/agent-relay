@@ -12,6 +12,7 @@ use std::{
 };
 
 pub(crate) const LIMIT: usize = 1024 * 1024;
+const LAST_WORDS: usize = 4096;
 fn failed(s: &str) -> Value {
     json!({"status":"failed","output":"","error":s})
 }
@@ -177,12 +178,9 @@ pub(crate) fn composed_input(role: Option<&Value>, input: &str) -> String {
         r["instructions"].as_str().unwrap_or("")
     )
 }
-pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool) -> Value {
-    run_observed(agent, task, worker_token, cancel, |_| {})
-}
 
-/// Same as [`run`], but reports the spawned adapter child PID immediately after
-/// `cmd.spawn()` and before any I/O. HTTP and early-refusal paths never call it.
+/// Reports the spawned adapter child PID immediately after `cmd.spawn()` and before any I/O.
+/// HTTP and early-refusal paths never call it.
 pub fn run_observed<F: FnOnce(u32)>(
     agent: &Value,
     task: &Value,
@@ -270,7 +268,7 @@ pub fn run_observed<F: FnOnce(u32)>(
             return json!({"status":"cancelled","output":""});
         }
         if Instant::now() >= deadline {
-            return json!({"status":"timed_out","output":"","error":format!("Agent exceeded {timeout_ms} ms")});
+            return json!({"status":"timed_out","output":"","error":overrun(timeout_ms, &[])});
         }
         cmd = match wrapped {
             Ok(wrapped) => wrapped,
@@ -340,12 +338,10 @@ pub fn run_observed<F: FnOnce(u32)>(
     if let Some(cwd) = task["cwd"].as_str().or_else(|| agent["cwd"].as_str()) {
         cmd.current_dir(cwd);
     }
-    if !worker_token.is_empty() && task["teamId"].is_string() {
-        cmd = match team_worker_path(cmd) {
-            Ok(cmd) => cmd,
-            Err(error) => return failed(&error),
-        };
-    }
+    cmd = match with_relay_command(cmd) {
+        Ok(cmd) => cmd,
+        Err(error) => return failed(&error),
+    };
     cmd.stdin(if kind == "stdio" {
         Stdio::piped()
     } else {
@@ -370,6 +366,7 @@ pub fn run_observed<F: FnOnce(u32)>(
         Ok(x) => x,
         Err(e) => return failed(&format!("Could not start adapter: {e}")),
     };
+    let started = Instant::now();
     on_spawn(child.id());
     if let Some(mut stdin) = child.stdin.take() {
         let mut req = json!({"protocolVersion":"relay.adapter/v1","task":{"id":task["id"],"sessionId":task["sessionId"],"input":input,"timeoutMs":task["timeoutMs"]}});
@@ -386,7 +383,7 @@ pub fn run_observed<F: FnOnce(u32)>(
     // Readers append to a shared buffer: a descendant outside the group can hold a
     // pipe open past the grace below, and what was already read must still be returned.
     let pump = |mut pipe: Box<dyn Read + Send>, budget: Arc<Mutex<(usize, bool)>>| {
-        let out = Arc::new(Mutex::new(Vec::new()));
+        let out = Arc::new(Mutex::new((Vec::new(), Vec::new())));
         let sink = out.clone();
         let reader = thread::spawn(move || {
             let mut buf = [0u8; 8192];
@@ -396,7 +393,10 @@ pub fn run_observed<F: FnOnce(u32)>(
                 }
                 let mut used = budget.lock().unwrap();
                 let take = n.min(LIMIT.saturating_sub(used.0));
-                sink.lock().unwrap().extend_from_slice(&buf[..take]);
+                let (kept, last) = &mut *sink.lock().unwrap();
+                kept.extend_from_slice(&buf[..take]);
+                last.extend_from_slice(&buf[..n]);
+                last.drain(..last.len().saturating_sub(LAST_WORDS));
                 used.0 += take;
                 used.1 |= take < n;
             }
@@ -416,24 +416,31 @@ pub fn run_observed<F: FnOnce(u32)>(
             let _ = child.wait();
             break None;
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(pause_in_proportion_to(started.elapsed()));
     };
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
     let wait_until = Instant::now() + Duration::from_millis(250);
     while (!out_reader.is_finished() || !err_reader.is_finished()) && Instant::now() < wait_until {
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(1));
     }
-    let stdout = String::from_utf8_lossy(&out.lock().unwrap())
-        .trim()
-        .to_string();
-    let stderr = String::from_utf8_lossy(&err.lock().unwrap())
-        .trim()
-        .to_string();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+    let (stdout, last_stdout) = {
+        let out = out.lock().unwrap();
+        (text(&out.0), text(&out.1))
+    };
+    let (stderr, last_stderr) = {
+        let err = err.lock().unwrap();
+        (text(&err.0), text(&err.1))
+    };
     let truncated = budget.lock().unwrap().1;
     let Some(status) = status else {
-        return json!({"status":if cancel.load(Ordering::SeqCst) {"cancelled"} else {"timed_out"},"output":stdout,"error":"Adapter stopped"});
+        if cancel.load(Ordering::SeqCst) {
+            return json!({"status":"cancelled","output":stdout,"error":"Adapter stopped"});
+        }
+        let error = overrun(timeout_ms, &[last_stdout, last_stderr]);
+        return json!({"status":"timed_out","output":stdout,"error":error,"outputTruncated":truncated});
     };
     if !status.success() {
         return json!({"status":"failed","output":stdout,"error":if stderr.is_empty() { format!("Adapter exited with {status}") } else { stderr }});
@@ -450,9 +457,19 @@ pub fn run_observed<F: FnOnce(u32)>(
     }
 }
 
-fn team_worker_path(mut cmd: Command) -> Result<Command, String> {
+pub(crate) fn overrun(timeout_ms: u64, last_words: &[String]) -> String {
+    let mut error = vec![format!("Agent exceeded {timeout_ms} ms")];
+    error.extend(last_words.iter().filter(|words| !words.is_empty()).cloned());
+    error.join("\n")
+}
+
+fn pause_in_proportion_to(runtime: Duration) -> Duration {
+    (runtime / 10).clamp(Duration::from_millis(1), Duration::from_millis(20))
+}
+
+fn with_relay_command(mut cmd: Command) -> Result<Command, String> {
     let executable = std::env::current_exe()
-        .map_err(|_| "cannot locate the Relay executable for the team worker".to_owned())?;
+        .map_err(|_| "cannot locate the Relay executable for the worker".to_owned())?;
     // Cargo unit tests run adapter code from a differently named test binary.
     if executable.file_name() != Some(std::ffi::OsStr::new("agent-relay")) {
         return Ok(cmd);
@@ -470,7 +487,7 @@ fn team_worker_path(mut cmd: Command) -> Result<Command, String> {
         None => paths.extend([std::path::PathBuf::from("/usr/bin"), "/bin".into()]),
     }
     let path = std::env::join_paths(paths)
-        .map_err(|_| "cannot add the Relay executable to the team worker PATH".to_owned())?;
+        .map_err(|_| "cannot add the Relay executable to the PATH of the worker".to_owned())?;
     cmd.env("PATH", path);
     Ok(cmd)
 }
@@ -478,6 +495,9 @@ fn team_worker_path(mut cmd: Command) -> Result<Command, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool) -> Value {
+        run_observed(agent, task, worker_token, cancel, |_| {})
+    }
     #[test]
     fn command_runs_and_strips_credentials() {
         let agent = json!({"type":"command","command":"/bin/sh","args":["-c","printf '%s' \"${AGENT_RELAY_TOKEN-unset}\""] ,"env":{"AGENT_RELAY_TOKEN":"secret"}});
@@ -493,6 +513,7 @@ mod tests {
     #[test]
     fn timeout_kills_process() {
         let agent = json!({"type":"command","command":"/bin/sleep"});
+        let started = Instant::now();
         let result = run(
             &agent,
             &json!({"input":"3", "timeoutMs":30}),
@@ -500,6 +521,21 @@ mod tests {
             &AtomicBool::new(false),
         );
         assert_eq!(result["status"], "timed_out");
+        assert!(started.elapsed() < Duration::from_secs(2), "the process ended by itself");
+    }
+    #[test]
+    fn a_short_task_is_noticed_soon_after_it_ends() {
+        let agent = json!({"type":"command","command":"/bin/sleep"});
+        let task = json!({"input":"0.005", "timeoutMs":10000});
+        let fastest = (0..20)
+            .map(|_| {
+                let started = Instant::now();
+                assert_eq!(run(&agent, &task, "", &AtomicBool::new(false))["status"], "completed");
+                started.elapsed()
+            })
+            .min()
+            .unwrap();
+        assert!(fastest < Duration::from_millis(20), "the fastest of 20 runs took {fastest:?}");
     }
     #[test]
     fn output_survives_a_descendant_that_keeps_the_pipes_open() {
@@ -549,11 +585,6 @@ POSIX::setsid(); close W; sleep 2"#;
         );
         assert_eq!(result["status"], "failed");
     }
-}
-
-#[cfg(test)]
-mod extra_tests {
-    use super::*;
     #[test]
     fn rejects_option_input_and_bad_usage() {
         let result = run(

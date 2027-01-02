@@ -24,7 +24,6 @@ import platform
 import pty
 import re
 import select
-import socket
 import subprocess
 import sys
 import tarfile
@@ -32,16 +31,12 @@ import tempfile
 import time
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from doorway_dispatch import BINARY, door  # noqa: E402
+from helper import BINARY, ROOT, TARGET, VERSION, Doorway, Relay, free_port
 
-ROOT = Path(__file__).resolve().parents[3]
-EXAMPLE = ROOT / 'rust/relay/target/debug/examples/release_metadata_fixture'
+EXAMPLE = TARGET / 'debug/examples/release_metadata_fixture'
 SEED = '07' * 32
 T0 = calendar.timegm((2026, 12, 24, 12, 0, 0, 0, 0, 0))
 DAY = 86400
-# What Python, the console and MCP report; the crate version differs.
-INSTALLED = re.search(r'^version = "([^"]+)"', (ROOT / 'pyproject.toml').read_text(), re.M).group(1)
 
 
 def read_pty(master, timeout=0.2):
@@ -96,6 +91,8 @@ class ReleaseUpdates(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.stop_console)
         self.root = Path(self.tmp.name).resolve()
         self.home = self.root / 'home'
         self.state_home = self.root / 'state-home'
@@ -114,10 +111,6 @@ class ReleaseUpdates(unittest.TestCase):
         self.trust = self.root / 'trust.json'
         self.set_feed(version='1.3.0', sequence=12, severity='routine',
                       category='feature', affected=[], now=T0)
-
-    def tearDown(self):
-        self.stop_console()
-        self.tmp.cleanup()
 
     # ---------- fixture helpers ----------
     def payload(self, version, sequence, severity, category, affected, now):
@@ -197,6 +190,11 @@ class ReleaseUpdates(unittest.TestCase):
         env.update(extra)
         return env
 
+    def serve(self, **options):
+        relay = Relay([], folder=self.root, token='fixture-owner-token', **options)
+        self.addCleanup(relay.stop)
+        return relay
+
     def cli(self, *args, now=T0, expect=0, **extra):
         r = subprocess.run([str(BINARY), *args], env=self.env(now, **extra),
                            capture_output=True, text=True, timeout=60)
@@ -225,17 +223,9 @@ class ReleaseUpdates(unittest.TestCase):
     # ---------- console helpers ----------
     def start_console(self, now=T0, installed='1.2.0'):
         inbox, local = self.root / 'inbox', self.root / 'local'
-        for state in (inbox, local):
-            state.mkdir(mode=0o700, exist_ok=True)
-            db = door.connect(state / 'lab.sqlite3')
-            db.close()
-            (state / 'lab.sqlite3').chmod(0o600)
-        path = inbox / 'inbox-profiles.json'
-        path.write_text('["safe"]')
-        path.chmod(0o600)
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 0))
-            port = sock.getsockname()[1]
+        Doorway(inbox, advertised=['safe']).create_database()
+        Doorway(local, {'safe': {'agentId': 'echo', 'cwd': str(self.root), 'input': 'private'}}).create_database()
+        port = free_port()
         self.console_port = port
         command = [str(BINARY), 'console', '--inbox-state', str(inbox),
                    '--local-state', str(local), '--port', str(port),
@@ -374,61 +364,49 @@ class ReleaseUpdates(unittest.TestCase):
         token = self.root / 'token'
         token.write_text('fixture-owner-token\n')
         token.chmod(0o600)
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 0))
-            port = sock.getsockname()[1]
+        port = free_port()
         service_state, service_xdg = self.write_native_definition(
             BINARY.resolve(), port, token, registry)
         other_cwd = self.root / 'other-cwd'
         other_cwd.mkdir(mode=0o700)
         unrelated_xdg = self.root / 'unrelated-shell-xdg'
         unrelated_xdg.mkdir(mode=0o700)
-        env = self.env(AGENT_RELAY_TOKEN='fixture-owner-token',
-                       AGENT_RELAY_PORT=str(port),
-                       AGENT_RELAY_STATE_DIR=str(service_state),
-                       XDG_STATE_HOME=str(service_xdg),
-                       AGENT_RELAY_AGENTS_FILE=str(registry))
         shell = self.env()
         shell['XDG_STATE_HOME'] = str(unrelated_xdg)
         shell.pop('AGENT_RELAY_STATE_DIR', None)
-        proc = subprocess.Popen([str(BINARY), 'serve'], env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            deadline = time.monotonic() + 15
-            store = service_xdg / 'agent-relay' / 'release-notices.sqlite3'
-            noticed = False
-            while time.monotonic() < deadline and not noticed:
-                if proc.poll() is not None:
-                    self.fail(f'service exited: {proc.stderr.read().decode()}')
-                noticed = notice_version_ready(store, '1.3.0')
-                if not noticed:
-                    time.sleep(0.05)
-            self.assertTrue(noticed, 'service discovery must persist one notice')
-            self.assertIn('lookup releases.json', self.access_log())
-            self.assertNotIn('artifact ', self.access_log())
-            listing = subprocess.run(
-                [str(BINARY), 'release', 'updates', '--json', '--installed', '1.2.0'],
-                env=shell, cwd=str(other_cwd), capture_output=True, text=True, timeout=60)
-            self.assertEqual(listing.returncode, 0, listing.stderr)
-            data = json.loads(listing.stdout)
-            rows = self.pending(data, '1.3.0')
-            self.assertEqual(len(rows), 1, data)
-            digest = rows[0]['identityDigest']
-            self.assertTrue(rows[0]['visible'])
-            again = subprocess.run(
-                [str(BINARY), 'release', 'updates', '--json', '--installed', '1.2.0'],
-                env=shell, cwd=str(other_cwd), capture_output=True, text=True, timeout=60)
-            self.assertEqual(again.returncode, 0, again.stderr)
-            again_rows = self.pending(json.loads(again.stdout), '1.3.0')
-            self.assertEqual(len(again_rows), 1, again.stdout)
-            snooze = subprocess.run(
-                [str(BINARY), 'release', 'notice', '--action', 'snooze',
-                 '--identity-digest', digest],
-                env=shell, cwd=str(other_cwd), capture_output=True, text=True, timeout=60)
-            self.assertEqual(snooze.returncode, 0, snooze.stderr)
-        finally:
-            proc.terminate()
-            proc.communicate(timeout=10)
+        service = self.serve(port=port, env=self.env(
+            AGENT_RELAY_STATE_DIR=str(service_state), XDG_STATE_HOME=str(service_xdg)))
+        deadline = time.monotonic() + 15
+        store = service_xdg / 'agent-relay' / 'release-notices.sqlite3'
+        noticed = False
+        while time.monotonic() < deadline and not noticed:
+            noticed = notice_version_ready(store, '1.3.0')
+            if not noticed:
+                time.sleep(0.05)
+        self.assertTrue(noticed, 'service discovery must persist one notice')
+        self.assertIn('lookup releases.json', self.access_log())
+        self.assertNotIn('artifact ', self.access_log())
+        listing = subprocess.run(
+            [str(BINARY), 'release', 'updates', '--json', '--installed', '1.2.0'],
+            env=shell, cwd=str(other_cwd), capture_output=True, text=True, timeout=60)
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        data = json.loads(listing.stdout)
+        rows = self.pending(data, '1.3.0')
+        self.assertEqual(len(rows), 1, data)
+        digest = rows[0]['identityDigest']
+        self.assertTrue(rows[0]['visible'])
+        again = subprocess.run(
+            [str(BINARY), 'release', 'updates', '--json', '--installed', '1.2.0'],
+            env=shell, cwd=str(other_cwd), capture_output=True, text=True, timeout=60)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        again_rows = self.pending(json.loads(again.stdout), '1.3.0')
+        self.assertEqual(len(again_rows), 1, again.stdout)
+        snooze = subprocess.run(
+            [str(BINARY), 'release', 'notice', '--action', 'snooze',
+             '--identity-digest', digest],
+            env=shell, cwd=str(other_cwd), capture_output=True, text=True, timeout=60)
+        self.assertEqual(snooze.returncode, 0, snooze.stderr)
+        service.stop()
         restarted = subprocess.run(
             [str(BINARY), 'release', 'updates', '--json', '--installed', '1.2.0'],
             env=shell, cwd=str(other_cwd), capture_output=True, text=True, timeout=60)
@@ -488,28 +466,12 @@ class ReleaseUpdates(unittest.TestCase):
         self.assertTrue(resolved.exists())
 
     def test_owner_service_schedules_signed_feed_check(self):
-        registry = self.root / 'agents.json'
-        registry.write_text(json.dumps({'agents': []}))
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 0))
-            port = sock.getsockname()[1]
-        env = self.env(AGENT_RELAY_TOKEN='fixture-owner-token',
-                       AGENT_RELAY_PORT=str(port),
-                       AGENT_RELAY_STATE_DIR=str(self.root / 'service-state'),
-                       AGENT_RELAY_AGENTS_FILE=str(registry))
-        proc = subprocess.Popen([str(BINARY), 'serve'], env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline and not self.access_log():
-                if proc.poll() is not None:
-                    self.fail(f'service exited: {proc.stderr.read().decode()}')
-                time.sleep(0.05)
-            self.assertIn('lookup releases.json', self.access_log())
-            self.assertNotIn('artifact ', self.access_log())
-        finally:
-            proc.terminate()
-            proc.communicate(timeout=10)
+        self.serve(env=self.env())
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not self.access_log():
+            time.sleep(0.05)
+        self.assertIn('lookup releases.json', self.access_log())
+        self.assertNotIn('artifact ', self.access_log())
 
     def release(self, version, sequence, installed=None, severity='routine'):
         """Publish one signed release and check for it from the default or given version."""
@@ -527,7 +489,7 @@ class ReleaseUpdates(unittest.TestCase):
         self.release('0.2.0', 12, installed='0.1.0')
         digest = self.pending(self.listing('--installed', '0.1.0'))[0]['identityDigest']
         listing = self.listing()
-        self.assertEqual(listing['installedVersion'], INSTALLED)
+        self.assertEqual(listing['installedVersion'], VERSION)
         self.assertEqual(listing['pending'], [])
         refused = self.cli('release', 'approve-release', '--identity-digest', digest,
                            '--installation', str(self.install), expect=None)
@@ -538,6 +500,15 @@ class ReleaseUpdates(unittest.TestCase):
         status, body = self.console_release(
             'approve', {'identityDigest': digest, 'version': '0.2.0', 'confirm': True})
         self.assertEqual(status, 400, body)
+
+    def test_approval_without_a_terminal_is_refused_and_records_nothing(self):
+        self.check()
+        digest = self.pending(self.updates(), '1.3.0')[0]['identityDigest']
+        refused = self.cli('release', 'approve-release', '--identity-digest', digest,
+                           '--installation', str(self.install), expect=None)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('interactive terminal', refused.stderr)
+        self.assertIsNone(self.updates()['approved'])
 
     def end_approval(self, digest, state):
         """Store the state the native updater (or a skip) would leave behind."""
@@ -605,35 +576,20 @@ class ReleaseUpdates(unittest.TestCase):
     def test_owner_service_checks_from_the_installed_version(self):
         self.set_feed(version='0.2.0', sequence=12, severity='routine',
                       category='feature', affected=[], now=T0)
-        registry = self.root / 'agents.json'
-        registry.write_text(json.dumps({'agents': []}))
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 0))
-            port = sock.getsockname()[1]
-        env = self.env(AGENT_RELAY_TOKEN='fixture-owner-token',
-                       AGENT_RELAY_PORT=str(port),
-                       AGENT_RELAY_STATE_DIR=str(self.root / 'service-state'),
-                       AGENT_RELAY_AGENTS_FILE=str(registry))
-        proc = subprocess.Popen([str(BINARY), 'serve'], env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        service = self.serve(env=self.env())
         store = self.state_home / 'agent-relay/release-notices.sqlite3'
         outcome = None
-        try:
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline and outcome != 'success':
-                if proc.poll() is not None:
-                    self.fail(f'service exited: {proc.stderr.read().decode()}')
-                if store.exists():
-                    try:
-                        with sqlite3.connect(store) as db:
-                            row = db.execute('SELECT outcome FROM checks').fetchone()
-                            outcome = row and row[0]
-                    except sqlite3.OperationalError:
-                        pass
-                time.sleep(0.05)
-        finally:
-            proc.terminate()
-            proc.communicate(timeout=10)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and outcome != 'success':
+            if store.exists():
+                try:
+                    with sqlite3.connect(store) as db:
+                        row = db.execute('SELECT outcome FROM checks').fetchone()
+                        outcome = row and row[0]
+                except sqlite3.OperationalError:
+                    pass
+            time.sleep(0.05)
+        service.stop()
         self.assertEqual(outcome, 'success')
         with sqlite3.connect(store) as db:
             self.assertEqual(db.execute('SELECT version FROM notices').fetchall(), [])
@@ -898,8 +854,7 @@ class ReleaseUpdates(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, out.decode(errors='replace'))
         self.assertIn(b'Consent recorded', out)
     # ---------- release download ----------
-    PACKAGE = ('agent-relay', 'artifactd', 'LICENSE', 'README.txt',
-               'install-native-service.sh', 'SHA256SUMS')
+    PACKAGE = ('agent-relay', 'artifactd', 'LICENSE', 'README.txt', 'SHA256SUMS')
 
     def approve_package(self, approve=True, files=PACKAGE):
         """Publish a real archive and approve it for the binary's own installation,

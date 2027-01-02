@@ -2,7 +2,6 @@
 //! Trusted target metadata comes from the release manifest asset resolved by
 //! `release_identity` under `native/<platform>-<arch>/`; checksum files beside
 //! or inside an archive are cross-checked, never trusted on their own.
-#![allow(dead_code)]
 use crate::release_package_files::{digest_ok, hash, open_file, ARTIFACTD, BIN};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -16,10 +15,18 @@ use std::{
 pub(crate) const SCHEMA: &str = "agent-relay.native-binding/v1";
 // Every entry is required except `ARTIFACTD`: an older release stays a valid
 // target, but a release that lists it must ship it, and the reverse.
-pub(crate) const PACKAGE_FILES: [(&str, &str); 6] = [
+pub(crate) const PACKAGE_FILES: [(&str, &str); 5] = [
     ("agent-relay", "100755"), (ARTIFACTD, "100755"), ("LICENSE", "100644"), ("README.txt", "100644"),
-    ("install-native-service.sh", "100755"), ("SHA256SUMS", "100644"),
+    ("SHA256SUMS", "100644"),
 ];
+pub(crate) const CHECKOUT: &str = "checkout";
+pub(crate) const PREVIOUS: &str = "previous";
+
+pub(crate) struct Target<'a> {
+    pub source: &'static str,
+    pub commit: &'a str,
+    pub data_schema: u32,
+}
 const KEYS: [&str; 12] = [
     "schema", "platform", "architecture", "priorCommit", "targetCommit",
     "priorExecutableSha256", "targetExecutableSha256", "packagePath", "service",
@@ -48,7 +55,7 @@ fn package_dir(path: &Path) -> Result<PathBuf, String> {
     if !path.is_absolute()
         || path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir))
     { return Err("package path must be absolute and canonical".into()); }
-    let root = crate::release_checkout::private_dir(path)?;
+    let root = crate::release_status::private_dir(path)?;
     if root != path { return Err("package path must be canonical".into()); }
     let m = fs::symlink_metadata(&root).map_err(|e| format!("cannot inspect package: {e}"))?;
     if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
@@ -60,7 +67,7 @@ fn package_dir(path: &Path) -> Result<PathBuf, String> {
     { return Err("unsafe package path".into()); }
     Ok(root)
 }
-fn package_hashes(package: &Path) -> Result<BTreeMap<String, String>, String> {
+pub(crate) fn package_hashes(package: &Path) -> Result<BTreeMap<String, String>, String> {
     let root = package_dir(package)?;
     let mut names = BTreeSet::new();
     for entry in fs::read_dir(&root).map_err(|e| format!("cannot read package: {e}"))? {
@@ -131,6 +138,33 @@ fn verify_package(manifest: &Value, host: &Host, package: &Path) -> Result<BTree
     if expected.len() != hashes.len() { return Err("trusted native package inventory is incomplete".into()); }
     Ok(hashes)
 }
+fn validate_identity(v: &Value) -> Result<(), String> {
+    let obj = v.as_object().ok_or("identity must be an object")?;
+    let keys = [
+        "repository",
+        "releaseId",
+        "tag",
+        "commit",
+        "assetId",
+        "manifestDigest",
+        "publishedAt",
+        "assetUpdatedAt",
+    ];
+    if obj.len() != keys.len()
+        || keys.iter().any(|k| !obj.contains_key(*k))
+        || v["repository"] != "Ami-Khokhar/agent-relay"
+        || !v["releaseId"].as_u64().is_some_and(|n| n > 0)
+        || !v["assetId"].as_u64().is_some_and(|n| n > 0)
+        || !v["commit"].as_str().is_some_and(|s| hex(s, 40))
+        || !v["manifestDigest"].as_str().is_some_and(digest_ok)
+        || ["publishedAt", "assetUpdatedAt"]
+            .iter()
+            .any(|k| !v[*k].as_str().is_some_and(|s| !s.is_empty()))
+    {
+        return Err("invalid release identity shape".into());
+    }
+    crate::release_discovery::validate_stable(v["tag"].as_str().ok_or("invalid identity tag")?)
+}
 pub(crate) fn validate_service(s: &Value) -> Result<(), String> {
     let o = s.as_object().ok_or("invalid native service receipt")?;
     let keys = ["kind", "label", "path", "digest", "port"];
@@ -149,10 +183,28 @@ pub(crate) fn validate_service(s: &Value) -> Result<(), String> {
     }
     Ok(())
 }
+pub(crate) fn is_local(b: &Value) -> bool {
+    b["identity"]["source"] == CHECKOUT || brings_data_back(b)
+}
+pub(crate) fn brings_data_back(b: &Value) -> bool {
+    b["identity"]["source"] == PREVIOUS
+}
+fn validate_replacement(r: &Value, service: &Value) -> Result<(), String> {
+    let o = r.as_object().ok_or("invalid service replacement")?;
+    let keys = ["label", "path", "text", "priorText"];
+    if o.len() != keys.len()
+        || keys.iter().any(|k| !r[*k].is_string())
+        || service["digest"] != format!("{:x}", Sha256::digest(r["priorText"].as_str().unwrap_or("").as_bytes()))
+    {
+        return Err("invalid service replacement".into());
+    }
+    Ok(())
+}
 fn check_scheme(b: &Value, host: &Host) -> Result<(), String> {
     valid_host(host)?;
     let o = b.as_object().ok_or("binding must be an object")?;
-    if !(o.len() == KEYS.len() || (o.len() == KEYS.len() + 1 && o.contains_key("targetArtifactdSha256"))) || KEYS.iter().any(|k| !o.contains_key(*k)) {
+    let optional = ["targetArtifactdSha256", "replacement", "dataSchema"].iter().filter(|k| o.contains_key(**k)).count();
+    if o.len() != KEYS.len() + optional || KEYS.iter().any(|k| !o.contains_key(*k)) {
         return Err("invalid native binding shape".into());
     }
     if b["schema"] != SCHEMA { return Err("invalid native binding schema".into()); }
@@ -178,7 +230,14 @@ fn check_scheme(b: &Value, host: &Host) -> Result<(), String> {
     if (host.platform == "linux") != (b["service"]["kind"] == "systemd") {
         return Err("native service kind does not match host platform".into());
     }
-    crate::release_receipt::identity(&b["identity"])?;
+    if !is_local(b) {
+        validate_identity(&b["identity"])?;
+        if o.contains_key("replacement") { return Err("a release never replaces a service definition".into()); }
+        if o.contains_key("dataSchema") { return Err("a release names its data schema in its signed metadata".into()); }
+    } else if b["identity"] != json!({"source": b["identity"]["source"], "commit": b["targetCommit"]}) || b["dataSchema"].as_u64().is_none_or(|n| n == 0) {
+        return Err("invalid identity of a local build".into());
+    }
+    if let Some(r) = o.get("replacement") { validate_replacement(r, &b["service"])?; }
     if b["identity"]["commit"] != b["targetCommit"] {
         return Err("release identity commit does not match target commit".into());
     }
@@ -240,6 +299,12 @@ fn finish_binding(
     }
     let (manifest, _) = crate::release_manifest::parse(manifest_raw, tag, commit)?;
     let hashes = verify_package(&manifest, host, package)?;
+    assemble(identity, hashes, &[], host, revision, prior_executable, prior_sha256, package, service)
+}
+fn assemble(
+    identity: &Value, hashes: BTreeMap<String, String>, more: &[(&str, Value)], host: &Host,
+    revision: Option<&str>, prior_executable: &Path, prior_sha256: &str, package: &Path, service: &Value,
+) -> Result<Value, String> {
     let prior_commit = revision.filter(|s| hex(s, 40)).ok_or("prior build revision is unavailable or unverified")?;
     if !digest_ok(prior_sha256) { return Err("invalid prior executable digest".into()); }
     let mut prior = open_file(prior_executable, true)?;
@@ -254,24 +319,35 @@ fn finish_binding(
     let identity_digest = crate::release_consent::digest(identity);
     let mut binding = json!({
         "schema": SCHEMA, "platform": host.platform, "architecture": host.architecture,
-        "priorCommit": prior_commit, "targetCommit": commit,
+        "priorCommit": prior_commit, "targetCommit": identity["commit"],
         "priorExecutableSha256": prior_sha256, "targetExecutableSha256": hashes[BIN],
         "packagePath": package_path, "service": service, "identity": identity,
         "identityDigest": identity_digest,
     });
     if let Some(digest) = hashes.get(ARTIFACTD) { binding["targetArtifactdSha256"] = json!(digest); }
+    for (key, value) in more { binding[*key] = value.clone(); }
     let digest = crate::release_consent::digest(&binding);
     binding["bindingDigest"] = json!(digest);
     check_scheme(&binding, host)?;
     Ok(binding)
+}
+pub(crate) fn bind_local(
+    target: &Target, replacement: Option<Value>, host: &Host, revision: &str, prior_executable: &Path,
+    package: &Path, service: &Value,
+) -> Result<Value, String> {
+    let prior_sha256 = hash(&mut open_file(prior_executable, true)?)?;
+    let identity = json!({"source": target.source, "commit": target.commit});
+    let mut more = vec![("dataSchema", json!(target.data_schema))];
+    more.extend(replacement.map(|replacement| ("replacement", replacement)));
+    assemble(&identity, package_hashes(package)?, &more, host, Some(revision), prior_executable, &prior_sha256, package, service)
 }
 pub(crate) fn bind_with<F: FnMut(&str, bool) -> Result<Vec<u8>, String>>(
     tag: &str, get: F, host: &Host, revision: Option<&str>, prior_executable: &Path,
     prior_sha256: &str, package: &Path, service: &Value,
 ) -> Result<Value, String> {
     valid_host(host)?;
-    let (identity, manifest_raw) = crate::release_identity::resolve_release_with(tag, get)?;
-    crate::release_receipt::identity(&identity)?;
+    let (identity, manifest_raw) = crate::release_identity::resolve(tag, get)?;
+    validate_identity(&identity)?;
     finish_binding(tag, &identity, &manifest_raw, host, revision, prior_executable, prior_sha256, package, service)
 }
 pub(crate) fn bind_validated(
@@ -279,11 +355,10 @@ pub(crate) fn bind_validated(
     prior_executable: &Path, prior_sha256: &str, package: &Path, service: &Value,
 ) -> Result<Value, String> {
     crate::release_discovery::validate_stable(tag)?;
-    crate::release_receipt::identity(identity)?;
+    validate_identity(identity)?;
     if identity["tag"] != tag { return Err("release identity tag differs from requested tag".into()); }
     finish_binding(tag, identity, manifest_raw, host, revision, prior_executable, prior_sha256, package, service)
 }
-#[allow(dead_code)]
 pub(crate) fn bind(tag: &str, host: &Host, revision: Option<&str>, prior_executable: &Path,
     prior_sha256: &str, package: &Path, service: &Value) -> Result<Value, String> {
     bind_with(tag, crate::release_identity::lookup, host, revision, prior_executable, prior_sha256, package, service)
@@ -311,9 +386,8 @@ mod tests {
         write(&root.join("agent-relay"), binary, 0o755);
         write(&root.join("LICENSE"), b"license\n", 0o644);
         write(&root.join("README.txt"), b"readme\n", 0o644);
-        write(&root.join("install-native-service.sh"), b"#!/bin/sh\n", 0o755);
         let mut entries: Vec<(&str, &[u8])> = vec![("agent-relay", binary), ("LICENSE", b"license\n"),
-            ("README.txt", b"readme\n"), ("install-native-service.sh", b"#!/bin/sh\n")];
+            ("README.txt", b"readme\n")];
         if artifactd {
             write(&root.join("artifactd"), b"artifact service", 0o755);
             entries.push(("artifactd", b"artifact service"));
@@ -335,7 +409,7 @@ mod tests {
     }
     fn new_fixture() -> Fixture { fixture_with(true) }
     fn fixture_with(artifactd: bool) -> Fixture {
-        let base = std::env::temp_dir().canonicalize().unwrap()
+        let base = crate::testing::temp_dir().canonicalize().unwrap()
             .join(format!("native-binding-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&base).unwrap();
         fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
@@ -385,7 +459,7 @@ mod tests {
         fs::write(f.package.join("agent-relay"), b"tampered binary").unwrap();
         let tampered = fs::read(f.package.join("agent-relay")).unwrap();
         fs::write(f.package.join("SHA256SUMS"), sums(&[("agent-relay", &tampered),
-            ("LICENSE", b"license\n"), ("README.txt", b"readme\n"), ("install-native-service.sh", b"#!/bin/sh\n")])).unwrap();
+            ("LICENSE", b"license\n"), ("README.txt", b"readme\n")])).unwrap();
         assert!(f.bind(TAG, Some(PRIOR), &f.prior_sha()).is_err());
         let g = new_fixture();
         for e in g.manifest["files"].as_array().unwrap() { assert_eq!(e["path"].as_str().unwrap().starts_with("native/"), true); }
@@ -409,6 +483,34 @@ mod tests {
         verify(&old, &host().unwrap()).unwrap();
         let f = fixture_with(false);
         assert!(f.ok().get("targetArtifactdSha256").is_none());
+    }
+    #[test]
+    fn a_checkout_binding_names_its_source_and_only_it_may_replace_a_definition() {
+        let f = new_fixture();
+        let mut service = f.ok()["service"].clone();
+        service["digest"] = json!(format!("{:x}", Sha256::digest(b"old text")));
+        let bind = |replacement: Value| bind_local(&Target { source: CHECKOUT, commit: TARGET, data_schema: 1 }, Some(replacement), &host().unwrap(), PRIOR, &f.prior, &f.package, &service);
+        let replacement = json!({"label": "l", "path": "/p", "text": "new text", "priorText": "old text"});
+        let binding = bind(replacement.clone()).unwrap();
+        assert!(is_local(&binding) && !is_local(&f.ok()));
+        let mut other = replacement.clone();
+        other["priorText"] = json!("another text");
+        assert!(bind(other).is_err());
+        let signed = |mut b: Value| {
+            b.as_object_mut().unwrap().remove("bindingDigest");
+            b["identityDigest"] = json!(crate::release_consent::digest(&b["identity"]));
+            b["bindingDigest"] = json!(crate::release_consent::digest(&b));
+            verify(&b, &host().unwrap())
+        };
+        signed(binding.clone()).unwrap();
+        let mut elsewhere = binding;
+        elsewhere["identity"]["repository"] = json!("another");
+        assert!(signed(elsewhere).is_err());
+        let mut release = f.ok();
+        release["service"] = service.clone();
+        signed(release.clone()).unwrap();
+        release["replacement"] = replacement;
+        assert!(signed(release).unwrap_err().contains("never replaces"));
     }
     #[test]
     fn accepts_both_layouts_and_never_a_partial_one() {
@@ -500,7 +602,7 @@ mod tests {
     }
     #[test]
     fn checksums_stay_accurate_after_success_and_rollback() {
-        let base = std::env::temp_dir().canonicalize().unwrap()
+        let base = crate::testing::temp_dir().canonicalize().unwrap()
             .join(format!("native-binding-sums-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&base).unwrap();
         fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
@@ -515,7 +617,7 @@ mod tests {
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
             write(&dir.join(BIN), old, 0o755);
             write(&dir.join("SHA256SUMS"), &sums(&[(BIN, old), ("LICENSE", b"license\n"),
-                ("README.txt", b"readme\n"), ("install-native-service.sh", b"#!/bin/sh\n")]), 0o644);
+                ("README.txt", b"readme\n")]), 0o644);
             dir
         };
         let check = |dir: &Path, expected: &str, bytes: &[u8]| {

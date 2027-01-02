@@ -9,6 +9,7 @@ import io
 import json
 import os
 import pty
+import re
 import sqlite3
 from pathlib import Path
 import signal
@@ -25,11 +26,13 @@ import unittest
 import urllib.error
 import urllib.request
 
-ROOT = Path(__file__).resolve().parents[3]
-INSTALLER = ROOT / 'scripts/install-native-service.sh'
-DEFAULT_BINARY = ROOT / 'rust/relay/target/debug/agent-relay'
-FILES = (('agent-relay', 0o755), ('LICENSE', 0o644), ('README.txt', 0o644),
-         ('install-native-service.sh', 0o755), ('SHA256SUMS', 0o644))
+from earlier_installers import shown, write_native, write_native_artifacts
+from fake_services import starts
+from helper import BINARY, ROOT, TARGET, free_port, probe_revision
+
+PREVIOUS_BINARY = os.environ.get('RELAY_PREVIOUS_NATIVE_BINARY')
+SERVICE = 'com.agent-relay.native' if sys.platform == 'darwin' else 'agent-relay-native.service'
+FILES = (('agent-relay', 0o755), ('LICENSE', 0o644), ('README.txt', 0o644), ('SHA256SUMS', 0o644))
 
 
 def write_private(path, data, mode=0o600):
@@ -37,50 +40,21 @@ def write_private(path, data, mode=0o600):
     path.chmod(mode)
 
 
-def make_package(directory, binary):
+def make_package(directory, binary, **more):
     directory.mkdir(mode=0o700)
     directory.chmod(0o700)
-    files = {'agent-relay': binary, 'LICENSE': b'fixture license\n',
-             'README.txt': b'fixture readme\n', 'install-native-service.sh': INSTALLER.read_bytes()}
+    files = {'agent-relay': binary, 'LICENSE': b'fixture license\n', 'README.txt': b'fixture readme\n', **more}
     files['SHA256SUMS'] = ''.join(f'{hashlib.sha256(v).hexdigest()}  {k}\n' for k, v in files.items()).encode()
-    for name, mode in FILES:
-        write_private(directory / name, files[name], mode)
+    for name, data in files.items():
+        write_private(directory / name, data, 0o755 if name in ('agent-relay', 'artifactd') else 0o644)
 
 
-def probe_revision(binary):
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp).resolve()
-        agents = root / 'agents.json'
-        write_private(agents, json.dumps({'agents': [{'id': 'echo', 'type': 'command', 'command': '/bin/echo'}]}))
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 0))
-            port = sock.getsockname()[1]
-        env = {'HOME': str(root), 'PATH': '/usr/bin:/bin', 'AGENT_RELAY_HOST': '127.0.0.1',
-               'AGENT_RELAY_PORT': str(port), 'AGENT_RELAY_STATE_DIR': str(root / 'native'),
-               'XDG_STATE_HOME': str(root / 'xdg'), 'AGENT_RELAY_AGENTS_FILE': str(agents),
-               'AGENT_RELAY_TOKEN': 'probe'}
-        proc = subprocess.Popen([str(binary), 'serve'], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        try:
-            deadline = time.monotonic() + 10
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            while time.monotonic() < deadline:
-                if proc.poll() is not None:
-                    raise AssertionError(f'probe binary exited with {proc.returncode}')
-                try:
-                    with opener.open(f'http://127.0.0.1:{port}/healthz', timeout=2) as response:
-                        revision = json.load(response)['revision']['commit']
-                    if revision:
-                        return revision
-                except (OSError, urllib.error.URLError, KeyError):
-                    time.sleep(0.05)
-            raise AssertionError('probe binary reported no verified revision')
-        finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
+def two_builds():
+    if PREVIOUS_BINARY:
+        old, new = Path(PREVIOUS_BINARY).read_bytes(), BINARY.read_bytes()
+        assert old != new, 'the two builds must differ'
+        return old, new
+    return BINARY.read_bytes(), BINARY.read_bytes() + b'\n# native update test build\n'
 
 
 class NativeUpdate(unittest.TestCase):
@@ -90,20 +64,14 @@ class NativeUpdate(unittest.TestCase):
                     ['release', 'status-native'], ['release', 'recover-native', 'txn-test']]
         for context in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID'):
             with self.subTest(context=context), tempfile.TemporaryDirectory() as tmp:
-                env = os.environ.copy()
-                for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID'):
-                    env.pop(key, None)
-                env.update(HOME=tmp, XDG_STATE_HOME=str(Path(tmp) / 'xdg'), **{context: 'fixture'})
+                env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=str(Path(tmp) / 'xdg'), **{context: 'fixture'})
                 for args in commands:
-                    result = subprocess.run([str(DEFAULT_BINARY), *args], env=env, capture_output=True, text=True, timeout=10)
+                    result = subprocess.run([str(BINARY), *args], env=env, capture_output=True, text=True, timeout=10)
                     self.assertNotEqual(result.returncode, 0, args)
                     self.assertIn('available only to the relay owner', result.stderr)
                 self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_owner_workflow_success_and_rollback(self):
-        previous, target = os.environ.get('RELAY_PREVIOUS_NATIVE_BINARY'), os.environ.get('RELAY_NATIVE_BINARY')
-        if bool(previous) != bool(target):
-            self.fail('set both RELAY_PREVIOUS_NATIVE_BINARY and RELAY_NATIVE_BINARY, or neither')
         for scenario in ('success', 'rollback', 'interrupted', 'uncertain'):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
@@ -112,12 +80,7 @@ class NativeUpdate(unittest.TestCase):
                 home.chmod(0o700)
                 platform = 'linux' if sys.platform.startswith('linux') else 'macos'
                 arch = {'x86_64': 'x86_64', 'amd64': 'x86_64', 'arm64': 'arm64', 'aarch64': 'arm64'}[os.uname().machine]
-                if previous:
-                    old_bytes, new_bytes = Path(previous).read_bytes(), Path(target).read_bytes()
-                    self.assertNotEqual(old_bytes, new_bytes, 'the two builds must differ')
-                else:
-                    old_bytes = DEFAULT_BINARY.read_bytes()
-                    new_bytes = old_bytes + b'\n# native update test build\n'
+                old_bytes, new_bytes = two_builds()
                 old_package, candidate = root / 'old-package', root / 'candidate-package'
                 make_package(old_package, old_bytes)
                 make_package(candidate, new_bytes)
@@ -130,7 +93,6 @@ class NativeUpdate(unittest.TestCase):
                 fake_bin = root / 'fake-bin'
                 fake_bin.mkdir()
                 fake_bin.chmod(0o700)
-                control = root / 'manager.sock'
                 manager_log, failed_starts, failed_binaries, children = [], [], [], []
                 active, fail_next, interrupt = [None], [False], [False]
                 trigger = root / 'interrupt-apply'
@@ -194,26 +156,18 @@ class NativeUpdate(unittest.TestCase):
                         status, output = 0, ''
                         if args[:2] == ['--user', 'restart'] or args[:1] == ['kickstart']:
                             status, output = restart()
-                        elif args[:3] == ['--user', 'show', 'agent-relay-native.service']:
-                            output = 'not-found\n' if active[0] is None else 'loaded\n'
-                        elif args[:3] in (['--user', 'enable', '--now'], ['--user', 'disable', '--now']):
-                            (start_active if 'enable' in args else stop_active)()
-                        elif args[:1] == ['bootstrap']:
-                            start_active()
-                        elif args[:1] == ['bootout']:
-                            stop_active()
-                        elif args[:1] == ['print'] and args[-1].endswith('/com.agent-relay.native'):
-                            status = 0 if active[0] is not None else 1
+                        else:
+                            output = shown(home, SERVICE)
                         self.wfile.write(json.dumps({'status': status, 'output': output}).encode() + b'\n')
 
-                server = socketserver.UnixStreamServer(str(control), Manager)
+                server = socketserver.TCPServer(('127.0.0.1', 0), Manager)
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 manager = fake_bin / ('systemctl' if platform == 'linux' else 'launchctl')
                 manager.write_text(
                     f'#!{sys.executable}\n'
                     'import json, os, signal, socket, sys\n'
-                    f's = socket.socket(socket.AF_UNIX)\ns.connect({str(control)!r})\n'
+                    f's = socket.create_connection({server.server_address!r})\n'
                     "s.sendall(json.dumps({'args': sys.argv[1:]}).encode() + b'\\n')\n"
                     "r = json.loads(s.makefile('rb').readline())\n"
                     f'trigger = {str(trigger)!r}\n'
@@ -232,10 +186,8 @@ class NativeUpdate(unittest.TestCase):
                            AGENT_RELAY_URL=f'http://127.0.0.1:{port}', AGENT_RELAY_TOKEN='fixture-owner-token',
                            AGENT_RELAY_TEST_SERVICE_MANAGER=str(manager))
                 try:
-                    installed = subprocess.run([str(old_package / 'install-native-service.sh'), 'install',
-                                                '--token-file', str(token), '--agents-file', str(agents),
-                                                '--port', str(port)], env=env, capture_output=True, text=True, timeout=15)
-                    self.assertEqual(installed.returncode, 0, installed.stderr)
+                    write_native(home, old_package / 'agent-relay', port, token, agents)
+                    start_active()
                     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
                     def request(method, path, body=None):
@@ -291,7 +243,7 @@ class NativeUpdate(unittest.TestCase):
                         return transaction
 
                     prior_commit = wait_ready()
-                    target_commit = probe_revision(Path(target)) if previous else prior_commit
+                    target_commit = probe_revision(BINARY)
                     self.assertRegex(target_commit, r'^[0-9a-f]{40}$')
                     manifest_files = [{'path': f'native/{platform}-{arch}/{name}', 'mode': f'100{mode & 0o777:o}',
                                        'sha256': hashlib.sha256((candidate / name).read_bytes()).hexdigest()}
@@ -307,7 +259,7 @@ class NativeUpdate(unittest.TestCase):
                     write_private(root / 'identity.json', json.dumps(identity))
                     owner = types.SimpleNamespace(root=root, env=env, installed=old_package / 'agent-relay',
                                                   target_commit=target_commit)
-                    NativeUpdateRegressions.approve_candidate(self, owner, '1.2.3', schema=1)
+                    NativeUpdateRegressions.approve_candidate(self, owner, '1.2.3')
                     first_task = submit('before update')
                     if scenario == 'success':
                         recover_tx = prepare()
@@ -373,8 +325,6 @@ class NativeUpdate(unittest.TestCase):
                         submit('after interrupted activation recovery')
                         self.assertTrue(any('restart' in ' '.join(a) or 'kickstart' in ' '.join(a) for a in manager_log))
                 finally:
-                    subprocess.run([str(old_package / 'install-native-service.sh'), 'uninstall'],
-                                   env=env, capture_output=True, text=True, timeout=15)
                     stop_active()
                     server.shutdown()
                     thread.join(timeout=5)
@@ -479,15 +429,6 @@ class _LoopbackProxy:
             self.server.server_close()
 
 
-def free_port(exclude=()):
-    while True:
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 0))
-            port = sock.getsockname()[1]
-        if port not in exclude:
-            return port
-
-
 class NativeFixture:
     """Real native package fixture: fake service manager and optional crash proxy."""
     def __init__(self, test, root, installed_bytes, candidate_bytes, use_proxy=False):
@@ -507,14 +448,15 @@ class NativeFixture:
         write_private(self.token, 'fixture-owner-token\n')
         write_private(self.agents, json.dumps({'agents': [{'id': 'echo', 'type': 'command', 'command': '/bin/echo'}]}))
         self.service_port = free_port()
-        self.daemon_port = free_port((self.service_port,)) if use_proxy else self.service_port
+        self.daemon_port = free_port() if use_proxy else self.service_port
+        self.artifact_ports = (free_port(), free_port())
         self.proxy = _LoopbackProxy(self.service_port, self.daemon_port) if use_proxy else None
         self.fake_bin = root / 'fake-bin'
         self.fake_bin.mkdir()
         self.fake_bin.chmod(0o700)
-        self.control = root / 'manager.sock'
         self.manager_log, self.children = [], []
         self.active = [None]
+        self.loaded = True
         self.on_restart = None
         self.artifact_manager = None
         self.guard = threading.Lock()
@@ -535,32 +477,30 @@ class NativeFixture:
                 artifact = any('native-artifacts' in arg or 'native.artifacts' in arg for arg in args)
                 if artifact and outer.artifact_manager is not None:
                     status, output = outer.artifact_manager(args)
-                elif args[:2] == ['--user', 'restart'] or args[:1] == ['kickstart']:
+                elif args[:1] == ['bootout'] or args[:2] == ['--user', 'stop']:
+                    outer.stop_active()
+                    outer.loaded = False
+                elif starts(args):
+                    outer.loaded = True
                     if outer.trigger.exists():
                         outer.stop_active()
                     else:
                         outer.start_active()
                         if outer.on_restart is not None:
                             outer.on_restart()
-                elif args[:3] == ['--user', 'show', 'agent-relay-native.service']:
-                    output = 'not-found\n' if outer.active[0] is None else 'loaded\n'
-                elif args[:3] in (['--user', 'enable', '--now'], ['--user', 'disable', '--now']):
-                    (outer.start_active if 'enable' in args else outer.stop_active)()
-                elif args[:1] == ['bootstrap']:
-                    outer.start_active()
-                elif args[:1] == ['bootout']:
-                    outer.stop_active()
-                elif args[:1] == ['print'] and args[-1].endswith('/com.agent-relay.native'):
-                    status = 0 if outer.active[0] is not None else 1
+                elif args[:1] == ['print'] and args[1].endswith(SERVICE) and not outer.loaded:
+                    status = 1
+                else:
+                    output = shown(outer.home, SERVICE)
                 self.wfile.write(json.dumps({'status': status, 'output': output}).encode() + b'\n')
-        self.server = socketserver.UnixStreamServer(str(self.control), Manager)
+        self.server = socketserver.TCPServer(('127.0.0.1', 0), Manager)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.manager = self.fake_bin / ('systemctl' if self.platform == 'linux' else 'launchctl')
         self.manager.write_text(
             f'#!{sys.executable}\n'
             'import json, os, signal, socket, sys\n'
-            f's = socket.socket(socket.AF_UNIX)\ns.connect({str(self.control)!r})\n'
+            f's = socket.create_connection({self.server.server_address!r})\n'
             "s.sendall(json.dumps({'args': sys.argv[1:]}).encode() + b'\\n')\n"
             "r = json.loads(s.makefile('rb').readline())\n"
             f'trigger = {str(self.trigger)!r}\n'
@@ -604,22 +544,19 @@ class NativeFixture:
                     child.kill()
                     child.wait(timeout=5)
     def install(self, artifacts=False):
-        result = subprocess.run([str(self.old_package / 'install-native-service.sh'), 'install', '--token-file', str(self.token),
-                                 '--agents-file', str(self.agents), '--port', str(self.service_port)] + (['--artifacts'] if artifacts else []),
-                                env=self.env, capture_output=True, text=True, timeout=15)
-        self.test.assertEqual(result.returncode, 0, result.stderr)
+        write_native(self.home, self.installed, self.service_port, self.token, self.agents)
+        self.start_active()
+        if artifacts:
+            write_native_artifacts(self.home, self.old_package / 'artifactd', *self.artifact_ports)
+            self.artifact_manager(['restart'])
     def cleanup(self):
-        try:
-            subprocess.run([str(self.old_package / 'install-native-service.sh'), 'uninstall'],
-                           env=self.env, capture_output=True, text=True, timeout=15)
-        finally:
-            self.stop_active()
-            if self.proxy is not None:
-                self.proxy.close()
-            self.server.shutdown()
-            self.thread.join(timeout=5)
-            self.server.server_close()
-            self.test.assertTrue(all(child.poll() is not None for child in self.children))
+        self.stop_active()
+        if self.proxy is not None:
+            self.proxy.close()
+        self.server.shutdown()
+        self.thread.join(timeout=5)
+        self.server.server_close()
+        self.test.assertTrue(all(child.poll() is not None for child in self.children))
     def request(self, method, path, body=None):
         req = urllib.request.Request(f'http://127.0.0.1:{self.service_port}{path}', method=method,
             headers={'Authorization': 'Bearer fixture-owner-token', 'Content-Type': 'application/json'},
@@ -707,13 +644,24 @@ class NativeFixture:
                 for p in sorted(directory.rglob('*')) if p.is_file()}
 
 
-class NativeUpdateRegressions(unittest.TestCase):
-    def binaries(self):
-        current = Path(os.environ.get('RELAY_NATIVE_BINARY') or DEFAULT_BINARY)
-        return current
+DATA_SCHEMA = int(re.search(r'const DATA_SCHEMA: u32 = (\d+);', (ROOT / 'rust/relay/src/release_schema.rs').read_text())[1])
 
+
+def schema_binary(schema, dest):
+    built = BINARY
+    if schema != DATA_SCHEMA:
+        target = TARGET / f'schema-{schema}'
+        subprocess.run(['cargo', 'build', '--locked', '--manifest-path', str(ROOT / 'rust/relay/Cargo.toml')], check=True, timeout=1200,
+                       capture_output=True, env={**os.environ, 'AGENT_RELAY_DATA_SCHEMA': str(schema), 'CARGO_TARGET_DIR': str(target)})
+        built = target / 'debug/agent-relay'
+    dest.write_bytes(built.read_bytes())
+    dest.chmod(0o755)
+    return dest
+
+
+class NativeUpdateRegressions(unittest.TestCase):
     def f1_fixture(self, root):
-        current = self.binaries().read_bytes()
+        current = BINARY.read_bytes()
         return NativeFixture(self, root, current, current + b'\n# native update regression candidate\n')
 
     def test_recovery_refuses_unresponsive_live_daemon_and_preserves_state(self):
@@ -723,7 +671,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.install()
                 fixture.wait_ready()
                 fixture.write_release()
-                self.approve_candidate(fixture, '1.2.3', schema=1)
+                self.approve_candidate(fixture, '1.2.3')
                 transaction = fixture.interrupt_apply()
                 fixture.stop_active()
                 fixture.start_active()
@@ -754,7 +702,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.install()
                 fixture.wait_ready()
                 fixture.write_release()
-                self.approve_candidate(fixture, '1.2.3', schema=1)
+                self.approve_candidate(fixture, '1.2.3')
                 transaction = fixture.interrupt_apply()
                 prior_commit = probe_revision(fixture.old_package / 'agent-relay')
                 fixture.stop_active()
@@ -775,7 +723,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.install()
                 fixture.wait_ready()
                 fixture.write_release()
-                self.approve_candidate(fixture, '1.2.3', schema=1)
+                self.approve_candidate(fixture, '1.2.3')
                 transaction = fixture.interrupt_apply()
                 fixture.stop_active()
                 fixture.start_active()
@@ -806,7 +754,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.install()
                 fixture.wait_ready()
                 fixture.write_release()
-                self.approve_candidate(fixture, '1.2.3', schema=1)
+                self.approve_candidate(fixture, '1.2.3')
                 transaction = fixture.interrupt_apply()
                 prior_commit = probe_revision(fixture.old_package / 'agent-relay')
                 fixture.stop_active()
@@ -831,11 +779,9 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.cleanup()
 
     def f2_fixture(self, root):
-        current_path = self.binaries()
-        current = current_path.read_bytes()
-        previous = os.environ.get('RELAY_PREVIOUS_NATIVE_BINARY')
-        if previous:
-            candidate = Path(previous).read_bytes()
+        current = BINARY.read_bytes()
+        if PREVIOUS_BINARY:
+            candidate = Path(PREVIOUS_BINARY).read_bytes()
             self.assertNotEqual(candidate, current, 'the two builds must differ')
         else:
             candidate = current + b'\n# native update regression candidate\n'
@@ -877,7 +823,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                     fixture.install()
                     prior_commit = fixture.wait_ready()
                     fixture.write_release()
-                    self.approve_candidate(fixture, '1.2.3', schema=1)
+                    self.approve_candidate(fixture, '1.2.3')
                     intent = self.crash_prepare(fixture, mode)
                     transaction, revision = intent['transactionId'], intent['revision']
                     self.assertEqual(revision, prior_commit)
@@ -916,7 +862,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.install()
                 revision = fixture.wait_ready()
                 fixture.write_release()
-                self.approve_candidate(fixture, '1.2.3', schema=1)
+                self.approve_candidate(fixture, '1.2.3')
                 status, foreign = fixture.request('POST', '/v1/admin/update/drain', {
                     'transactionId': 'foreign-tx', 'revision': revision, 'requestId': 'foreign-req'})
                 self.assertEqual(status, 200, foreign)
@@ -981,7 +927,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.install()
                 prior_commit = fixture.wait_ready()
                 fixture.write_release()
-                self.approve_candidate(fixture, '1.2.3', schema=1)
+                self.approve_candidate(fixture, '1.2.3')
                 intent = self.crash_prepare(fixture, 'withhold_after')
                 intent_file = fixture.update_dir / 'acquisition-intent.json'
                 raw = intent_file.read_bytes()
@@ -1015,7 +961,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.install()
                 revision = fixture.wait_ready()
                 fixture.write_release()
-                self.approve_candidate(fixture, '1.2.3', schema=1)
+                self.approve_candidate(fixture, '1.2.3')
                 base = self.crash_prepare(fixture, 'hold_before')
                 native = base['nativeBinding']
                 self.assertEqual(self._intent_digest(native['identity']), native['identityDigest'])
@@ -1071,7 +1017,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.install()
                 fixture.wait_ready()
                 fixture.write_release()
-                self.approve_candidate(fixture, '1.2.3', schema=1)
+                self.approve_candidate(fixture, '1.2.3')
                 identity_path = fixture.root / 'identity.json'
                 normal_identity = identity_path.read_bytes()
                 identity = json.loads(normal_identity)
@@ -1101,38 +1047,12 @@ class NativeUpdateRegressions(unittest.TestCase):
             finally:
                 fixture.cleanup()
 
-    def schema_binary(self, schema, dest):
-        # Schema 1 is the default build (release_schema.rs falls back to 1
-        # with no override), so reuse the already-built binary instead of a
-        # second full cargo build into a separate target directory.
-        if schema == 1 and os.environ.get('AGENT_RELAY_DATA_SCHEMA', '') in ('', '1') and DEFAULT_BINARY.exists():
-            dest.write_bytes(DEFAULT_BINARY.read_bytes())
-            dest.chmod(0o755)
-            return dest
-        env = os.environ.copy()
-        env['AGENT_RELAY_DATA_SCHEMA'] = str(schema)
-        target = ROOT / 'rust/relay/target' / f'schema-{schema}'
-        env['CARGO_TARGET_DIR'] = str(target)
-        subprocess.run(['cargo', 'build', '--locked', '--manifest-path',
-                        str(ROOT / 'rust/relay/Cargo.toml')],
-                       check=True, timeout=1200, env=env, capture_output=True)
-        built = target / 'debug/agent-relay'
-        dest.write_bytes(built.read_bytes())
-        dest.chmod(0o755)
-        return dest
-
     def test_schema_rollback_restores_runtime_data_and_admits_queued_work_once(self):
-        previous = os.environ.get('RELAY_PREVIOUS_NATIVE_BINARY')
-        target = os.environ.get('RELAY_NATIVE_BINARY')
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             old_bin, new_bin = root / 'schema1', root / 'schema2'
-            if previous and target:
-                old_bin.write_bytes(Path(previous).read_bytes())
-                new_bin.write_bytes(Path(target).read_bytes())
-            else:
-                self.schema_binary(1, old_bin)
-                self.schema_binary(2, new_bin)
+            old_bin.write_bytes(two_builds()[0])
+            schema_binary(DATA_SCHEMA + 1, new_bin)
             self.assertNotEqual(old_bin.read_bytes(), new_bin.read_bytes())
             fixture_root = root / 'fixture'
             fixture_root.mkdir(mode=0o700)
@@ -1143,11 +1063,11 @@ class NativeUpdateRegressions(unittest.TestCase):
                 seeded = fixture.submit('seed before schema upgrade')
                 health = json.loads(urllib.request.urlopen(urllib.request.Request(
                     f'http://127.0.0.1:{fixture.service_port}/healthz')).read())
-                self.assertEqual(health['schema'], 1)
+                self.assertEqual(health['schema'], DATA_SCHEMA)
                 schema_path = fixture.service_state / 'app-schema.json'
-                self.assertEqual(json.loads(schema_path.read_text())['schema'], 1)
+                self.assertEqual(json.loads(schema_path.read_text())['schema'], DATA_SCHEMA)
                 fixture.write_release('1.3.0')
-                self.approve_candidate(fixture, '1.3.0')
+                self.approve_candidate(fixture, '1.3.0', schema=DATA_SCHEMA + 1)
                 artifact = fixture.candidate_package.parent / fixture.artifact_name
                 write_private(artifact, fixture.artifact_bytes)
                 transaction = fixture.prepare('1.3.0')
@@ -1164,7 +1084,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                         try:
                             body = json.loads(urllib.request.urlopen(
                                 f'http://127.0.0.1:{fixture.daemon_port}/healthz', timeout=1).read())
-                            if body.get('schema') == 2:
+                            if body.get('schema') == DATA_SCHEMA + 1:
                                 migrated['seen'] = True
                                 break
                         except (OSError, urllib.error.URLError, ValueError):
@@ -1177,13 +1097,13 @@ class NativeUpdateRegressions(unittest.TestCase):
                                      '--wait-seconds', '3', check=None)
                 fixture.on_restart = None
                 self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
-                self.assertTrue(migrated['seen'], 'schema 2 build must start and change schema before health fails')
+                self.assertTrue(migrated['seen'], 'the build with another schema must start and change schema before health fails')
                 self.assertEqual(fixture.installed.read_bytes(), fixture.installed_bytes)
                 self.assertEqual(fixture.wait_ready(prior), prior)
                 restored = json.loads(urllib.request.urlopen(
                     f'http://127.0.0.1:{fixture.service_port}/healthz').read())
-                self.assertEqual(restored['schema'], 1)
-                self.assertEqual(json.loads(schema_path.read_text())['schema'], 1)
+                self.assertEqual(restored['schema'], DATA_SCHEMA)
+                self.assertEqual(json.loads(schema_path.read_text())['schema'], DATA_SCHEMA)
                 with sqlite3.connect(fixture.service_state / 'executions.sqlite3') as db:
                     row = db.execute('SELECT id FROM tasks WHERE id=?', (seeded,)).fetchone()
                     self.assertIsNotNone(row)
@@ -1235,9 +1155,9 @@ class NativeUpdateRegressions(unittest.TestCase):
                 assert_refused(*fixture.prepare_args('1.3.0')[:-4], env=lookups)
                 self.assertFalse((feed / 'access.log').exists())
                 self.assertFalse(fixture.update_dir.exists())
-                self.approve_candidate(fixture, '1.3.0', schema=1, approve=False)
+                self.approve_candidate(fixture, '1.3.0', approve=False)
             # A transaction left by a version that did not ask: cancel only.
-            self.approve_candidate(fixture, '1.3.0', schema=1)
+            self.approve_candidate(fixture, '1.3.0')
             write_private(fixture.candidate_package.parent / fixture.artifact_name, fixture.artifact_bytes)
             transaction = fixture.prepare('1.3.0')
             store.unlink()
@@ -1264,14 +1184,14 @@ class NativeUpdateRegressions(unittest.TestCase):
         """An installed relay with one approved, signed, not yet prepared release."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        old_bytes = DEFAULT_BINARY.read_bytes()
+        old_bytes = BINARY.read_bytes()
         fixture = NativeFixture(self, Path(tmp.name).resolve(), old_bytes, old_bytes + b'\n# approved update build\n')
         self.addCleanup(fixture.cleanup)
         fixture.install()
         fixture.wait_ready()
         fixture.write_release('1.3.0')
         if approve:
-            self.approve_candidate(fixture, '1.3.0', schema=1)
+            self.approve_candidate(fixture, '1.3.0')
             write_private(fixture.candidate_package.parent / fixture.artifact_name, fixture.artifact_bytes)
         return fixture
 
@@ -1283,7 +1203,7 @@ class NativeUpdateRegressions(unittest.TestCase):
         self.assertEqual(self.release_listing(fixture)['approved']['version'], '1.3.0')
         self.assertIsNone(self.release_listing(fixture)['lastUpdate'])
         transaction = fixture.prepare('1.3.0')
-        self.approve_candidate(fixture, '1.4.0', schema=1, sequence=22, approve=False)
+        self.approve_candidate(fixture, '1.4.0', sequence=22, approve=False)
         self.assertEqual(self.release_listing(fixture)['pending'][0]['state'], 'newer_available')
         store = fixture.update_dir.parent / 'release-notices.sqlite3'
         with sqlite3.connect(store) as db:
@@ -1301,7 +1221,7 @@ class NativeUpdateRegressions(unittest.TestCase):
         self.assertEqual(fixture.installed.read_bytes(), fixture.candidate_bytes)
         self.assert_recorded(fixture, '1.3.0', 'activated')
         self.assertEqual(self.release_listing(fixture)['pending'][0]['state'], 'noticed')
-        self.approve_candidate(fixture, '1.4.0', schema=1, sequence=22)
+        self.approve_candidate(fixture, '1.4.0', sequence=22)
         self.assertEqual(self.release_listing(fixture)['approved']['version'], '1.4.0')
 
     def test_recovered_interrupted_update_is_recorded_as_failed(self):
@@ -1326,14 +1246,14 @@ class NativeUpdateRegressions(unittest.TestCase):
         finally:
             os.close(master)
             os.close(slave)
-        self.approve_candidate(fixture, '1.3.0', schema=1)
+        self.approve_candidate(fixture, '1.3.0')
         transaction = prepare('1.3.0')
         fixture.cli('release', 'apply-native', '--transaction-id', transaction, '--wait-seconds', '5')
         self.assert_recorded(fixture, '1.3.0', 'activated')
 
-    def approve_candidate(self, fixture, version, schema=2, sequence=21, approve=True,
+    def approve_candidate(self, fixture, version, schema=DATA_SCHEMA, sequence=21, approve=True,
                           artifact_bytes=b'schema-2 fixture artifact'):
-        example = ROOT / 'rust/relay/target/debug/examples/release_metadata_fixture'
+        example = TARGET / 'debug/examples/release_metadata_fixture'
         if not example.exists():
             subprocess.run(['cargo', 'build', '--locked', '--manifest-path',
                             str(ROOT / 'rust/relay/Cargo.toml'), '--example',
@@ -1422,9 +1342,7 @@ class NativeUpdateRegressions(unittest.TestCase):
     @contextlib.contextmanager
     def install_fixture(self, through_symlink=False):
         """An installed service with the next release approved and on the feed."""
-        previous, target = os.environ.get('RELAY_PREVIOUS_NATIVE_BINARY'), os.environ.get('RELAY_NATIVE_BINARY')
-        old = Path(previous or DEFAULT_BINARY).read_bytes()
-        new = Path(target).read_bytes() if target else old + b'\n# native update test build\n'
+        old, new = two_builds()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             fixture = NativeFixture(self, root, old, new)
@@ -1443,7 +1361,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                 packed = io.BytesIO()
                 with tarfile.open(fileobj=packed, mode='w:gz', compresslevel=1) as archive:
                     archive.add(fixture.candidate_package, arcname=stem)
-                self.approve_candidate(fixture, '1.3.0', schema=1, artifact_bytes=packed.getvalue())
+                self.approve_candidate(fixture, '1.3.0', artifact_bytes=packed.getvalue())
                 # What `prepare-native` asks GitHub for, served by the same feed.
                 feed = root / 'feed'
                 write_private(feed / 'release.json', json.dumps({
@@ -1486,6 +1404,9 @@ class NativeUpdateRegressions(unittest.TestCase):
             self.assertEqual(fixture.wait_ready(fixture.target_commit), fixture.target_commit)
             fixture.submit('after install')
             self.assertFalse(fixture.downloads.exists(), 'an installed release leaves no download')
+            previous = fixture.update_dir / 'previous'
+            self.assertEqual(json.loads((previous / 'version.json').read_text())['revision']['commit'], fixture.prior)
+            self.assertEqual((previous / 'package/agent-relay').read_bytes(), fixture.installed_bytes)
 
     def test_install_of_an_unhealthy_release_ends_on_the_old_version(self):
         # The CLI is started through a symlink, as from a folder on PATH.
@@ -1528,7 +1449,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.install()
                 revision = fixture.wait_ready()
                 fixture.write_release()
-                self.approve_candidate(fixture, '1.2.3', schema=1)
+                self.approve_candidate(fixture, '1.2.3')
                 base = self.crash_prepare(fixture, 'hold_before')
                 self.assertEqual(base['revision'], revision)
                 exact_tx, exact_req = base['transactionId'], base['requestId']

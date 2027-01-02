@@ -2,10 +2,20 @@ use crate::engine::Engine;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     thread,
     time::Duration,
 };
+
+const CAUSE_LINES: usize = 3;
+const CAUSE_LINE_CHARS: usize = 300;
+static QUOTA_REPORT: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r"(?i)\b(?:usage[ _-]?limit|rate[ _-]?limit|quota[ \t]+(?:exceeded|reached)|too many requests|",
+        r"(?:http(?:/\d+(?:\.\d+)?)?|status|error|code)[ /:=]*429)\b"
+    ))
+    .unwrap()
+});
 
 fn parse_rfc3339_ms(s: Option<&str>) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(s?).ok().map(|dt| dt.timestamp_millis())
@@ -90,6 +100,22 @@ fn sample_step_resources(engine: &Engine, tasks: &[(u16, Value)], prev: &Value) 
     }
 }
 
+fn short_cause(task: &Value) -> String {
+    let error = task["error"].as_str().unwrap_or("");
+    let label = if QUOTA_REPORT.is_match(error) { "agent_quota: " } else { "" };
+    if task["status"] == "timed_out" {
+        return format!("{label}{}", error.lines().next().unwrap_or(""));
+    }
+    let output = task["output"].as_str().unwrap_or("");
+    let mut cause: Vec<String> = Vec::new();
+    for text in [error, output] {
+        let lines: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+        let last = &lines[lines.len().saturating_sub(CAUSE_LINES)..];
+        cause.extend(last.iter().map(|line| line.chars().take(CAUSE_LINE_CHARS).collect()));
+    }
+    format!("{label}{}", cause.join("\n"))
+}
+
 fn stamp() -> String {
     chrono::Utc::now().to_rfc3339()
 }
@@ -139,7 +165,7 @@ fn acquire_step_holds(engine: &Arc<Engine>, workflow_id: &str, step: &Value, ste
                         out.push(entry);
                     }
                 }
-                Err(e) => eprintln!("relay: dependency hold for workflow {workflow_id} step {step_id} object {object_id} failed: {e}"),
+                Err(e) => log!("dependency hold for workflow {workflow_id} step {step_id} object {object_id} failed: {e}"),
             }
         }
     }
@@ -156,7 +182,7 @@ fn reacquire_persisted_holds(engine: &Arc<Engine>, workflow_id: &str, step: &Val
     for entry in step["_outputDeps"].as_array().into_iter().flatten() {
         if let Some(object_id) = entry["objectId"].as_str() {
             if let Err(e) = engine.output_store().acquire_dependency_hold(workflow_id, step_id, object_id) {
-                eprintln!("relay: re-acquiring dependency hold for workflow {workflow_id} step {step_id} failed: {e}");
+                log!("re-acquiring dependency hold for workflow {workflow_id} step {step_id} failed: {e}");
             }
         }
     }
@@ -314,6 +340,7 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                     .unwrap_or_else(|| vec![Value::Null]);
                 let mut ids = Vec::new();
                 let mut error = None;
+                let mut project = Value::Null;
                 for (index, item) in items.iter().enumerate() {
                     {
                         let current = run.lock().unwrap();
@@ -361,12 +388,18 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                         break;
                     }
                     ids.push(result["id"].clone());
+                    if project.is_null() {
+                        project = result["projectId"].clone();
+                    }
                 }
                 if error.is_some() {
                     cancel(&engine, &ids);
                 }
                 let cancel_ids = ids.clone();
                 let accepted = save(&run, |v| {
+                    if v["projectId"].is_null() {
+                        v["projectId"] = project;
+                    }
                     let s = &mut v["steps"][i];
                     if s["startedAt"].is_null() {
                         s["startedAt"] = json!(stamp());
@@ -465,6 +498,15 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                     let failure = tasks.iter().find(|(_, t)| {
                         matches!(t["status"].as_str().unwrap_or(""), "failed" | "timed_out")
                     });
+                    let outputs: Vec<&str> = tasks
+                        .iter()
+                        .map(|(_, t)| t["output"].as_str().unwrap_or(""))
+                        .collect();
+                    let output = if s["foreach"].is_array() {
+                        serde_json::to_string(&outputs).unwrap()
+                    } else {
+                        outputs[0].to_owned()
+                    };
                     let retries = s["_retries"].as_u64().unwrap_or(0);
                     if let Some((_, t)) = failure {
                         if retries < s["retries"].as_u64().unwrap_or(0).min(5) {
@@ -472,22 +514,14 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                             s["status"] = json!("ready");
                         } else {
                             s["status"] = json!("failed");
-                            s["error"] = t["error"].clone();
+                            s["output"] = json!(output);
+                            s["error"] = json!(short_cause(t));
                             s["errorDetail"] = t["error"].clone();
                         }
                     } else if tasks.iter().any(|(_, t)| t["status"] == "cancelled") {
                         s["status"] = json!("cancelled");
                         s["error"] = json!("task_cancelled");
                     } else {
-                        let outputs: Vec<String> = tasks
-                            .iter()
-                            .map(|(_, t)| t["output"].as_str().unwrap_or("").to_string())
-                            .collect();
-                        let output = if s["foreach"].is_array() {
-                            serde_json::to_string(&outputs).unwrap()
-                        } else {
-                            outputs[0].clone()
-                        };
                         s["output"] = json!(output);
                         let fail = s["failIfOutputMatches"]
                             .as_str()

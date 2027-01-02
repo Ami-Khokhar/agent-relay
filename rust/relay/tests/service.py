@@ -1,29 +1,13 @@
 #!/usr/bin/env python3
 """Integration tests for the native relay service (build agent-relay first)."""
-from abort import Abort
-from recover import Recover
-from update_state import UpdateState
-from revision_build import RevisionBuild
-from native_update import NativeUpdate, NativeUpdateRegressions
-from artifact_update import ArtifactUpdate
-from release_rehearsal import ReleaseRehearsal
-from release_updates import ReleaseUpdates
-from signed_publish import SignedPublish
-from update_flow import UpdateFlow
-from events import EventServiceTest
-from peers import DeviceTrustTest
-from delivery_peers import DurableDeliveryTest
-from remote_tasks import RemoteTaskTest
-from workspace import WorkspaceTest
 import base64
 import json
 import sqlite3
 import hashlib
-from unittest.mock import patch
 import http.client
-import http.server
 import threading
 import os
+import queue
 from pathlib import Path
 import socket
 import shutil
@@ -32,30 +16,12 @@ import sys
 import tempfile
 import time
 import unittest
-import urllib.error
-import urllib.request
 
-ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT / 'src'))
-sys.path.insert(0, str(ROOT / 'test'))
-from relay_helpers import Relay, PYTHON
-import artifact_store
-from execution_history import ExecutionHistory
-import delivery
-import team_history
-from teams import TeamStore
-from mcp_skills import PREFIX, VERSION, EXTENSION, URI_ROOT, FILES
-
-def _native_binary():
-    override = os.environ.get('AGENT_RELAY_NATIVE_BIN')
-    if override:
-        return Path(override)
-    target = Path(os.environ.get('CARGO_TARGET_DIR', Path(__file__).resolve().parents[1] / 'target'))
-    return target / 'debug/agent-relay'
-
-
-BIN = _native_binary()
-TOKEN = 'integration-test-token'
+from helper import (BINARY as BIN, ROOT, TOKEN, Artifactd, Relay, Teams, close_admission, copy_python_state, free_port,
+                    owned_worktree, send_json, start_http_server, stop_http_server)
+from failed_claim_cases import FailedClaimCases
+import python_state
+from update_flow import run_on_terminal
 
 
 def outcome_cursor_payload(cursor):
@@ -67,11 +33,14 @@ def outcome_cursor_payload(cursor):
     return json.loads(base64.urlsafe_b64decode(padded))
 
 
-class ServiceTest(unittest.TestCase):
+def approve_proposal(env, proposal_id):
+    return run_on_terminal([str(BIN), 'preferences', 'approve', proposal_id], env, b'yes\n')[0]
+
+
+class ServiceTest(FailedClaimCases, unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        agents = Path(self.tmp.name) / 'agents.json'
         source_repo = Path(self.tmp.name) / 'source-repo'
         self.source_repo = source_repo
         self.source_commit = None
@@ -264,57 +233,30 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.remote_finished = []
         received = self.received
         remote_finished = self.remote_finished
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_POST(self):
-                parsed = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-                if parsed.get('operation') == 'probeSession':
-                    ref = parsed.get('harnessRef', '')
-                    if ref.startswith('garbage-'):
-                        body, ctype = b'not json', 'text/plain'
-                    else:
-                        status = 'busy' if ref.startswith('busy-') else 'expired' if ref.startswith('expired-') else 'unknown' if ref.startswith('unknown-') else 'idle'
-                        body = json.dumps({'protocolVersion': 'relay.adapter/v1', 'operation': 'probeSession', 'status': status, 'harnessRef': 'different-ref' if ref.startswith('mismatch-') else ref, 'workspace': parsed.get('workspace', ''), 'canSteer': ref.startswith('steer-')}).encode()
-                        ctype = 'application/json'
-                    self.send_response(200); self.send_header('Content-Type', ctype); self.send_header('Content-Length', str(len(body)))
-                    self.end_headers(); self.wfile.write(body); return
-                received.append((parsed, dict(self.headers)))
-                if parsed.get('task', {}).get('input') == 'remote-slow':
-                    time.sleep(2)
-                    remote_finished.append(parsed['task']['id'])
-                body = json.dumps({'protocolVersion': 'relay.adapter/v1', 'status': 'completed', 'output': 'remote late' if parsed.get('task', {}).get('input') == 'remote-slow' else 'http success'}).encode()
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            def log_message(self, *args):
-                pass
-        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-        # This fixture starts once per test, so keep server.shutdown polling short.
-        thread = threading.Thread(
-            target=lambda: server.serve_forever(poll_interval=0.02), daemon=True)
-        thread.start()
 
-        def stop_server():
-            server.shutdown()
-            thread.join()
-            server.server_close()
-        self.addCleanup(stop_server)
-        # Reserve the daemon port only after the adapter server has bound,
-        # and hold the reservation until just before the daemon binds it.
-        # Picking and freeing a port first let the adapter take the same
-        # ephemeral port on Linux. The daemon then could not bind, and
-        # /v1/status hit the adapter, whose 501 HTML reply is not JSON.
-        daemon_port_sock = socket.socket()
-        daemon_port_sock.bind(('127.0.0.1', 0))
-        self.port = daemon_port_sock.getsockname()[1]
-        self.addCleanup(daemon_port_sock.close)
-        agents.write_text(json.dumps({'agents': [
+        def adapter(request):
+            parsed = json.loads(request.rfile.read(int(request.headers['Content-Length'])))
+            if parsed.get('operation') == 'probeSession':
+                ref = parsed.get('harnessRef', '')
+                if ref.startswith('garbage-'):
+                    return send_json(request, 200, b'not json')
+                status = 'busy' if ref.startswith('busy-') else 'expired' if ref.startswith('expired-') else 'unknown' if ref.startswith('unknown-') else 'idle'
+                return send_json(request, 200, {'protocolVersion': 'relay.adapter/v1', 'operation': 'probeSession', 'status': status, 'harnessRef': 'different-ref' if ref.startswith('mismatch-') else ref, 'workspace': parsed.get('workspace', ''), 'canSteer': ref.startswith('steer-')})
+            received.append((parsed, dict(request.headers)))
+            slow = parsed.get('task', {}).get('input') == 'remote-slow'
+            if slow:
+                time.sleep(2)
+                remote_finished.append(parsed['task']['id'])
+            send_json(request, 200, {'protocolVersion': 'relay.adapter/v1', 'status': 'completed', 'output': 'remote late' if slow else 'http success'})
+        server, adapter_port = start_http_server(adapter)
+        self.addCleanup(stop_http_server, server)
+        self.port = free_port()
+        registry = [
             {'id': 'lead', 'type': 'stdio', 'command': sys.executable,
              'args': [str(worker)], 'delegateTo': ['echo'],
              'env': {'RELAY_URL': 'http://127.0.0.1:%d' % self.port,
                      'RESULT_FILE': str(self.worker_result)}},
-            {'id': 'http', 'type': 'http', 'url': 'http://127.0.0.1:%d/' % server.server_port},
+            {'id': 'http', 'type': 'http', 'url': 'http://127.0.0.1:%d/' % adapter_port},
             {'id': 'readonly-command', 'type': 'command', 'command': '/bin/echo',
              'readOnly': {'args': ['--read-only'], 'inputSeparator': '--'}},
             {'id': 'readonly', 'type': 'stdio', 'command': sys.executable,
@@ -325,7 +267,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             {'id': 'rootless', 'type': 'stdio', 'command': sys.executable,
              'args': [str(readonly_worker)], 'readOnly': {'sandbox': True}},
             {'id': 'echo', 'type': 'command', 'command': '/bin/echo'},
-            {'id': 'fail', 'type': 'command', 'command': '/bin/false'},
+            {'id': 'fail', 'type': 'command', 'command': '/usr/bin/false'},
             {'id': 'slow', 'type': 'command', 'command': '/bin/sh',
              'args': ['-c', 'sleep 2; echo "$0"']},
             {'id': 'team-worker', 'type': 'stdio', 'command': sys.executable,
@@ -336,8 +278,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             {'id': 'probe-stdio', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'sessionResume': {'enabled': True}, 'env': {'PROBE_CONTROL_FILE': str(self.probe_control), 'RESUME_LOG_FILE': str(self.resume_log), 'STEER_LOG_FILE': str(self.steer_log), 'ADAPTER_LOG_FILE': str(self.adapter_log), 'PROBE_GATE_DIR': str(self.probe_gate_dir)}},
             {'id': 'probe-steer', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'sessionResume': {'enabled': True, 'canSteer': True}, 'env': {'PROBE_CONTROL_FILE': str(self.probe_control), 'RESUME_LOG_FILE': str(self.resume_log), 'STEER_LOG_FILE': str(self.steer_log), 'ADAPTER_LOG_FILE': str(self.adapter_log), 'PROBE_GATE_DIR': str(self.probe_gate_dir)}},
             {'id': 'probe-noopt', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'env': {'PROBE_CONTROL_FILE': str(self.probe_control)}},
-            {'id': 'probe-http', 'type': 'http', 'url': 'http://127.0.0.1:%d/' % server.server_port, 'sessionResume': {'enabled': True}},
-            {'id': 'probe-http-steer', 'type': 'http', 'url': 'http://127.0.0.1:%d/' % server.server_port, 'sessionResume': {'enabled': True, 'canSteer': True}},
+            {'id': 'probe-http', 'type': 'http', 'url': 'http://127.0.0.1:%d/' % adapter_port, 'sessionResume': {'enabled': True}},
+            {'id': 'probe-http-steer', 'type': 'http', 'url': 'http://127.0.0.1:%d/' % adapter_port, 'sessionResume': {'enabled': True, 'canSteer': True}},
             {'id': 'cancel-branch', 'type': 'stdio', 'command': sys.executable,
              'args': [str(cancel_branch)], 'delegateTo': ['echo', 'cancel-child', 'cancel-remote'],
              'env': {'BRANCH_FILE': str(self.branch_file)}},
@@ -347,40 +289,19 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             {'id': 'cancel-grandchild', 'type': 'stdio', 'command': sys.executable,
              'args': [str(cancel_grandchild)],
              'env': {'GRANDCHILD_TOKEN_FILE': str(self.grandchild_token_file)}},
-            {'id': 'cancel-remote', 'type': 'http', 'url': 'http://127.0.0.1:%d/' % server.server_port},
-        ]}))
-        self.env = dict(os.environ, XDG_STATE_HOME=self.tmp.name, AGENT_RELAY_STATE_DIR=self.tmp.name,
-                        AGENT_RELAY_TOKEN=TOKEN, AGENT_RELAY_PORT=str(self.port),
-                        AGENT_ARTIFACTS_DIR=str(Path(self.tmp.name) / 'artifacts'),
-                        AGENT_RELAY_AGENTS_FILE=str(agents), A2A_AGENTS_FILE=str(agents),
-                        AGENT_RELAY_MAX_ACTIVE='1',
-                        # An empty path turns a probe off: a busy machine would refuse every workflow.
-                        AGENT_RELAY_SYSCTL='', AGENT_RELAY_PMSET='',
-                        AGENT_RELAY_PREFERENCES_FILE=str(Path(self.tmp.name) / 'preferences.json'))
-        # The daemon must start as owner; a caller shell's worker tokens and relay URL are not the test's.
-        for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID', 'AGENT_RELAY_URL'):
-            self.env.pop(key, None)
-        self.proc = None
+            {'id': 'cancel-remote', 'type': 'http', 'url': 'http://127.0.0.1:%d/' % adapter_port},
+        ]
         # Cleanups run last first: stop the daemon, then wait out its probe adapters, then
         # remove the folder they write into.
         self.addCleanup(self._wait_for_probe_workers)
+        self.relay = Relay(registry, folder=self.tmp.name, port=self.port, env={
+            'XDG_STATE_HOME': self.tmp.name, 'AGENT_RELAY_STATE_DIR': self.tmp.name, 'AGENT_RELAY_MAX_ACTIVE': '1'})
         self.addCleanup(self.stop)
-        daemon_port_sock.close()
-        self.start()
+        self.env, self.proc = self.relay.env, self.relay.proc
 
     def start(self):
-        self.proc = subprocess.Popen([str(BIN), 'serve'], env=self.env,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                self.fail('daemon exited: ' + self.proc.stderr.read().decode())
-            try:
-                self.request('GET', '/v1/status')
-                return
-            except (OSError, urllib.error.URLError, json.JSONDecodeError):
-                time.sleep(.05)
-        self.fail('daemon did not start')
+        self.relay.start()
+        self.proc = self.relay.proc
 
     def _wait_for_probe_workers(self):
         # Adapters run in process groups of their own, so they outlive the daemon: an automatic
@@ -392,29 +313,15 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             time.sleep(.05)
 
     def stop(self):
-        if self.proc:
-            if self.proc.poll() is None:
-                self.proc.terminate()
-                try:
-                    self.proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    self.proc.kill()
-                    self.proc.wait()
-            self.proc.stderr.close()
-            self.proc = None
+        self.relay.stop()
 
-    def request(self, method, path, body=None, token=TOKEN, timeout=5):
-        headers = {'Content-Type': 'application/json'}
-        if token is not None:
-            headers['Authorization'] = 'Bearer ' + token
-        req = urllib.request.Request('http://127.0.0.1:%d%s' % (self.port, path),
-                                     data=None if body is None else json.dumps(body).encode(),
-                                     headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as response:
-                return response.status, json.load(response)
-        except urllib.error.HTTPError as e:
-            return e.code, json.loads(e.read())
+    def artifactd(self):
+        service = Artifactd(self.env['AGENT_ARTIFACTS_DIR'])
+        self.addCleanup(service.stop)
+        return service
+
+    def request(self, method, path, body=None, token=TOKEN, timeout=10):
+        return self.relay.request(method, path, body, token, timeout=timeout)
 
     def submit(self, agent='echo', text='hello', **extra):
         status, task = self.request('POST', '/v1/tasks', dict(agentId=agent, input=text, **extra))
@@ -532,10 +439,14 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             return db.execute('SELECT status, stale, acknowledgedAt, delegator FROM task_outcomes WHERE taskId=?',
                               (task_id,)).fetchone()
 
-    def set_python_policy(self, changes):
-        script = "import delegation_preferences as p; p.set_policy(" + repr(changes) + ")"
-        env = dict(self.env, PYTHONPATH=str(Path(__file__).resolve().parents[3] / 'src'))
-        subprocess.run([sys.executable, '-c', script], env=env, check=True)
+    def set_policy(self, changes, scope='global'):
+        path = Path(self.env['AGENT_RELAY_PREFERENCES_FILE'])
+        document = json.loads(path.read_text()) if path.exists() else {
+            'version': 1, 'revision': 0, 'policies': {}, 'history': [], 'proposals': []}
+        document['revision'] += 1
+        document['policies'].setdefault(scope, {'expiresAt': None, 'changes': {}})['changes'].update(changes)
+        path.write_text(json.dumps(document))
+        path.chmod(0o600)
 
     def init_dispatch_repo(self):
         self.source_repo.mkdir(exist_ok=True)
@@ -558,38 +469,22 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.fail('workflow did not finish: %s' % value)
 
     def test_imports_python_workflow_history_without_replaying(self):
-        self.stop()
-        python = Relay({'id': 'echo', 'command': PYTHON, 'args': ['-c', 'import sys; print(sys.argv[1])']},
-                       env={'AGENT_RELAY_STATE_DIR': self.tmp.name})
-        self.addCleanup(python.close)
-        status, submitted = python.request('POST', '/v1/workflows', {'name': 'legacy', 'steps': [
-            {'id': 'first', 'agentId': 'echo', 'input': 'original'},
-            {'id': 'second', 'agentId': 'echo', 'needs': ['first'], 'input': '{{first.output}}'},
-        ]})
-        self.assertEqual(status, 202)
-        deadline = time.time() + 15
-        while time.time() < deadline:
-            _, original = python.request('GET', '/v1/workflows/' + submitted['id'])
-            if original['status'] == 'completed':
-                break
-            time.sleep(.02)
-        self.assertEqual(original['status'], 'completed')
-        python.close()
-        self.start()
-        path = Path(self.tmp.name) / 'workflows' / (submitted['id'] + '.jsonl')
+        copy_python_state(Path(self.tmp.name) / 'python')
+        shutil.copytree(Path(self.tmp.name) / 'python/relay/workflows', Path(self.tmp.name) / 'workflows')
+        path = Path(self.tmp.name) / 'workflows' / (python_state.WORKFLOW + '.jsonl')
         journal = path.read_bytes()
-        before = self.request('GET', '/v1/history/tasks?workflowId=' + submitted['id'])[1]['tasks']
-        status, imported = self.request('GET', '/v1/workflows/' + submitted['id'])
+        before = self.request('GET', '/v1/history/tasks?workflowId=' + python_state.WORKFLOW)[1]['tasks']
+        status, imported = self.request('GET', '/v1/workflows/' + python_state.WORKFLOW)
         self.assertEqual(status, 200, imported)
         self.assertEqual(imported['status'], 'completed')
-        self.assertEqual([s['output'] for s in imported['steps']], [s['output'] for s in original['steps']])
-        self.assertEqual(self.request('GET', '/v1/workflows/' + submitted['id'])[1], imported)
-        self.assertIn(submitted['id'], [v['id'] for v in self.request('GET', '/v1/workflows')[1]['workflows']])
-        self.assertEqual(self.request('POST', '/v1/workflows/' + submitted['id'] + '/resume')[0], 409)
-        self.assertEqual(self.request('DELETE', '/v1/workflows/' + submitted['id'])[0], 409)
+        self.assertEqual([s['output'] for s in imported['steps']], ['original', 'original'])
+        self.assertEqual(self.request('GET', '/v1/workflows/' + python_state.WORKFLOW)[1], imported)
+        self.assertIn(python_state.WORKFLOW, [v['id'] for v in self.request('GET', '/v1/workflows')[1]['workflows']])
+        self.assertEqual(self.request('POST', '/v1/workflows/' + python_state.WORKFLOW + '/resume')[0], 409)
+        self.assertEqual(self.request('DELETE', '/v1/workflows/' + python_state.WORKFLOW)[0], 409)
         self.assertEqual(path.read_bytes(), journal)
-        self.assertFalse((Path(self.tmp.name) / 'workflows-native' / (submitted['id'] + '.json')).exists())
-        self.assertEqual(self.request('GET', '/v1/history/tasks?workflowId=' + submitted['id'])[1]['tasks'], before)
+        self.assertFalse((Path(self.tmp.name) / 'workflows-native' / (python_state.WORKFLOW + '.json')).exists())
+        self.assertEqual(self.request('GET', '/v1/history/tasks?workflowId=' + python_state.WORKFLOW)[1]['tasks'], before)
 
         bad_id = 'wf-' + 'f' * 32
         bad = path.parent / (bad_id + '.jsonl')
@@ -701,8 +596,11 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(steps['dependent']['status'], 'skipped')
         self.assertEqual(steps['dependent']['taskIds'], [])
 
-    def test_python_preferences_enforce_timeout_and_concurrency(self):
-        self.set_python_policy({'concurrency': 1, 'timeoutMs': 500})
+    def test_preferences_enforce_timeout_and_concurrency(self):
+        self.env['AGENT_RELAY_MAX_ACTIVE'] = '2'
+        self.stop()
+        self.start()
+        self.set_policy({'concurrency': 1, 'timeoutMs': 500})
         self.assertEqual(self.request('POST', '/v1/tasks',
                                      {'agentId': 'slow', 'input': 'x', 'timeoutMs': 501})[0], 400)
         first = self.submit('slow')
@@ -712,8 +610,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(self.wait(first)['status'], 'timed_out')
         self.assertEqual(self.wait(second)['status'], 'timed_out')
 
-    def test_python_depth_policy_and_worker_owner_restrictions(self):
-        self.set_python_policy({'maxDepth': 0})
+    def test_depth_policy_and_worker_owner_restrictions(self):
+        self.set_policy({'maxDepth': 0})
         root = self.submit('lead', 'expect-depth-rejection')
         self.assertEqual(self.wait(root)['status'], 'completed')
         info = json.loads(self.worker_result.read_text())
@@ -725,37 +623,30 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                                                '?taskId=' + info['parent']: 200,
                                                '?taskId=wrong': 403, '?sessionId=other': 403})
 
-    def test_proposal_round_trip_with_python(self):
-        self.set_python_policy({'concurrency': 1})
+    def test_proposal_round_trip(self):
+        self.set_policy({'concurrency': 1})
         status, proposal = self.request('POST', '/v1/delegation/proposals',
                                         {'changes': {'timeoutMs': 250}, 'reason': 'test'})
         self.assertEqual(status, 201)
         status, history = self.request('GET', '/v1/delegation/history')
         self.assertEqual(status, 200)
-        self.assertIn(proposal['id'], json.dumps(history))
+        self.assertEqual([entry['details']['id'] for entry in history['history']], [proposal['id']])
         self.assertIn(self.request('POST', '/v1/delegation/approve',
                                    {'proposalId': proposal['id']})[0], (404, 405))
-        env = dict(self.env, PYTHONPATH=str(Path(__file__).resolve().parents[3] / 'src'))
-        script = ("import delegation_preferences as p; "
-                  "assert p.proposals()[-1]['id'] == " + repr(proposal['id']) + "; "
-                  "p.approve(" + repr(proposal['id']) + ")")
-        subprocess.run([sys.executable, '-c', script], env=env, check=True)
+        self.assertEqual(approve_proposal(self.env, proposal['id']), 0)
         self.assertEqual(self.wait(self.submit('slow'))['status'], 'timed_out')
 
     def test_replay_after_timeout_cap_tightens(self):
-        self.set_python_policy({'timeoutMs': 2000})
+        self.set_policy({'timeoutMs': 2000})
         original = self.submit('slow', requestId='policy-replay', timeoutMs=1500)
-        self.set_python_policy({'timeoutMs': 100})
+        self.set_policy({'timeoutMs': 100})
         replay = self.submit('slow', requestId='policy-replay', timeoutMs=1500)
         self.assertEqual(replay['id'], original['id'])
 
     def test_workspace_and_session_policy_overrides(self):
-        env = dict(self.env, PYTHONPATH=str(Path(__file__).resolve().parents[3] / 'src'))
-        script = ("import delegation_preferences as p; "
-                  "p.set_policy({'timeoutMs': 900}); "
-                  "p.set_policy({'timeoutMs': 600}, workspace=" + repr(self.tmp.name) + "); "
-                  "p.set_policy({'timeoutMs': 300}, session_id='scope-test')")
-        subprocess.run([sys.executable, '-c', script], env=env, check=True)
+        self.set_policy({'timeoutMs': 900})
+        self.set_policy({'timeoutMs': 600}, 'workspace:' + self.tmp.name)
+        self.set_policy({'timeoutMs': 300}, 'session:scope-test')
         from urllib.parse import urlencode
         path = '/v1/delegation/policy?'
         status, value = self.request('GET', path + urlencode({'workspace': self.tmp.name}))
@@ -917,10 +808,10 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         wait_logged(task['id'])
         self.assertEqual(logged(task['id'])[0]['triggerId'], 'task-outcome:' + task['id'])
         deadline = time.monotonic() + 8
-        while resume(sid, task['id'])[1].get('state') != 'accepted' and time.monotonic() < deadline:
+        while task['id'] in pending_ids() and time.monotonic() < deadline:
             time.sleep(.05)
-        self.assertEqual(resume(sid, task['id'])[1]['state'], 'accepted')
         self.assertNotIn(task['id'], pending_ids())
+        self.assertEqual(resume(sid, task['id'])[1]['state'], 'accepted')
         self.assertEqual(len(logged(task['id'])), 1)
         sid_nc = named('resume no consent')
         task_nc = done(sid_nc)
@@ -2881,164 +2772,43 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         task = self.submit('slow', 'timeout', timeoutMs=100)
         self.assertEqual(self.wait(task)['status'], 'timed_out')
 
-    @unittest.skipUnless(sys.platform.startswith('linux'), 'systemd fixture')
-    def test_inspect_native_service_definition_without_manager_calls(self):
-        root = Path(self.tmp.name) / 'native identity'
-        home, package, fake = root / 'home', root / 'package %', root / 'fake'
-        for directory in (home, package, fake):
-            directory.mkdir(parents=True, mode=0o700)
-        binary = package / 'agent-relay'
-        shutil.copy2(BIN, binary)
-        installer = package / 'install-native-service.sh'
-        shutil.copy2(ROOT / 'scripts/install-native-service.sh', installer)
-        token, agents = home / 'private token', home / 'agents.json'
-        token.write_text('synthetic-secret')
-        token.chmod(0o600)
-        agents.write_text('{"agents": []}')
-        log = root / 'manager.log'
-        manager = fake / 'systemctl'
-        manager.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$FAKE_MANAGER_LOG"\n'
-                           'case "$*" in *" show "*) echo not-found;; esac\nexit 0\n')
-        manager.chmod(0o755)
-        # This manager starts nothing. The port answers once the definition is written.
-        curl = fake / 'curl'
-        curl.write_text('#!/bin/sh\n[ -e "$HOME/.config/systemd/user/agent-relay-native.service" ] || exit 7\n')
-        curl.chmod(0o755)
-        env = dict(self.env, HOME=str(home), PATH=str(fake) + os.pathsep + os.environ['PATH'],
-                   FAKE_MANAGER_LOG=str(log))
-        for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID'):
-            env.pop(key, None)
-        installed = subprocess.run([str(installer), 'install', '--token-file', str(token),
-                                    '--agents-file', str(agents), '--port', '43512'],
-                                   env=env, capture_output=True, text=True, timeout=10)
-        self.assertEqual(installed.returncode, 0, installed.stderr)
-        calls = log.read_text()
-        def inspect(exe=binary, context=env):
-            return subprocess.run([str(exe), 'release', 'inspect-native-service'], env=context,
-                                  capture_output=True, text=True, timeout=10)
-        result = inspect()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        receipt = json.loads(result.stdout)
-        self.assertEqual((receipt['kind'], receipt['label'], receipt['port']),
-                         ('systemd', 'agent-relay-native.service', 43512))
-        self.assertNotIn('synthetic-secret', result.stdout + result.stderr)
-        self.assertNotIn(str(token), result.stdout + result.stderr)
-        self.assertEqual(log.read_text(), calls)
-        foreign = package / 'another-binary'
-        shutil.copy2(binary, foreign)
-        self.assertNotEqual(inspect(foreign).returncode, 0)
-        self.assertNotEqual(inspect(context=dict(env, AGENT_RELAY_WORKER_TOKEN='worker')).returncode, 0)
-        unit = Path(receipt['path'])
-        unit.write_text(unit.read_text() + 'ExecStartPre=/bin/false\n')
-        self.assertNotEqual(inspect().returncode, 0)
-        self.assertEqual(log.read_text(), calls)
 
-    def test_release_check_running_against_native_service(self):
-        code, health = self.request('GET', '/healthz', token=None)
-        self.assertEqual(code, 200)
-        commit = health['revision']['commit']
-        env = dict(self.env, AGENT_RELAY_URL=f'http://127.0.0.1:{self.port}',
-                   AGENT_RELAY_TOKEN='unrelated-credential')
-        env.pop('A2A_RELAY_TOKEN', None)
-        run = subprocess.run([str(BIN), 'release', 'check-running'], env=env,
-                             capture_output=True, text=True, timeout=8)
-        if commit is None:
-            self.assertNotEqual(run.returncode, 0)
-            self.assertIn('unverified', run.stderr)
-        else:
-            self.assertEqual(run.returncode, 0, run.stderr)
-            self.assertEqual(json.loads(run.stdout), {'ready': True, 'commit': commit})
-            non_loopback = subprocess.run([str(BIN), 'release', 'check-running'],
-                                          env=dict(env, AGENT_RELAY_URL='http://192.0.2.1:43124'),
-                                          capture_output=True, text=True, timeout=8)
-            self.assertNotEqual(non_loopback.returncode, 0)
-            self.assertIn('loopback', non_loopback.stderr)
-            any_address = dict(env, AGENT_RELAY_HOST='0.0.0.0')
-            any_address.pop('AGENT_RELAY_URL', None)
-            any_address.pop('A2A_RELAY_URL', None)
-            refused = subprocess.run([str(BIN), 'release', 'check-running'], env=any_address,
-                                     capture_output=True, text=True, timeout=8)
-            self.assertNotEqual(refused.returncode, 0)
-            self.assertIn('loopback', refused.stderr)
-        worker = subprocess.run([str(BIN), 'release', 'check-running'],
-                                env=dict(env, AGENT_RELAY_WORKER_TOKEN='worker'),
-                                capture_output=True, text=True, timeout=8)
-        self.assertNotEqual(worker.returncode, 0)
-        self.assertIn('owner', worker.stderr)
+    def test_history_pages_keep_their_order_for_missing_empty_and_equal_timestamps(self):
+        from urllib.parse import urlencode
+        early, late = '2026-01-01T00:00:01Z', '2026-01-01T00:00:02Z'
+        created = {'a': None, 'b': '', 'c': early, 'd': None, 'e': '', 'f': late,
+                   'g': early, 'h': None, 'i': '', 'j': late, 'k': early}
+        with sqlite3.connect(Path(self.tmp.name) / 'executions.sqlite3') as db:
+            db.executemany("INSERT INTO tasks(id,agentId,status,createdAt) VALUES(?,?,'completed',?)", [
+                (ident, 'even' if ident in 'bdfhj' else 'odd', value) for ident, value in created.items()])
+        reference = [(ident, created[ident]) for ident in 'jfkgcihedba']
 
-    def test_python_rust_python_ledger_roundtrip(self):
-        # Python creates the original ledger before the native process opens it.
-        self.stop()
-        state = Path(self.tmp.name) / 'roundtrip-state'
-        state.mkdir(mode=0o700)
-        ledger_path = state / 'executions.sqlite3'
-        ledger = ExecutionHistory(ledger_path)
-        try:
-            ledger.record({'id': 'python-root', 'rootTaskId': 'python-root', 'depth': 0,
-                           'sessionId': 'session-fixture', 'agentId': 'echo',
-                           'workflowId': 'workflow-fixture', 'stepId': 'step-fixture',
-                           'teamId': 'team-fixture', 'assignmentId': 'assignment-fixture',
-                           'participantId': 'participant-fixture', 'status': 'completed',
-                           'createdAt': '2024-01-01T00:00:00.000Z',
-                           'startedAt': '2024-01-01T00:00:01.000Z',
-                           'finishedAt': '2024-01-01T00:00:03.000Z',
-                           'input': 'sensitive fixture input', 'output': 'sensitive fixture output',
-                           '_usage': {'inputTokens': 17, 'outputTokens': 9}})
-            ledger.record({'id': 'python-child', 'parentTaskId': 'python-root',
-                           'rootTaskId': 'python-root', 'depth': 1, 'agentId': 'echo',
-                           'sessionId': 'session-fixture', 'workflowId': 'workflow-fixture',
-                           'stepId': 'child-step', 'status': 'running',
-                           'createdAt': '2024-01-01T00:00:04.000Z',
-                           'startedAt': '2024-01-01T00:00:05.000Z',
-                           'inputChars': 12, '_usage': {'inputTokens': 5}})
-        finally:
-            ledger.close()
-        self.env['AGENT_RELAY_STATE_DIR'] = str(state)
-        self.env['XDG_STATE_HOME'] = str(state)
-        self.start()
-        code, native_history = self.request('GET', '/v1/history/tasks')
-        self.assertEqual(code, 200)
-        rows = {row['id']: row for row in native_history['tasks']}
-        self.assertEqual(set(rows), {'python-root', 'python-child'})
-        root, child = rows['python-root'], rows['python-child']
-        self.assertEqual(root['status'], 'completed')
-        self.assertEqual((root['inputTokens'], root['outputTokens'], root['runtimeMs']), (17, 9, 2000))
-        self.assertEqual((root['teamId'], root['assignmentId'], root['participantId']),
-                         ('team-fixture', 'assignment-fixture', 'participant-fixture'))
-        self.assertEqual((child['parentTaskId'], child['rootTaskId'], child['depth']),
-                         ('python-root', 'python-root', 1))
-        self.assertEqual((child['sessionId'], child['workflowId'], child['stepId']),
-                         ('session-fixture', 'workflow-fixture', 'child-step'))
-        self.assertEqual(child['status'], 'interrupted')
-        self.assertIsNotNone(child['finishedAt'])
-        self.assertIsNone(child['runtimeMs'])
-        self.assertEqual(child['inputTokens'], 5)
-        self.assertNotIn('sensitive fixture', json.dumps(native_history))
-        code, usage = self.request('GET', '/v1/history/usage?workflowId=workflow-fixture')
-        self.assertEqual(code, 200)
-        self.assertEqual((usage['totals']['taskCount'], usage['totals']['inputTokens'],
-                          usage['totals']['outputTokens']), (2, 22, 9))
-        self.assertEqual(usage['totals']['outputTokensMissing'], 1)
-        created = self.submit(text='new native fixture', requestId='roundtrip-native')
-        self.assertEqual(self.wait(created)['status'], 'completed')
-        self.stop()
-        ledger = ExecutionHistory(ledger_path)
-        try:
-            rows = {row['id']: row for row in ledger.tasks({})['tasks']}
-            self.assertEqual(set(rows), {'python-root', 'python-child', created['id']})
-            self.assertEqual(rows['python-root'], root)
-            self.assertEqual(rows['python-child'], child)
-            native = rows[created['id']]
-            self.assertEqual(native['status'], 'completed')
-            self.assertEqual(native['agentId'], 'echo')
-            self.assertEqual(native['rootTaskId'], created['id'])
-            self.assertEqual(native['inputChars'], len('new native fixture'))
-            self.assertNotIn('new native fixture', json.dumps(rows))
-            totals = ledger.usage({})['totals']
-            self.assertEqual((totals['taskCount'], totals['inputTokens'], totals['outputTokens']),
-                             (3, 22, 9))
-        finally:
-            ledger.close()
+        def native(filters):
+            status, page = self.request('GET', '/v1/history/tasks?' + urlencode(filters))
+            self.assertEqual(status, 200, page)
+            return page
+
+        def cursor_after(ident, value):
+            return base64.urlsafe_b64encode(json.dumps([value or '', ident], separators=(',', ':')).encode()).decode()
+
+        for filters, idents in (({}, 'abcdefghijk'), ({'agentId': 'even'}, 'bdfhj'), ({'agentId': 'odd'}, 'acegik')):
+            expected = [row for row in reference if row[0] in idents]
+            for limit in ('1', '2', '500'):
+                with self.subTest(filters=filters, limit=limit):
+                    seen, cursor = [], None
+                    while True:
+                        page = native({**filters, 'limit': limit, **({'cursor': cursor} if cursor else {})})
+                        seen.extend((row['id'], row['createdAt']) for row in page['tasks'])
+                        self.assertLessEqual(len(seen), len(expected))
+                        cursor = page['nextCursor']
+                        if cursor is None:
+                            break
+                        self.assertEqual(cursor, cursor_after(*seen[-1]))
+                    self.assertEqual(seen, expected)
+        for position, (ident, value) in enumerate(reference, 1):
+            with self.subTest(after=ident):
+                page = native({'cursor': cursor_after(ident, value)})
+                self.assertEqual([(row['id'], row['createdAt']) for row in page['tasks']], reference[position:])
 
     def test_restart_history(self):
         task = self.submit(text='persisted', requestId='persisted-id')
@@ -3077,6 +2847,25 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         by_id = {row['id']: row for row in rows}
         self.assertEqual(by_id[running['id']]['status'], 'interrupted')
         self.assertEqual(by_id[queued['id']]['status'], 'interrupted')
+
+    def test_restart_reports_interrupted_tasks_oldest_first(self):
+        status, subscription = self.request('POST', '/v1/subscriptions', {
+            'scopeKind': 'session', 'scopeId': 'restart-order', 'lifetime': 'persistent'})
+        self.assertEqual(status, 200, subscription)
+        submitted = [self.submit('slow', str(n), sessionId='restart-order')['id'] for n in range(5)]
+        self.stop()
+        self.start()
+        for path in ('/v1/outcomes', '/v1/outcomes/pending'):
+            with self.subTest(path=path):
+                status, body = self.request('GET', path)
+                self.assertEqual(status, 200, body)
+                self.assertEqual([(row['taskId'], row['status']) for row in body['outcomes']],
+                                 [(task, 'interrupted') for task in submitted])
+        with self.subTest(path='/v1/events'):
+            status, body = self.request('GET', '/v1/events?subscriptionId=' + subscription['subscriptionId'])
+            self.assertEqual(status, 200, body)
+            self.assertEqual([event['taskId'] for event in body['events'] if event['kind'] == 'task.interrupted'],
+                             submitted)
 
     def test_persisted_delegated_task_outcomes(self):
         release = Path(self.tmp.name) / 'lead-release'
@@ -3452,6 +3241,97 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             self.assertEqual(outcomes[branch['id']], ('cancelled', 0))
             self.assertEqual(db.execute('SELECT count(*) FROM task_outcomes WHERE taskId=?', (info['child'],)).fetchone()[0], 1)
 
+    def delegated_children(self):
+        self._wait_for(self.branch_file.exists, 'the parent to delegate')
+        return json.loads(self.branch_file.read_text())
+
+    def test_an_agent_that_waits_for_a_queued_child_hears_at_once_that_its_parent_was_cancelled(self):
+        parent = self.submit('cancel-branch', 'parent work')
+        child = self.delegated_children()['child']
+        self.assertEqual(self.request('GET', '/v1/tasks/' + child)[1]['status'], 'queued')
+        call = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                'params': {'name': 'wait_task', 'arguments': {'taskId': child, 'maxWaitMs': 20000}}}
+        mcp = subprocess.Popen([str(BIN), 'mcp'], env=self.env, text=True,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(mcp.wait)
+        self.addCleanup(mcp.stdin.close)
+        self.addCleanup(mcp.stdout.close)
+        mcp.stdin.write(json.dumps(call) + '\n')
+        mcp.stdin.flush()
+        heard = {}
+
+        def hear(name, answer):
+            value = answer()
+            heard[name] = (time.monotonic(), value)
+        waiters = [threading.Thread(target=hear, args=args) for args in [
+            ('http', lambda: self.request('GET', '/v1/tasks/%s?waitMs=20000' % child, timeout=25)[1]),
+            ('mcp', lambda: json.loads(mcp.stdout.readline())['result']['structuredContent'])]]
+        for waiter in waiters:
+            waiter.start()
+        time.sleep(.5)
+        self.assertEqual(heard, {}, 'nothing has happened to the child yet')
+        self.assertEqual(self.request('DELETE', '/v1/tasks/' + parent['id'])[1]['status'], 'cancelled')
+        cancelled = time.monotonic()
+        for waiter in waiters:
+            waiter.join()
+        for name, (at, value) in heard.items():
+            self.assertEqual((value['status'], value['cancelledBy']), ('cancelled', parent['id']), name)
+            self.assertLess(at - cancelled, 1, name)
+
+    def test_cancelling_a_task_cancels_the_children_that_an_update_holds_back(self):
+        first = self.submit('slow', 'first')
+        self.wait(first, ('running',))
+        parent = self.submit('cancel-branch', 'parent work')
+        revision = self.request('GET', '/healthz', token=None)[1]['revision']['commit']
+        update = {'transactionId': 'held', 'revision': revision}
+        hold = self.request('POST', '/v1/admin/update/drain', {**update, 'requestId': 'one'})[1]
+        self.request('DELETE', '/v1/tasks/' + first['id'])
+        children = self.delegated_children()
+        held = [children[name] for name in ('quick', 'child', 'remote')]
+
+        def states():
+            return [self.request('GET', '/v1/tasks/' + task)[1]['status'] for task in held]
+        self.assertEqual(states(), ['queued'] * 3)
+        self.request('DELETE', '/v1/tasks/' + parent['id'])
+        self.assertEqual(states(), ['cancelled'] * 3)
+        release = {**update, 'capability': hold['capability']}
+        self.assertEqual(self.request('DELETE', '/v1/admin/update/drain', release)[0], 200)
+        self.assertEqual(self.wait(self.submit('echo', 'after the update'))['status'], 'completed')
+        self.assertEqual(states(), ['cancelled'] * 3)
+        self.stop()
+        self.start()
+        self.assertEqual(states(), ['cancelled'] * 3)
+
+    def test_a_subscription_hears_the_end_of_a_task_across_a_restart(self):
+        running = self.submit('slow', 'running')
+        self.wait(running, ('running',))
+        revision = self.request('GET', '/healthz', token=None)[1]['revision']['commit']
+        self.request('POST', '/v1/admin/update/drain',
+                     {'transactionId': 'held', 'revision': revision, 'requestId': 'one'})
+        held = self.submit('echo', 'held')
+        self.assertTrue(held['durableQueued'])
+        client = subprocess.Popen([str(BIN), 'mcp'], env={**self.env, 'AGENT_RELAY_AUTOSTART': '0'}, text=True,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        uris = ['relay://tasks/' + task['id'] for task in (held, running)]
+        heard = queue.Queue()
+        threading.Thread(target=lambda: [heard.put(json.loads(line)) for line in client.stdout], daemon=True).start()
+        try:
+            for number, uri in enumerate(uris):
+                client.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': number, 'method': 'resources/subscribe',
+                                               'params': {'uri': uri}}) + '\n')
+                client.stdin.flush()
+                self.assertEqual(heard.get(timeout=10), {'jsonrpc': '2.0', 'id': number, 'result': {}})
+            self.relay.kill()
+            self.start()
+            told = [heard.get(timeout=10) for _ in uris]
+            self.assertEqual({message['method'] for message in told}, {'notifications/resources/updated'})
+            self.assertEqual({message['params']['uri'] for message in told}, set(uris))
+            self.assertEqual(self.request('GET', '/v1/tasks/' + held['id'])[1]['status'], 'completed')
+        finally:
+            client.stdin.close()
+            client.wait(timeout=10)
+            client.stdout.close()
+
     def test_alert_batching_routine_held_urgent_immediate(self):
         def alerts(token=TOKEN):
             return self.request('GET', '/v1/alerts', token=token)
@@ -3707,100 +3587,29 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.close_stream(conn, response)
         self.assertEqual(self.stream_error(token=info['token']),
                          (401, {'error': 'unauthorized'}))
-    def test_execution_team_state_across_upgrade_restart_and_rollback(self):
-        # One shared state dir walks Python -> native (upgrade) -> native
-        # (second restart) -> Python (rollback) -> native again. The counting
-        # stdio agent appends one log line per actual invocation, so any
+
+    def test_execution_team_state_across_upgrade_and_restart(self):
+        # The counting agent appends one log line per actual invocation, so any
         # replay after a restart shows up as an extra line.
         self.stop()
         state = Path(self.tmp.name) / 'shared-state'
-        state.mkdir(mode=0o700)
+        copy_python_state(Path(self.tmp.name) / 'python')
+        (Path(self.tmp.name) / 'python/relay').rename(state)
         log = Path(self.tmp.name) / 'adapter-calls.jsonl'
         script = Path(self.tmp.name) / 'counting-agent.py'
         script.write_text('''import json, sys\nreq = json.load(sys.stdin)\ntask = req["task"]\nwith open(sys.argv[1], "a", encoding="utf-8") as fh:\n    fh.write(json.dumps({"taskId": task["id"], "input": task["input"]}) + "\\n")\nprint(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": task["input"], "usage": {"inputTokens": 3, "outputTokens": 4}}))\n''')
-        counting = {'id': 'count', 'type': 'stdio', 'command': PYTHON,
+        counting = {'id': 'count', 'type': 'stdio', 'command': sys.executable,
                     'args': [str(script), str(log)]}
 
         def calls():
             return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
-        python = Relay([counting], env={'AGENT_RELAY_STATE_DIR': str(state)})
-        self.addCleanup(python.close)
-        status, session = python.request('POST', '/v1/sessions', {'name': ' D2 session '})
-        self.assertEqual(status, 201, session)
-        session_id, session_created = session['sessionId'], session['createdAt']
-        root = python.run_task(agentId='count', input='python-root-input', sessionId=session_id)
-        self.assertEqual(root['status'], 'completed', root)
-        root_id = root['id']
-        status, submitted = python.request('POST', '/v1/workflows', {'name': 'python-wf', 'steps': [
-            {'id': 'first', 'agentId': 'count', 'input': 'wf-first'},
-            {'id': 'second', 'agentId': 'count', 'needs': ['first'], 'input': '{{first.output}}'}]})
-        self.assertEqual(status, 202, submitted)
-        py_wf_id = submitted['id']
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            _, py_wf = python.request('GET', '/v1/workflows/' + py_wf_id)
-            if py_wf['status'] == 'completed':
-                break
-            time.sleep(.02)
-        self.assertEqual(py_wf['status'], 'completed', py_wf)
-        py_outputs = [step['output'] for step in py_wf['steps']]
-        self.assertEqual(py_outputs, ['wf-first', 'wf-first'])
-        python.close()
-        self.assertEqual([call['input'] for call in calls()],
-                         ['python-root-input', 'wf-first', 'wf-first'])
-        journal_path = state / 'workflows' / (py_wf_id + '.jsonl')
+        root_id, session_id, run_id = python_state.ROOT_TASK, python_state.SESSION, python_state.RUN
+        written = json.loads((Path(self.tmp.name) / 'python/team-view.json').read_text())
+        done_attempt, int_attempt = [attempt['id'] for attempt in written['attempts']]
+        done_assignment, int_assignment = [assignment['id'] for assignment in written['assignments']]
+        journal_path = state / 'workflows' / (python_state.WORKFLOW + '.jsonl')
         journal_bytes = journal_path.read_bytes()
-
-        # Team state seeded through the Python store, including a completed
-        # attempt carrying a checkpoint and an interrupted Python-owned
-        # attempt (no native owner row) that auto-resume must never pick up.
-        store = TeamStore(state / 'teams.sqlite3')
-        run = store.create_run('D2 cross-restart objective', 'lead',
-                               [{'id': 'codex', 'agentId': 'count'},
-                                {'id': 'scribe', 'agentId': 'count'}],
-                               limits={'auto_resume': True})
-        run_id = run['id']
-        done_assignment = store.assign(run_id, 'lead', 'codex', 'Completed assignment')
-        int_assignment = store.assign(run_id, 'lead', 'scribe', 'Interrupted assignment')
-        store.set_phase(run_id, 'lead', 'specification', 'Approved specification', approved=True)
-        store.set_phase(run_id, 'lead', 'build')
-        done_attempt = store.prepare_attempt(run_id, done_assignment, 'd2-completed-request',
-                                             'prompt done', 1, purpose='implementation')['id']
-        store.record_attempt_submission(run_id, done_attempt, 'seed-child', 'running')
-        store.record_attempt_result(run_id, done_attempt, 'completed',
-                                    {'checkpoint': 'a' * 40, 'output': 'done'})
-        int_attempt = store.prepare_attempt(run_id, int_assignment, 'd2-interrupted-request',
-                                            'prompt interrupted', 1, purpose='implementation')['id']
-        store.record_attempt_submission(run_id, int_attempt, 'seed-running', 'running')
-        store.mark_interrupted(run_id, int_attempt, 'relay_restarted')
-        with sqlite3.connect(state / 'teams.sqlite3') as db:
-            # Native DBs carry this table; Python-owned attempts simply have
-            # no row in it, which is what keeps auto-resume away from them.
-            db.execute('CREATE TABLE IF NOT EXISTS native_attempt_owners (attempt_id TEXT PRIMARY KEY)')
-
-        ledger = ExecutionHistory(state / 'executions.sqlite3')
-        try:
-            ledger.record({'id': 'seed-child', 'parentTaskId': root_id, 'rootTaskId': root_id,
-                           'depth': 1, 'sessionId': session_id, 'agentId': 'count',
-                           'teamId': run_id, 'assignmentId': done_assignment,
-                           'participantId': 'codex', 'status': 'completed',
-                           'createdAt': '2024-01-01T00:00:00.000Z',
-                           'startedAt': '2024-01-01T00:00:01.000Z',
-                           'finishedAt': '2024-01-01T00:00:03.000Z',
-                           'input': 'seed child input', 'output': 'seed child output',
-                           '_usage': {'inputTokens': 17, 'outputTokens': 9}})
-            ledger.record({'id': 'seed-queued', 'parentTaskId': root_id, 'rootTaskId': root_id,
-                           'depth': 1, 'sessionId': session_id, 'agentId': 'count',
-                           'status': 'queued', 'createdAt': '2024-01-01T00:00:04.000Z',
-                           'inputChars': 9, '_usage': {'inputTokens': 5}})
-            ledger.record({'id': 'seed-running', 'parentTaskId': root_id, 'rootTaskId': root_id,
-                           'depth': 1, 'sessionId': session_id, 'agentId': 'count',
-                           'status': 'running', 'createdAt': '2024-01-01T00:00:05.000Z',
-                           'startedAt': '2024-01-01T00:00:06.000Z',
-                           'input': 'seed running input', '_usage': {'inputTokens': 6, 'outputTokens': 2}})
-        finally:
-            ledger.close()
 
         def check_history(rows):
             root_row = rows[root_id]
@@ -3823,10 +3632,10 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                 self.assertEqual((row['inputTokens'], row['outputTokens']), tokens)
                 self.assertIsNone(row['runtimeMs'])
                 self.assertIsNotNone(row['finishedAt'])
-            wf_rows = [rows[step['taskIds'][0]] for step in py_wf['steps']]
+            wf_rows = [rows[task] for task in python_state.WORKFLOW_TASKS]
             self.assertEqual([row['status'] for row in wf_rows], ['completed', 'completed'])
             self.assertEqual([(row['workflowId'], row['stepId']) for row in wf_rows],
-                             [(py_wf_id, 'first'), (py_wf_id, 'second')])
+                             [(python_state.WORKFLOW, 'first'), (python_state.WORKFLOW, 'second')])
             self.assertEqual([(row['inputTokens'], row['outputTokens']) for row in wf_rows], [(3, 4), (3, 4)])
             return {task_id: rows[task_id]['finishedAt'] for task_id in ('seed-queued', 'seed-running')}
 
@@ -3854,16 +3663,16 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             _, history = self.request('GET', '/v1/history/tasks')
             rows = {row['id']: row for row in history['tasks']}
             finished = check_history(rows)
-            status, imported = self.request('GET', '/v1/workflows/' + py_wf_id)
+            status, imported = self.request('GET', '/v1/workflows/' + python_state.WORKFLOW)
             self.assertEqual(status, 200, imported)
             self.assertEqual(imported['status'], 'completed')
-            self.assertEqual([step['output'] for step in imported['steps']], py_outputs)
+            self.assertEqual([step['output'] for step in imported['steps']], ['original', 'original'])
             self.assertEqual([(step['status'], step['attempts']) for step in imported['steps']],
                              [('completed', 1), ('completed', 1)])
             self.assertEqual(journal_path.read_bytes(), journal_bytes)
             _, listing = self.request('GET', '/v1/sessions')
             session_row = next(item for item in listing['sessions'] if item['sessionId'] == session_id)
-            self.assertEqual((session_row['name'], session_row['createdAt']), ('D2 session', session_created))
+            self.assertEqual((session_row['name'], session_row['createdAt']), ('Release review', '2027-01-01T20:28:17.145Z'))
             status, team = self.request('GET', '/v1/teams/' + run_id + '/attempts')
             self.assertEqual(status, 200, team)
             _, snapshot = self.request('GET', '/v1/teams/' + run_id)
@@ -3878,7 +3687,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             return finished
 
         self.start()
-        finished_at = check_native(3)
+        finished_at = check_native(0)
 
         status, created = self.request('POST', '/v1/workflows', {'steps': [
             {'id': 'native-step', 'agentId': 'count', 'input': 'native-step-input'}]})
@@ -3891,7 +3700,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         snapshot_bytes = snapshot_path.read_bytes()
         saved_snapshot = json.loads(snapshot_bytes)
         self.assertEqual(saved_snapshot['steps'][0]['taskIds'], native_wf['taskIds'])
-        self.assertEqual(len(calls()), 4, calls())
+        self.assertEqual(len(calls()), 1, calls())
         _, usage = self.request('GET', '/v1/history/usage')
         totals = usage['totals']
         self.assertEqual((totals['taskCount'], totals['inputTokens'], totals['outputTokens'],
@@ -3899,98 +3708,78 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
 
         self.stop()
         self.start()
-        self.assertEqual(check_native(4), finished_at)
+        self.assertEqual(check_native(1), finished_at)
         self.assertEqual(snapshot_path.read_bytes(), snapshot_bytes)
         status, resumed = self.request('POST', '/v1/workflows/' + native_wf['id'] + '/resume')
         self.assertIn(status, (200, 202), resumed)
         self.assertEqual(resumed['status'], 'completed')
         self.assertEqual(resumed['steps'][0]['taskIds'], native_wf['taskIds'])
-        self.assertEqual(self.request('POST', '/v1/workflows/' + py_wf_id + '/resume')[0], 409)
-        self.assertEqual(len(calls()), 4, calls())
-
-        self.stop()
-        rollback = Relay([counting], env={'AGENT_RELAY_STATE_DIR': str(state)})
-        self.addCleanup(rollback.close)
-        status, history = rollback.request('GET', '/v1/history/tasks?limit=100')
-        self.assertEqual(status, 200, history)
-        rows = {row['id']: row for row in history['tasks']}
-        self.assertEqual(check_history(rows), finished_at)
-        _, usage = rollback.request('GET', '/v1/history/usage?limit=100')
-        self.assertEqual((usage['totals']['taskCount'], usage['totals']['inputTokens'],
-                          usage['totals']['outputTokens'], usage['totals']['outputTokensMissing']),
-                         (7, 40, 27, 1), usage)
-        status, body = rollback.request('GET', '/v1/workflows/' + py_wf_id)
-        self.assertEqual((status, body['error']), (404, 'unknown_workflow'), body)
-        self.assertEqual(journal_path.read_bytes(), journal_bytes)
-        _, listing = rollback.request('GET', '/v1/sessions')
-        self.assertIn(session_id, [item['sessionId'] for item in listing['sessions']])
-        rolled = TeamStore(state / 'teams.sqlite3')
-        check_team(rolled.list_attempts(run_id), rolled.get_run(run_id)['assignments'])
-        self.assertEqual(snapshot_path.read_bytes(), snapshot_bytes)
-        self.assertEqual(len(calls()), 4, calls())
-        rollback.close()
-
-        self.start()
-        self.assertEqual(check_native(4), finished_at)
-        self.assertEqual(snapshot_path.read_bytes(), snapshot_bytes)
+        self.assertEqual(self.request('POST', '/v1/workflows/' + python_state.WORKFLOW + '/resume')[0], 409)
+        self.assertEqual(len(calls()), 1, calls())
 
     def test_cross_runtime_delivery(self):
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        with patch.object(artifact_store, 'state_dir', return_value=Path(self.env['AGENT_ARTIFACTS_DIR'])):
-            artifact_store.publish('<p>review</p>', slug='review')
-            comment = artifact_store.add_comment('review', 'Artifact feedback', to=['codex'])
-            run = store.create_run('Review', 'lead', [{'id': 'codex'}])
-            store.post_message(run['id'], 'lead', 'codex', 'Team feedback')
-            def call(action, body):
-                return self.request('POST', '/v1/inbox/' + action, body)
-            def receipt(item):
-                return {'recipient': 'codex', **{k: item[k] for k in ('surface', 'sourceId', 'id', 'receipt')}}
-            status, peek = call('peek', {'recipient': 'codex'})
-            self.assertEqual(status, 200)
-            self.assertEqual({i['surface'] for i in peek['items']}, {'artifact', 'team'})
-            self.assertEqual(peek, delivery.request(store, 'peek', {'recipient': 'codex'}))
-            for invalid in ({'recipient': '-abc'}, {'recipient': 'a.'},
-                            {'recipient': 'a' * 41}, {'recipient': 'codex', 'limit': 0}):
-                with self.assertRaises(ValueError) as error:
-                    delivery.request(store, 'peek', invalid)
-                status, response = call('peek', invalid)
-                self.assertEqual(status, 400)
-                self.assertEqual(response['error'], 'invalid_request')
-                if 'limit' in invalid:
-                    self.assertEqual(response['message'], str(error.exception))
-            stale = {'recipient': 'codex', 'surface': 'team', 'sourceId': run['id'],
-                     'id': 'missing', 'receipt': 'bad'}
-            self.assertEqual(delivery.request(store, 'ack', stale), {'ok': False})
-            self.assertEqual(call('ack', stale), (409, {'error': 'stale_receipt'}))
-            with sqlite3.connect(Path(self.tmp.name) / 'teams.sqlite3') as connection:
-                connection.execute('BEGIN IMMEDIATE')
-                self.assertEqual(call('peek', {'recipient': 'codex'}), (200, peek))
-                connection.rollback()
-            status, claimed = call('claim', {'recipient': 'codex', 'limit': 2, 'lease': 2})
-            self.assertEqual(status, 200)
-            first, second = claimed['items']
-            self.assertEqual(call('release', receipt(first))[0], 200)
-            self.assertEqual(call('ack', receipt(first))[0], 409)
-            self.assertEqual(call('ack', receipt(second))[0], 200)
-            replacement = call('claim', {'recipient': 'codex', 'lease': 2})[1]['items'][0]
-            self.assertNotEqual(first['receipt'], replacement['receipt'])
-            time.sleep(2.2)
-            self.assertEqual(call('ack', receipt(replacement))[0], 409)
-            fresh = call('claim', {'recipient': 'codex'})[1]['items'][0]
-            self.assertEqual(call('ack', receipt(fresh))[0], 200)
-            self.assertEqual(store.list_inbox(run['id'], 'codex', unread_only=True), [])
-            reply = artifact_store.reply(comment['id'], 'New feedback', author='owner')
-            self.assertEqual(call('peek', {'recipient': 'codex'})[1]['items'][0]['id'], reply['id'])
+        store = Teams(self.relay)
+        artifacts = self.artifactd()
+        artifacts.publish('<p>review</p>', 'review')
+        comment = artifacts.add_comment('review', 'Artifact feedback', to=['codex'])
+        run = store.create_run('Review', [{'id': 'codex', 'agentId': 'echo'}])
+        message = store.post_message(run['id'], 'lead', 'codex', 'Team feedback')
+        def call(action, body):
+            return self.request('POST', '/v1/inbox/' + action, body)
+        def receipt(item):
+            return {'recipient': 'codex', **{k: item[k] for k in ('surface', 'sourceId', 'id', 'receipt')}}
+        status, peek = call('peek', {'recipient': 'codex'})
+        self.assertEqual(status, 200)
+        open_item = {'replyTo': None, 'status': 'open', 'state': 'pending'}
+        created = [item.pop('created') for item in peek['items']]
+        self.assertEqual(created, sorted(created))
+        self.assertEqual(peek, {'items': [
+            {**open_item, 'surface': 'artifact', 'sourceId': 'review', 'id': comment['id'], 'threadId': comment['id'],
+             'commentId': comment['id'], 'author': '@owner', 'recipients': ['@codex'], 'kind': 'comment',
+             'body': 'Artifact feedback', 'context': {'slug': 'review', 'version': 1, 'anchor': None}, 'replies': []},
+            {**open_item, 'surface': 'team', 'sourceId': run['id'], 'id': message, 'threadId': message,
+             'author': 'lead', 'recipients': ['codex'], 'kind': 'message', 'body': 'Team feedback',
+             'context': {'teamId': run['id'], 'assignmentId': None}}]})
+        for invalid in ({'recipient': '-abc'}, {'recipient': 'a.'},
+                        {'recipient': 'a' * 41}, {'recipient': 'codex', 'limit': 0}):
+            status, response = call('peek', invalid)
+            self.assertEqual(status, 400)
+            self.assertEqual(response['error'], 'invalid_request')
+            if 'limit' in invalid:
+                self.assertEqual(response['message'], 'Invalid limit or fields')
+        stale = {'recipient': 'codex', 'surface': 'team', 'sourceId': run['id'],
+                 'id': 'missing', 'receipt': 'bad'}
+        self.assertEqual(call('ack', stale), (409, {'error': 'stale_receipt'}))
+        with sqlite3.connect(Path(self.tmp.name) / 'teams.sqlite3') as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            status, while_locked = call('peek', {'recipient': 'codex'})
+            self.assertEqual((status, [item['id'] for item in while_locked['items']]), (200, [comment['id'], message]))
+            connection.rollback()
+        status, claimed = call('claim', {'recipient': 'codex', 'limit': 2, 'lease': 2})
+        self.assertEqual(status, 200)
+        first, second = claimed['items']
+        self.assertEqual(call('release', receipt(first))[0], 200)
+        self.assertEqual(call('ack', receipt(first))[0], 409)
+        self.assertEqual(call('ack', receipt(second))[0], 200)
+        replacement = call('claim', {'recipient': 'codex', 'lease': 2})[1]['items'][0]
+        self.assertNotEqual(first['receipt'], replacement['receipt'])
+        time.sleep(2.2)
+        self.assertEqual(call('ack', receipt(replacement))[0], 409)
+        fresh = call('claim', {'recipient': 'codex'})[1]['items'][0]
+        self.assertEqual(call('ack', receipt(fresh))[0], 200)
+        self.assertEqual(store.list_inbox(run['id'], 'codex'), [])
+        reply = artifacts.reply(comment['id'], 'New feedback', author='owner')
+        self.assertEqual(call('peek', {'recipient': 'codex'})[1]['items'][0]['id'], reply['id'])
 
     def test_conversation_delivery_survives_restart_without_duplicates(self):
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        with patch.object(artifact_store, 'state_dir', return_value=Path(self.env['AGENT_ARTIFACTS_DIR'])):
-            artifact_store.publish('<p>review</p>', slug='review')
-            comment = artifact_store.add_comment('review', 'Restart feedback', to=['codex'])
-            reply = artifact_store.reply(comment['id'], 'New feedback', author='owner')
-            run = store.create_run('Restart review', 'lead', [{'id': 'codex'}])
-            first = store.post_message(run['id'], 'lead', 'codex', 'Team first')
-            second = store.post_message(run['id'], 'lead', 'codex', 'Team second', thread_id=first)
+        store = Teams(self.relay)
+        artifacts = self.artifactd()
+        artifacts.publish('<p>review</p>', 'review')
+        comment = artifacts.add_comment('review', 'Restart feedback', to=['codex'])
+        reply = artifacts.reply(comment['id'], 'New feedback', author='owner')
+        run = store.create_run('Restart review', [{'id': 'codex', 'agentId': 'echo'}])
+        first = store.post_message(run['id'], 'lead', 'codex', 'Team first')
+        second = store.post_message(run['id'], 'lead', 'codex', 'Team second', threadId=first)
         def call(action, body):
             return self.request('POST', '/v1/inbox/' + action, body)
         def receipt(item):
@@ -4042,46 +3831,48 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
 
     def test_delivery_relative_artifact_root(self):
         self.stop()
-        relative = os.path.relpath(Path(self.tmp.name) / 'relative-artifacts', os.getcwd())
-        self.env['AGENT_ARTIFACTS_DIR'] = relative
+        artifacts = Artifactd(Path(self.tmp.name) / 'relative-artifacts')
+        self.addCleanup(artifacts.stop)
+        artifacts.publish('<p>review</p>', 'review')
+        artifacts.add_comment('review', 'Feedback', to=['codex'])
+        self.env['AGENT_ARTIFACTS_DIR'] = 'relative-artifacts'
         self.start()
-        with patch.object(artifact_store, 'state_dir', return_value=Path(relative)):
-            artifact_store.publish('<p>review</p>', slug='review')
-            artifact_store.add_comment('review', 'Feedback', to=['codex'])
-            status, result = self.request('POST', '/v1/inbox/peek', {'recipient': 'codex'})
-            self.assertEqual(status, 200, result)
-            self.assertEqual(len(result['items']), 1)
+        status, result = self.request('POST', '/v1/inbox/peek', {'recipient': 'codex'})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(len(result['items']), 1)
+
+    DESCRIBED_BY_THE_REGISTRY = {
+        'communication': 'poll', 'roles': [], 'roleUnresolved': True, 'communicationDegraded': False,
+        'communicationCapabilities': {'mode': 'poll', 'teamMessaging': True,
+                                      'livePush': 'unknown', 'credentials': 'scoped_task'}}
 
     def test_owner_team_list_and_persisted_snapshot(self):
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        store = Teams(self.relay)
         status, empty = self.request('GET', '/v1/teams')
         self.assertEqual(status, 200)
         self.assertEqual(empty, {'teams': []})
 
-        run = store.create_run('Persisted objective', 'lead', [
+        run = store.create_run('Persisted objective', [
             {'id': 'codex', 'agentId': 'echo', 'role': 'worker',
-             'harness': 'command', 'model': 'test-model'}])
-        store.assign(run['id'], 'lead', 'codex', 'Implement the persisted feature')
-        store.post_message(run['id'], 'lead', 'codex', 'Persisted message')
-        # Reopen the fixture store to ensure the route reads its durable snapshot.
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+             'harness': 'command'}])
+        store.assign(run['id'], 'codex', 'Implement the persisted feature')
+        message = store.post_message(run['id'], 'lead', 'codex', 'Persisted message')
+        written = store.get_run(run['id'])
+        self.stop()
+        self.start()
         status, listing = self.request('GET', '/v1/teams')
         self.assertEqual(status, 200)
-        self.assertEqual(len(listing['teams']), 1)
-        self.assertEqual(listing['teams'][0]['id'], run['id'])
-        self.assertEqual(listing['teams'][0]['objective'], 'Persisted objective')
+        self.assertEqual([(team['id'], team['objective']) for team in listing['teams']],
+                         [(run['id'], 'Persisted objective')])
 
-        status, response = self.request('GET', '/v1/teams/' + run['id'])
-        self.assertEqual(status, 200)
-        snapshot = response['team']
-        expected = store.main_view(run['id'])
-        # The server adds what the current registry says about each worker, as src/server.py does.
-        next(p for p in expected['participants'] if p['id'] == 'codex').update(
-            communication='poll', roles=[], roleUnresolved=True,
-            communicationCapabilities={'mode': 'poll', 'teamMessaging': True,
-                                       'livePush': 'unknown', 'credentials': 'scoped_task'},
-            communicationDegraded=False)
-        self.assertEqual({key: snapshot[key] for key in expected}, expected)
+        snapshot = store.get_run(run['id'])
+        self.assertEqual(snapshot, written)
+        self.assertEqual([item['text'] for item in snapshot['assignments']], ['Implement the persisted feature'])
+        self.assertEqual([(item['id'], item['body']) for item in snapshot['inbox']['codex'][1:]],
+                         [(message, 'Persisted message')])
+        self.assertEqual(snapshot['participants'][0], {
+            'run_id': run['id'], 'id': 'codex', 'agentId': 'echo', 'role': 'worker',
+            'harness': 'command', 'model': None, **self.DESCRIBED_BY_THE_REGISTRY})
         self.assertEqual(self.request('GET', '/v1/teams/not-a-team')[0], 404)
 
     def test_owner_create_team_persists_and_rejects_invalid_input(self):
@@ -4094,22 +3885,24 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         }
         status, response = self.request('POST', '/v1/teams', body)
         self.assertEqual(status, 201, response)
-        store = TeamStore(store_path)
+        store = Teams(self.relay)
         run_id = response['team']['id']
-        expected = store.get_run(run_id)
-        # The create response now carries the same registry describe as GET.
-        next(p for p in expected['participants'] if p['id'] == 'codex').update(
-            communication='poll', roles=[], roleUnresolved=True,
-            communicationCapabilities={'mode': 'poll', 'teamMessaging': True,
-                                       'livePush': 'unknown', 'credentials': 'scoped_task'},
-            communicationDegraded=False)
-        self.assertEqual(response['team'], expected)
+        created = response['team']
+        stored = store.get_run(run_id)
+        self.assertEqual({key: stored[key] for key in created}, created)
+        self.assertEqual((created['objective'], created['phase'], created['approved'], created['closed'], created['spec']),
+                         ('Create through Rust', 'exploration', False, False, None))
+        self.assertEqual(created['limits'], {'max_messages': 12, 'max_concurrency': 2, 'max_elapsed_seconds': 3600})
+        self.assertEqual(created['participants'], [
+            {'run_id': run_id, 'id': 'codex', 'agentId': 'echo', 'role': 'worker',
+             'harness': 'command', 'model': None, **self.DESCRIBED_BY_THE_REGISTRY},
+            {'run_id': run_id, 'id': 'lead', 'agentId': None, 'role': 'lead', 'harness': None, 'model': None}])
 
-        assignment = store.assign(run_id, 'lead', 'codex', 'Persisted from Python fixture')
+        assignment = store.assign(run_id, 'codex', 'Persisted assignment')
         status, snapshot = self.request('GET', '/v1/teams/' + run_id)
         self.assertEqual(status, 200)
         self.assertEqual(snapshot['team']['assignments'][0]['id'], assignment)
-        self.assertEqual(snapshot['team']['assignments'][0]['text'], 'Persisted from Python fixture')
+        self.assertEqual(snapshot['team']['assignments'][0]['text'], 'Persisted assignment')
 
         count_before = len(store.list_runs())
         invalid_agent = dict(body, participants=[{'id': 'bad-agent', 'agentId': 'missing'}])
@@ -4120,7 +3913,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
 
     def test_read_only_team_database_serves_inbox_and_refuses_messages(self):
         database = Path(self.tmp.name) / 'teams.sqlite3'
-        run = TeamStore(database).create_run('Read only', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        run = Teams(self.relay).create_run('Read only', [{'id': 'codex', 'agentId': 'echo'}])
         path = '/v1/teams/' + run['id']
         database.chmod(0o444)
         self.addCleanup(database.chmod, 0o600)
@@ -4132,7 +3925,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
 
     def test_delivery_claim_waits_for_a_busy_team_database(self):
         database = Path(self.tmp.name) / 'teams.sqlite3'
-        run = TeamStore(database).create_run('Busy', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        run = Teams(self.relay).create_run('Busy', [{'id': 'codex', 'agentId': 'echo'}])
         status, sent = self.request('POST', '/v1/teams/%s/messages' % run['id'],
                                     {'recipientId': 'codex', 'body': 'hello'})
         self.assertEqual(status, 200, sent)
@@ -4147,22 +3940,34 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(status, 200, claimed)
         self.assertEqual([item['body'] for item in claimed['items']], ['hello'])
 
+    def test_team_creation_waits_for_a_busy_team_database(self):
+        teams = Teams(self.relay)
+        teams.create_run('First', [{'id': 'codex', 'agentId': 'echo'}])
+        other = sqlite3.connect(Path(self.tmp.name) / 'teams.sqlite3', check_same_thread=False)
+        self.addCleanup(other.close)
+        other.execute('BEGIN IMMEDIATE')
+        release = threading.Timer(.5, other.rollback)
+        release.start()
+        self.addCleanup(release.join)
+        second = teams.create_run('Second', [{'id': 'codex', 'agentId': 'echo'}])
+        self.assertIn(second['id'], [team['id'] for team in teams.list_runs()])
+
     def test_owner_team_message_inbox_ack_round_trip(self):
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run = store.create_run('Message round trip', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        store = Teams(self.relay)
+        run = store.create_run('Message round trip', [{'id': 'codex', 'agentId': 'echo'}])
         run_id = run['id']
         status, sent = self.request('POST', '/v1/teams/' + run_id + '/messages', {
             'recipientId': 'codex', 'body': 'Owner to worker',
         })
         self.assertEqual(status, 200, sent)
-        worker_inbox = store.list_inbox(run_id, 'codex', unread_only=True)
+        worker_inbox = store.list_inbox(run_id, 'codex')
         self.assertEqual(len(worker_inbox), 1)
         self.assertEqual(worker_inbox[0]['body'], 'Owner to worker')
         owner_event_id = worker_inbox[0]['id']
 
         reply_id = store.post_message(run_id, 'codex', 'lead', 'Worker to owner',
-                                      thread_id=owner_event_id)
-        self.assertEqual(store.list_inbox(run_id, 'lead', unread_only=True)[0]['id'], reply_id)
+                                      threadId=owner_event_id)
+        self.assertEqual(store.list_inbox(run_id, 'lead')[0]['id'], reply_id)
         status, inbox = self.request('GET', '/v1/teams/' + run_id + '/inbox?unreadOnly=true')
         self.assertEqual(status, 200)
         self.assertEqual([event['id'] for event in inbox['events']], [reply_id])
@@ -4186,12 +3991,12 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         })[0], 404)
 
     def test_team_request_replies_resolve_only_their_target(self):
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run = store.create_run('Request replies', 'lead', [
+        store = Teams(self.relay)
+        run = store.create_run('Request replies', [
             {'id': 'codex', 'agentId': 'echo'}, {'id': 'maya', 'agentId': 'echo'}])
         run_id = run['id']
         base = '/v1/teams/' + run_id
-        assignment_id = store.assign(run_id, 'lead', 'codex', 'Reply fixture work')
+        assignment_id = store.assign(run_id, 'codex', 'Reply fixture work')
 
         def mint(participant):
             status, minted = self.request('POST', base + '/credentials',
@@ -4280,7 +4085,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual((status, denied['error']), (400, 'not_a_request'), denied)
         self.assertEqual(event_count(), before)
 
-        other = store.create_run('Other team', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        other = store.create_run('Other team', [{'id': 'codex', 'agentId': 'echo'}])
         other_events = len(store.get_run(other['id'])['events'])
         status, denied = self.request('POST', '/v1/teams/' + other['id'] + '/messages', {
             'recipientId': 'lead', 'body': 'Cross-team answer', 'replyTo': question['id'],
@@ -4325,8 +4130,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(by_id['team:' + run_id + ':' + blocker['id']]['status'], 'pending')
 
     def test_owner_assignment_persists_and_dependency_cycle_is_atomic(self):
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run = store.create_run('Assignment route', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        store = Teams(self.relay)
+        run = store.create_run('Assignment route', [{'id': 'codex', 'agentId': 'echo'}])
         run_id = run['id']
         status, created = self.request('POST', '/v1/teams/' + run_id + '/assignments', {
             'participantId': 'codex', 'assignment': 'First assignment',
@@ -4350,8 +4155,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(unchanged['text'], 'First assignment')
 
     def test_owner_team_phase_approval_close_and_reopen(self):
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run = store.create_run('Phase transitions', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        store = Teams(self.relay)
+        run = store.create_run('Phase transitions', [{'id': 'codex', 'agentId': 'echo'}])
         run_id = run['id']
         phase_url = '/v1/teams/' + run_id + '/phase'
         status, _ = self.request('POST', phase_url, {'phase': 'build'})
@@ -4393,15 +4198,15 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             'sandboxed': (409, 'team_owner_token_exposed') if sandbox else (400, 'read_only_unsupported'),
             'rootless': (400, 'cwd_required' if sandbox else 'read_only_unsupported'),
         }
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        store = Teams(self.relay)
         for purpose in ('research', 'review'):
             for agent in (*refusals, 'readonly', 'readonly-command'):
                 with self.subTest(purpose=purpose, agent=agent):
-                    run = store.create_run('Read-only dispatch', 'lead', [{'id': 'worker', 'agentId': agent}])
+                    run = store.create_run('Read-only dispatch', [{'id': 'worker', 'agentId': agent}])
                     run_id = run['id']
                     if purpose == 'review':
-                        store.set_phase(run_id, 'lead', 'review')
-                    assignment = store.assign(run_id, 'lead', 'worker', 'Inspect', purpose=purpose)
+                        store.set_phase(run_id, 'review')
+                    assignment = store.assign(run_id, 'worker', 'Inspect', purpose=purpose)
                     status, result = self.request('POST', '/v1/teams/' + run_id + '/dispatch',
                                                   {'assignmentId': assignment, 'requestId': 'request'})
                     if agent in refusals:
@@ -4419,12 +4224,12 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                         self.assertTrue(task['output'].startswith('--read-only -- '), task)
 
     def test_owner_recovery_handoff_launches_successor(self):
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run = store.create_run('Recovery', 'lead', [
+        store = Teams(self.relay)
+        run = store.create_run('Recovery', [
             {'id': 'first', 'agentId': 'readonly'},
             {'id': 'second', 'agentId': 'readonly-command'}])
         path = '/v1/teams/' + run['id']
-        assignment = store.assign(run['id'], 'lead', 'first', 'Inspect', purpose='research')
+        assignment = store.assign(run['id'], 'first', 'Inspect', purpose='research')
         status, dispatched = self.request('POST', path + '/dispatch', {'assignmentId': assignment})
         self.assertEqual(status, 202, dispatched)
         self.wait({'id': dispatched['attempt']['task_id']})
@@ -4447,11 +4252,11 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
 
     def test_native_team_dispatch_approval_and_request_replay(self):
         self.init_dispatch_repo()
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run = store.create_run('Dispatch', 'lead', [{'id': 'codex', 'agentId': 'team-worker'}])
+        store = Teams(self.relay)
+        run = store.create_run('Dispatch', [{'id': 'codex', 'agentId': 'team-worker'}])
         run_id = run['id']
         base = '/v1/teams/' + run_id
-        assignment_id = store.assign(run_id, 'lead', 'codex', 'echo this assignment')
+        assignment_id = store.assign(run_id, 'codex', 'echo this assignment')
 
         status, blocked = self.request('POST', base + '/dispatch', {
             'assignmentId': assignment_id, 'requestId': 'dispatch-replay'})
@@ -4461,8 +4266,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         worktrees = Path(self.env['AGENT_RELAY_STATE_DIR']) / 'worktrees'
         self.assertFalse(worktrees.exists() and any(worktrees.iterdir()))
 
-        store.set_phase(run_id, 'lead', 'specification', 'Approved spec', approved=True)
-        store.set_phase(run_id, 'lead', 'build')
+        store.set_phase(run_id, 'specification', 'Approved spec', approved=True)
+        store.set_phase(run_id, 'build')
         no_provenance = self.request('POST', base + '/dispatch', {
             'assignmentId': assignment_id, 'requestId': 'dispatch-missing-provenance'})
         self.assertEqual(no_provenance[0], 400, no_provenance)
@@ -4503,8 +4308,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(output['ownTeamStatus'], 200)
         self.assertTrue(output['participantMatches'])
         self.assertIn(output['taskSubmitStatus'], (401, 403))
-        from team_worktrees import _owned_path
-        expected_cwd = _owned_path(Path(self.env['AGENT_RELAY_STATE_DIR']), run_id, 'codex').resolve()
+        expected_cwd = owned_worktree(self.env['AGENT_RELAY_STATE_DIR'], run_id, 'codex').resolve()
         worker_cwd = Path(output['cwd']).resolve()
         self.assertEqual(worker_cwd, expected_cwd)
         self.assertEqual(subprocess.check_output(['git', '-C', str(self.source_repo), 'rev-parse', 'HEAD'], text=True).strip(), self.source_commit)
@@ -4513,18 +4317,17 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             ['git', '-C', str(self.source_repo), 'worktree', 'list', '--porcelain'], text=True)
         self.assertEqual(sum(line.startswith('worktree ') for line in linked_worktrees.splitlines()), 2,
                          linked_worktrees)
-        python_attempts = store.list_attempts(run_id)
-        self.assertEqual(len(python_attempts), 1, python_attempts)
-        self.assertEqual(python_attempts[0]['id'], attempt_id)
+        attempts = store.list_attempts(run_id)
+        self.assertEqual(len(attempts), 1, attempts)
+        self.assertEqual(attempts[0]['id'], attempt_id)
 
     def test_owner_inspects_checkpoint_without_changing_assignment(self):
         self.init_dispatch_repo()
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run = store.create_run('Checkpoint', 'lead', [{'id': 'codex', 'agentId': 'team-worker'}])
+        store = Teams(self.relay)
+        run = store.create_run('Checkpoint', [{'id': 'codex', 'agentId': 'team-worker'}])
         run_id = run['id']
-        assignment_id = store.assign(run_id, 'lead', 'codex', 'edit')
-        store.set_phase(run_id, 'lead', 'specification', 'Approved', approved=True)
-        store.set_phase(run_id, 'lead', 'build')
+        assignment_id = store.assign(run_id, 'codex', 'edit')
+        store.start_build(run_id)
         path = '/v1/teams/' + run_id
         status, dispatched = self.request('POST', path + '/dispatch', {
             'assignmentId': assignment_id, 'requestId': 'inspect',
@@ -4541,19 +4344,16 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(result['checkpoint']['unsafe'], [])
         self.assertEqual(store.get_run(run_id)['assignments'], before['assignments'])
         self.assertEqual(self.request('POST', path + '/checkpoint', {'assignmentId': 'missing'})[0], 404)
+        self.relay.wait_task(dispatched['attempt']['task_id'])
 
     def test_native_team_dispatch_applies_source_workspace_policy(self):
         self.init_dispatch_repo()
-        script = ("import delegation_preferences as p; "
-                  "p.set_policy({'timeoutMs': 200}, workspace=" + repr(str(self.source_repo)) + ")")
-        env = dict(self.env, PYTHONPATH=str(ROOT / 'src'))
-        subprocess.run([sys.executable, '-c', script], env=env, check=True)
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run = store.create_run('Scoped dispatch', 'lead', [{'id': 'codex', 'agentId': 'slow-team-worker'}])
+        self.set_policy({'timeoutMs': 200}, 'workspace:' + str(self.source_repo))
+        store = Teams(self.relay)
+        run = store.create_run('Scoped dispatch', [{'id': 'codex', 'agentId': 'slow-team-worker'}])
         run_id = run['id']
-        assignment = store.assign(run_id, 'lead', 'codex', 'take a long time')
-        store.set_phase(run_id, 'lead', 'specification', 'Approved', approved=True)
-        store.set_phase(run_id, 'lead', 'build')
+        assignment = store.assign(run_id, 'codex', 'take a long time')
+        store.start_build(run_id)
         status, dispatched = self.request('POST', '/v1/teams/' + run_id + '/dispatch', {
             'assignmentId': assignment, 'sourceRepo': str(self.source_repo), 'baseCommit': self.source_commit})
         self.assertEqual(status, 202, dispatched)
@@ -4564,13 +4364,12 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
 
     def test_running_team_token_stays_revoked_after_reopen(self):
         self.init_dispatch_repo()
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run = store.create_run('Revoke running worker', 'lead', [
+        store = Teams(self.relay)
+        run = store.create_run('Revoke running worker', [
             {'id': 'codex', 'agentId': 'slow-team-worker'}])
         run_id = run['id']
-        assignment = store.assign(run_id, 'lead', 'codex', 'take a long time')
-        store.set_phase(run_id, 'lead', 'specification', 'Approved', approved=True)
-        store.set_phase(run_id, 'lead', 'build')
+        assignment = store.assign(run_id, 'codex', 'take a long time')
+        store.start_build(run_id)
         path = '/v1/teams/' + run_id
         status, result = self.request('POST', path + '/dispatch', {
             'assignmentId': assignment, 'sourceRepo': str(self.source_repo),
@@ -4590,11 +4389,10 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
 
     def test_owner_lead_cancel_requests_running_task_stop_and_revokes_access(self):
         self.init_dispatch_repo()
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run = store.create_run('Cancel', 'lead', [{'id': 'worker', 'agentId': 'slow-team-worker'}])
-        assignment = store.assign(run['id'], 'lead', 'worker', 'edit')
-        store.set_phase(run['id'], 'lead', 'specification', 'Approved', approved=True)
-        store.set_phase(run['id'], 'lead', 'build')
+        store = Teams(self.relay)
+        run = store.create_run('Cancel', [{'id': 'worker', 'agentId': 'slow-team-worker'}])
+        assignment = store.assign(run['id'], 'worker', 'edit')
+        store.start_build(run['id'])
         path = '/v1/teams/' + run['id']
         status, dispatched = self.request('POST', path + '/dispatch', {
             'assignmentId': assignment, 'sourceRepo': str(self.source_repo), 'baseCommit': self.source_commit})
@@ -4617,12 +4415,11 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
     def test_resume_after_restart_preserves_checkpoint_when_stop_unverified(self):
         self.init_dispatch_repo()
         (self.source_repo / '.git' / 'info' / 'exclude').write_text('ignored\n')
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run = store.create_run('Resume', 'lead', [{'id': 'codex', 'agentId': 'slow-team-worker'}])
+        store = Teams(self.relay)
+        run = store.create_run('Resume', [{'id': 'codex', 'agentId': 'slow-team-worker'}])
         run_id = run['id']
-        assignment = store.assign(run_id, 'lead', 'codex', 'edit')
-        store.set_phase(run_id, 'lead', 'specification', 'Approved', approved=True)
-        store.set_phase(run_id, 'lead', 'build')
+        assignment = store.assign(run_id, 'codex', 'edit')
+        store.start_build(run_id)
         path = '/v1/teams/' + run_id
         status, result = self.request('POST', path + '/dispatch', {
             'assignmentId': assignment, 'sourceRepo': str(self.source_repo),
@@ -4633,8 +4430,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         while not self.team_token_file.exists() and time.monotonic() < deadline:
             time.sleep(.05)
         self.assertTrue(self.team_token_file.exists(), 'worker did not start')
-        from team_worktrees import _owned_path
-        tree = _owned_path(Path(self.tmp.name), run_id, 'codex')
+        tree = owned_worktree(self.tmp.name, run_id, 'codex')
         (tree / 'change').write_text('checkpoint')
         subprocess.run(['git', '-C', str(tree), 'add', 'change'], check=True)
         subprocess.run(['git', '-C', str(tree), 'commit', '-qm', 'checkpoint'], check=True)
@@ -4666,13 +4462,12 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
 
     def _auto_resume_fixture(self, objective):
         self.init_dispatch_repo()
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run = store.create_run(objective, 'lead', [{'id': 'codex', 'agentId': 'slow-team-worker'}],
+        store = Teams(self.relay)
+        run = store.create_run(objective, [{'id': 'codex', 'agentId': 'slow-team-worker'}],
                                limits={'auto_resume': True})
         run_id = run['id']
-        assignment = store.assign(run_id, 'lead', 'codex', 'edit')
-        store.set_phase(run_id, 'lead', 'specification', 'Approved', approved=True)
-        store.set_phase(run_id, 'lead', 'build')
+        assignment = store.assign(run_id, 'codex', 'edit')
+        store.start_build(run_id)
         path = '/v1/teams/' + run_id
         status, dispatched = self.request('POST', path + '/dispatch', {
             'assignmentId': assignment, 'sourceRepo': str(self.source_repo),
@@ -4682,8 +4477,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         while not self.team_token_file.exists() and time.monotonic() < deadline:
             time.sleep(.05)
         self.assertTrue(self.team_token_file.exists(), 'worker did not start')
-        from team_worktrees import _owned_path
-        tree = _owned_path(Path(self.tmp.name), run_id, 'codex')
+        tree = owned_worktree(self.tmp.name, run_id, 'codex')
         (tree / 'checkpoint').write_text('checkpoint')
         subprocess.run(['git', '-C', str(tree), 'add', 'checkpoint'], check=True)
         subprocess.run(['git', '-C', str(tree), 'commit', '-qm', 'checkpoint'], check=True)
@@ -4702,9 +4496,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         if expected:
             self.assertEqual(commit, expected)
 
-    def test_native_drain_counts_ownership_replay_and_python_client(self):
-        import update_drain
-        import update_transaction as tx
+    def test_native_drain_counts_ownership_and_replay(self):
         from urllib.parse import urlencode
         revision = self.request('GET', '/healthz', token=None)[1]['revision']['commit']
         self.assertRegex(revision, r'^[0-9a-f]{40}$')
@@ -4747,30 +4539,22 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(self.wait(second)['status'], 'completed')
         self.assertTrue(self.request('GET', '/v1/admin/update/drain?' + urlencode(params))[1]['quiesced'])
         # Releasing a drain must not clear a separately persisted update barrier.
-        state = Path(self.tmp.name) / 'agent-relay'
-        state.mkdir(mode=0o700)
-        device = state / 'device-id'
-        device.write_text('a' * 32)
-        device.chmod(0o600)
-        tx._write_journal(state, dict(schema=tx.TRANSACTION_SCHEMA, transactionId='update',
-                          phase='prepared', revision=revision,
-                          binding=tx.install_fingerprint(state), evidence=[]))
+        records = close_admission(Path(self.tmp.name) / 'agent-relay', 'update', revision)
         self.assertTrue(self.request('POST', '/v1/admin/update/state')[1]['admissionClosed'])
         self.assertEqual(self.request('DELETE', '/v1/admin/update/drain', params)[0], 200)
         self.assertEqual(self.request('GET', '/v1/admin/update/drain?' + urlencode(params))[1]['error'], 'drain_not_held')
         status, queued_barrier = self.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'new'})
         self.assertEqual(status, 202)
         self.assertTrue(queued_barrier['durableQueued'])
-        (state / 'update' / tx.JOURNAL_NAME).unlink()
-        (state / 'update' / tx.BARRIER_NAME).unlink()
+        for record in records:
+            record.unlink()
         self.assertFalse(self.request('POST', '/v1/admin/update/state')[1]['admissionClosed'])
-        base = 'http://127.0.0.1:%d' % self.port
-        acquired = update_drain.acquire_drain(base, 'python-client', token=TOKEN)
-        self.assertTrue(acquired['createdHere'])
-        self.assertTrue(update_drain.drain_status(base, 'python-client', token=TOKEN,
-                        revision=revision, capability=acquired['capability'])['quiesced'])
-        update_drain.release_drain(base, 'python-client', token=TOKEN,
-                                   revision=revision, capability=acquired['capability'])
+        for task in (queued, queued_barrier):
+            self.assertEqual(self.wait(task)['status'], 'completed')
+        status, again = self.request('POST', '/v1/admin/update/drain', {**body, 'transactionId': 'next'})
+        self.assertEqual((status, again['quiesced'], 'reacquired' in again and again['reacquired']), (200, True, False))
+        self.assertEqual(self.request('DELETE', '/v1/admin/update/drain', {
+            'transactionId': 'next', 'revision': revision, 'capability': again['capability']})[0], 200)
         self.assertEqual(self.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'open'})[0], 202)
 
     def test_intake_storage_full_returns_507_without_acknowledgement(self):
@@ -4823,7 +4607,6 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(self.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'open'})[0], 202)
 
     def test_update_refresh_does_not_wait_for_inflight_task_wait(self):
-        import update_transaction as tx
         result = []
         thread = threading.Thread(target=lambda: result.append(self.request(
             'POST', '/v1/tasks', {'agentId': 'slow', 'input': 'slow', 'waitMs': 4000})))
@@ -4835,14 +4618,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             time.sleep(.02)
         else:
             self.fail('task never became active')
-        update_state = Path(self.tmp.name) / 'agent-relay'
-        update_state.mkdir(mode=0o700)
-        device = update_state / 'device-id'
-        device.write_text('a' * 32)
-        device.chmod(0o600)
-        tx._write_journal(update_state, dict(schema=tx.TRANSACTION_SCHEMA,
-                          transactionId='txn-test', phase='prepared', revision='b' * 40,
-                          binding=tx.install_fingerprint(update_state), evidence=[]))
+        close_admission(Path(self.tmp.name) / 'agent-relay')
         status, state = self.request('POST', '/v1/admin/update/state')
         self.assertEqual(status, 200)
         self.assertTrue(state['admissionClosed'])
@@ -4853,16 +4629,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(result[0][1]['status'], 'completed')
 
     def test_auto_resume_waits_for_update_barrier(self):
-        import update_transaction as tx
         store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Update barrier')
-        update_state = Path(self.tmp.name) / 'agent-relay'
-        update_state.mkdir(mode=0o700)
-        device = update_state / 'device-id'
-        device.write_text('a' * 32)
-        device.chmod(0o600)
-        tx._write_journal(update_state, dict(schema=tx.TRANSACTION_SCHEMA,
-                          transactionId='txn-test', phase='prepared', revision='b' * 40,
-                          binding=tx.install_fingerprint(update_state), evidence=[]))
+        close_admission(Path(self.tmp.name) / 'agent-relay')
         self.start()
         self.assertEqual(len(store.list_attempts(run_id)), 1)
         self.assertEqual(store.list_attempts(run_id)[0]['status'], 'interrupted')
@@ -4956,12 +4724,11 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
 
     def test_native_team_attempt_survives_restart_and_replay(self):
         self.init_dispatch_repo()
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run = store.create_run('Restart dispatch', 'lead', [{'id': 'codex', 'agentId': 'slow-team-worker'}])
+        store = Teams(self.relay)
+        run = store.create_run('Restart dispatch', [{'id': 'codex', 'agentId': 'slow-team-worker'}])
         run_id = run['id']
-        assignment_id = store.assign(run_id, 'lead', 'codex', 'take a long time')
-        store.set_phase(run_id, 'lead', 'specification', 'Approved', approved=True)
-        store.set_phase(run_id, 'lead', 'build')
+        assignment_id = store.assign(run_id, 'codex', 'take a long time')
+        store.start_build(run_id)
         path = '/v1/teams/' + run_id
         body = {'assignmentId': assignment_id, 'requestId': 'restart-stable-request',
                 'sourceRepo': str(self.source_repo), 'baseCommit': self.source_commit}
@@ -4993,8 +4760,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(len(store.list_attempts(run_id)), 1)
 
     def test_owner_team_summary_artifact_question_and_conclusion(self):
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run = store.create_run('Owner records', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        store = Teams(self.relay)
+        run = store.create_run('Owner records', [{'id': 'codex', 'agentId': 'echo'}])
         run_id = run['id']
         base = '/v1/teams/' + run_id
         self.assertEqual(self.request('POST', base + '/summary', {
@@ -5008,7 +4775,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             'question': 'Which platform should we target?',
         })
         self.assertEqual(question_status, 200)
-        view = store.main_view(run_id)
+        view = store.get_run(run_id)
         question = next(item for item in view['questions'] if item['pending'])
         self.assertEqual(view['summary']['text'], 'Current summary')
         self.assertEqual(view['artifacts'][0]['title'], 'Design')
@@ -5018,7 +4785,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             'answer': 'Linux',
         })
         self.assertEqual(answer_status, 200)
-        answered = store.main_view(run_id)
+        answered = store.get_run(run_id)
         self.assertFalse(any(item['pending'] for item in answered['questions']))
         self.assertTrue(any(event['kind'] == 'user_answer' and event['body'] == 'Linux'
                             for event in answered['events']))
@@ -5026,22 +4793,22 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         _, message = self.request('POST', base + '/messages', {
             'recipientId': 'codex', 'body': 'Please review the design',
         })
-        thread_id = store.list_inbox(run_id, 'codex', unread_only=True)[0]['id']
+        thread_id = store.list_inbox(run_id, 'codex')[0]['id']
         conclusion_status, _ = self.request('POST', base + '/conclusions', {
             'threadId': thread_id, 'summary': 'Design reviewed',
             'rationale': 'It meets the requirements', 'action': 'proceed',
         })
         self.assertEqual(conclusion_status, 200)
-        conclusion = next(event for event in store.main_view(run_id)['events']
+        conclusion = next(event for event in store.get_run(run_id)['events']
                           if event['kind'] == 'conclusion')
         self.assertEqual(conclusion['thread_id'], thread_id)
         self.assertEqual(json.loads(conclusion['body'])['summary'], 'Design reviewed')
 
     def test_owner_team_history_export_and_attempts(self):
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run = store.create_run('History export', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        store = Teams(self.relay)
+        run = store.create_run('History export', [{'id': 'codex', 'agentId': 'echo'}])
         run_id = run['id']
-        store.set_phase(run_id, 'lead', 'specification', 'Persisted spec', approved=True)
+        store.set_phase(run_id, 'specification', 'Persisted spec', approved=True)
         external = Path(self.tmp.name) / 'outside-history'
         external.mkdir()
         history_repo = Path(self.tmp.name) / 'team-history'
@@ -5057,9 +4824,12 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertTrue(first['changed'])
         self.assertEqual(first['paths'], ['runs/' + run_id + '/run.json',
                                           'runs/' + run_id + '/specification.md'])
-        exported = team_history._records(store.get_run(run_id))
-        for relative, expected_bytes in exported.items():
-            self.assertEqual((history_repo / relative).read_bytes(), expected_bytes)
+        written = store.get_run(run_id)
+        index = {key: written[key] for key in ('approved', 'closed', 'created', 'id', 'lead', 'objective', 'phase')}
+        self.assertEqual((history_repo / 'runs' / run_id / 'run.json').read_text(), json.dumps(index, indent=2) + '\n')
+        self.assertEqual((history_repo / 'runs' / run_id / 'specification.md').read_text(),
+                         f'# Approved specification\n\nRun: `{run_id}`\n\nLead: `lead`\n\nApproved: `true`\n\n'
+                         '---\n\nPersisted spec\n')
 
         unrelated = history_repo / 'unrelated.txt'
         unrelated.write_text('must not be committed')
@@ -5077,7 +4847,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
 
         status, attempts = self.request('GET', '/v1/teams/' + run_id + '/attempts')
         self.assertEqual(status, 200)
-        self.assertEqual(attempts, {'attempts': store.main_view(run_id)['attempts']})
+        self.assertEqual(attempts, {'attempts': []})
 
     def test_native_mcp_owner_team_create_assign_and_get(self):
         def call(name, arguments, env=None):
@@ -5105,14 +4875,14 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                          assigned_payload['team']['assignments'][0]['id'])
 
     def test_team_participant_credentials_scope_rotation_and_revocation(self):
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run = store.create_run('Credential scope', 'lead', [
+        store = Teams(self.relay)
+        run = store.create_run('Credential scope', [
             {'id': 'codex', 'agentId': 'echo'}, {'id': 'hidden', 'agentId': 'echo'},
         ])
-        other = store.create_run('Other team', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        other = store.create_run('Other team', [{'id': 'codex', 'agentId': 'echo'}])
         run_id, other_id = run['id'], other['id']
-        store.assign(run_id, 'lead', 'codex', 'Codex private assignment')
-        store.assign(run_id, 'lead', 'hidden', 'Hidden private assignment')
+        store.assign(run_id, 'codex', 'Codex private assignment')
+        store.assign(run_id, 'hidden', 'Hidden private assignment')
         store.post_message(run_id, 'lead', 'hidden', 'Hidden private message')
         path = '/v1/teams/' + run_id
         status, minted = self.request('POST', path + '/credentials', {'participantId': 'codex'})
@@ -5140,8 +4910,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertIn(self.request('GET', path, token=new_token)[0], (401, 403))
 
     def test_participant_inbox_ack_and_message_scope(self):
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run = store.create_run('Participant routes', 'lead', [
+        store = Teams(self.relay)
+        run = store.create_run('Participant routes', [
             {'id': 'codex', 'agentId': 'echo'}, {'id': 'hidden', 'agentId': 'echo'},
         ])
         run_id = run['id']
@@ -5181,14 +4951,18 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertNotIn('Unauthorized private reply', json.dumps(scoped))
 
     def test_participant_new_thread_requires_own_assignment(self):
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run = store.create_run('Assignment scope', 'owner', [
-            {'id': 'lead', 'agentId': 'echo'}, {'id': 'peer', 'agentId': 'echo'},
-        ])
-        run_id = run['id']
-        own = store.assign(run_id, 'owner', 'lead', 'Own assignment')
-        peer = store.assign(run_id, 'owner', 'peer', 'Peer secret assignment')
-        store.post_message(run_id, 'owner', 'peer', 'Peer secret message')
+        store = Teams(self.relay)
+        run_id = store.create_run('Assignment scope', [
+            {'id': 'worker', 'agentId': 'echo'}, {'id': 'peer', 'agentId': 'echo'},
+        ])['id']
+        own = store.assign(run_id, 'worker', 'Own assignment')
+        peer = store.assign(run_id, 'peer', 'Peer secret assignment')
+        store.post_message(run_id, 'lead', 'peer', 'Peer secret message')
+        with sqlite3.connect(Path(self.tmp.name) / 'teams.sqlite3') as db:
+            for old, new in (('lead', 'owner'), ('worker', 'lead')):
+                for table, column in (('runs', 'lead'), ('participants', 'id'), ('assignments', 'participant_id'),
+                                      ('events', 'actor'), ('events', 'recipient'), ('deliveries', 'recipient')):
+                    db.execute(f'UPDATE {table} SET {column}=? WHERE {column}=?', (new, old))
         path = '/v1/teams/' + run_id
         status, credential = self.request('POST', path + '/credentials', {'participantId': 'lead'})
         self.assertEqual(status, 201)
@@ -5201,9 +4975,9 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertNotIn('Peer secret', json.dumps(sent))
 
     def test_native_mcp_participant_tool_and_token_scope(self):
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        own = store.create_run('MCP participant', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
-        other = store.create_run('MCP other team', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        store = Teams(self.relay)
+        own = store.create_run('MCP participant', [{'id': 'codex', 'agentId': 'echo'}])
+        other = store.create_run('MCP other team', [{'id': 'codex', 'agentId': 'echo'}])
         status, minted = self.request('POST', '/v1/teams/' + own['id'] + '/credentials', {
             'participantId': 'codex',
         })
@@ -5218,7 +4992,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
              'params': {'name': 'get_team', 'arguments': {'teamId': other['id']}}},
             {'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call',
              'params': {'name': 'create_team', 'arguments': {
-                 'objective': 'Forbidden owner call', 'participants': [{'id': 'codex'}]}}},
+                 'objective': 'Forbidden owner call', 'participants': [{'id': 'codex', 'agentId': 'echo'}]}}},
             {'jsonrpc': '2.0', 'id': 5, 'method': 'tools/call',
              'params': {'name': 'delegate', 'arguments': {'agentId': 'echo', 'input': 'forbidden task'}}},
         ]
@@ -5349,7 +5123,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         p_denied = mcp_batch(participant_env, [
             {'jsonrpc': '2.0', 'id': 10, 'method': 'tools/call',
              'params': {'name': 'create_team', 'arguments': {
-                 'objective': 'forbidden participant team', 'participants': [{'id': 'codex'}],
+                 'objective': 'forbidden participant team', 'participants': [{'id': 'codex', 'agentId': 'echo'}],
              }}},
             {'jsonrpc': '2.0', 'id': 11, 'method': 'tools/call',
              'params': {'name': 'close_team', 'arguments': {'teamId': own_id}}},
@@ -5406,7 +5180,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             w_denied = mcp_batch(worker_env, [
                 {'jsonrpc': '2.0', 'id': 20, 'method': 'tools/call',
                  'params': {'name': 'create_team', 'arguments': {
-                     'objective': 'forbidden worker team', 'participants': [{'id': 'codex'}],
+                     'objective': 'forbidden worker team', 'participants': [{'id': 'codex', 'agentId': 'echo'}],
                  }}},
                 {'jsonrpc': '2.0', 'id': 21, 'method': 'tools/call',
                  'params': {'name': 'get_team', 'arguments': {'teamId': own_id}}},
@@ -5434,34 +5208,38 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             self.request('POST', '/v1/tasks/' + root['id'] + '/cancel')
 
     def test_cross_runtime_conversation_history(self):
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        with patch.object(artifact_store, 'state_dir', return_value=Path(self.env['AGENT_ARTIFACTS_DIR'])):
-            artifact_store.publish('<p>review</p>', slug='review')
-            comment = artifact_store.add_comment('review', 'Artifact feedback', to=['codex'])
-            reply = artifact_store.reply(comment['id'], 'New feedback', author='owner')
-            run = store.create_run('Review', 'lead', [{'id': 'codex'}])
-            store.post_message(run['id'], 'lead', 'codex', 'Team feedback')
-            status, thread = self.request('GET', '/v1/history/conversations?threadId=' + comment['id'])
-            self.assertEqual(status, 200, thread)
-            self.assertEqual({m['id'] for m in thread['messages']}, {'artifact:review:' + comment['id'], 'artifact:review:' + reply['id']})
-            first_page = self.request('GET', '/v1/history/conversations?limit=1')[1]
-            from urllib.parse import quote
-            second_page = self.request('GET', '/v1/history/conversations?limit=1&cursor=' + quote(first_page['nextCursor']))[1]
-            self.assertNotEqual(first_page['messages'][0]['id'], second_page['messages'][0]['id'])
+        store = Teams(self.relay)
+        artifacts = self.artifactd()
+        artifacts.publish('<p>review</p>', 'review')
+        comment = artifacts.add_comment('review', 'Artifact feedback', to=['codex'])
+        reply = artifacts.reply(comment['id'], 'New feedback', author='owner')
+        run = store.create_run('Review', [{'id': 'codex', 'agentId': 'echo'}])
+        store.post_message(run['id'], 'lead', 'codex', 'Team feedback')
+        status, thread = self.request('GET', '/v1/history/conversations?threadId=' + comment['id'])
+        self.assertEqual(status, 200, thread)
+        self.assertEqual({m['id'] for m in thread['messages']}, {'artifact:review:' + comment['id'], 'artifact:review:' + reply['id']})
+        first_page = self.request('GET', '/v1/history/conversations?limit=1')[1]
+        from urllib.parse import quote
+        second_page = self.request('GET', '/v1/history/conversations?limit=1&cursor=' + quote(first_page['nextCursor']))[1]
+        self.assertNotEqual(first_page['messages'][0]['id'], second_page['messages'][0]['id'])
+        for query in ('cursor=a', 'surface=team&cursor=' + quote(first_page['nextCursor'])):
+            self.assertEqual(self.request('GET', '/v1/history/conversations?' + query)[0], 400, query)
 
     def test_modern_mcp_skills_embedded_bytes(self):
+        prefix, version, root = 'io.modelcontextprotocol/', '2026-07-28', 'skill://agent-relay/'
+        files = ('SKILL.md', 'references/adapters.md', 'references/api.md', 'references/use-cases.md')
         def request(ident, method, params=None):
             return {'jsonrpc': '2.0', 'id': ident, 'method': method,
-                    'params': {**(params or {}), '_meta': {PREFIX + 'protocolVersion': VERSION,
-                               PREFIX + 'clientCapabilities': {'extensions': {EXTENSION: {}}}}}}
+                    'params': {**(params or {}), '_meta': {prefix + 'protocolVersion': version,
+                               prefix + 'clientCapabilities': {'extensions': {prefix + 'skills': {}}}}}}
         calls = [request(1, 'server/discover'), request(2, 'skills/list')]
-        calls += [request(10 + i, 'resources/read', {'uri': URI_ROOT + path}) for i, path in enumerate(FILES)]
+        calls += [request(10 + i, 'resources/read', {'uri': root + path}) for i, path in enumerate(files)]
         proc = subprocess.run([str(BIN), 'mcp'], input=''.join(json.dumps(c) + '\n' for c in calls),
                               text=True, capture_output=True, env=dict(self.env, AGENT_RELAY_MCP_SKILLS='1'), timeout=10, check=True)
         output = {v['id']: v for v in map(json.loads, proc.stdout.splitlines())}
-        self.assertEqual(output[1]['result']['supportedVersions'], [VERSION])
+        self.assertEqual(output[1]['result']['supportedVersions'], [version])
         manifest, = output[2]['result']['skills']
-        for i, (path, item) in enumerate(zip(FILES, manifest['resources'])):
+        for i, (path, item) in enumerate(zip(files, manifest['resources'])):
             raw = (ROOT / 'skills' / 'agent-relay' / path).read_bytes()
             content, = output[10 + i]['result']['contents']
             self.assertEqual(content['text'].encode(), raw)
@@ -5497,21 +5275,17 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                                  'communication': 'poll'})
         agents.write_text(json.dumps(config))
         self.stop()
-        self.proc = subprocess.Popen([str(BIN), 'serve'], env=self.env,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        self.proc.wait(timeout=5)
-        self.assertNotEqual(self.proc.returncode, 0)
-        self.proc.stderr.close()
-        self.proc = None
+        with self.assertRaisesRegex(RuntimeError, 'http agent communication must be none'):
+            self.start()
         config['agents'] = [agent for agent in config['agents'] if agent['id'] != 'bad-http']
         agents.write_text(json.dumps(config))
         self.start()
 
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run = store.create_run('Wake', 'lead', [{'id': 'codex', 'agentId': 'readonly-command'}])
+        store = Teams(self.relay)
+        run = store.create_run('Wake', [{'id': 'codex', 'agentId': 'readonly-command'}])
         run_id = run['id']
-        store.set_phase(run_id, 'lead', 'specification', 'Approved', approved=True)
-        assignment = store.assign(run_id, 'lead', 'codex', 'inspect', purpose='research')
+        store.set_phase(run_id, 'specification', 'Approved', approved=True)
+        assignment = store.assign(run_id, 'codex', 'inspect', purpose='research')
         status, dispatched = self.request('POST', '/v1/teams/' + run_id + '/dispatch', {
             'assignmentId': assignment, 'requestId': 'wake-initial'})
         self.assertIn(status, (200, 202), dispatched)
@@ -5522,7 +5296,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                 break
             time.sleep(.05)
         self.assertEqual(attempts[0]['status'], 'completed', attempts)
-        provenance = store.get_dispatch_provenance(run_id, assignment, 1)
+        provenance = next(iter(store.get_run(run_id)['provenance']), None)
         self.assertIsNotNone(provenance)
         self.assertGreater(provenance['after_seq'], 0)
 
@@ -5557,10 +5331,10 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             time.sleep(.1)
         self.assertEqual(len(store.list_attempts(run_id)), 3)
 
-        silent = store.create_run('Silent wake', 'lead', [{'id': 'codex', 'agentId': 'silent'}])
+        silent = store.create_run('Silent wake', [{'id': 'codex', 'agentId': 'silent'}])
         silent_id = silent['id']
-        store.set_phase(silent_id, 'lead', 'specification', 'Approved', approved=True)
-        silent_assignment = store.assign(silent_id, 'lead', 'codex', 'inspect', purpose='research')
+        store.set_phase(silent_id, 'specification', 'Approved', approved=True)
+        silent_assignment = store.assign(silent_id, 'codex', 'inspect', purpose='research')
         status, dispatched = self.request('POST', '/v1/teams/' + silent_id + '/dispatch', {
             'assignmentId': silent_assignment, 'requestId': 'silent-initial'})
         self.assertIn(status, (200, 202), dispatched)
@@ -5650,8 +5424,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         return minted['token']
 
     def test_shared_request_unicode_round_trip_and_revision(self):
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run_id = store.create_run('Shared request', 'lead', [{'id': 'codex', 'agentId': 'echo'}])['id']
+        store = Teams(self.relay)
+        run_id = store.create_run('Shared request', [{'id': 'codex', 'agentId': 'echo'}])['id']
         base = '/v1/teams/' + run_id + '/shared-requests'
         text = '  leading emoji \U0001F680 combining e\u0301 RTL \u0645\u0631\u062D\u0628\u0627\t tabbed\nsecond line trailing  \n'
         status, created = self.request('POST', base, {'text': text})
@@ -5690,8 +5464,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(self._shared_count(), 1)
 
     def test_shared_request_participant_refused_and_no_auto_publish(self):
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run_id = store.create_run('No auto publish', 'lead', [{'id': 'codex', 'agentId': 'echo'}])['id']
+        store = Teams(self.relay)
+        run_id = store.create_run('No auto publish', [{'id': 'codex', 'agentId': 'echo'}])['id']
         base = '/v1/teams/' + run_id + '/shared-requests'
         self.assertEqual(self._shared_count(), 0)
         status, _ = self.request('POST', '/v1/teams/' + run_id + '/messages', {'recipientId': 'codex', 'body': 'ordinary message'})
@@ -5711,7 +5485,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(status, 200, view)
         self.assertTrue(any(a.get('uri') == got['reference'] for a in view['team']['artifacts']), view)
         # agent quoting owner text stays an agent-attributed message, no new shared row
-        assignment_id = store.assign(run_id, 'lead', 'codex', 'Quote fixture')
+        assignment_id = store.assign(run_id, 'codex', 'Quote fixture')
         status, sent = self.request('POST', '/v1/teams/' + run_id + '/messages', {'recipientId': 'lead', 'body': 'owner original', 'assignmentId': assignment_id}, token=codex)
         self.assertEqual(status, 200, sent)
         quoted = [e for e in sent['team']['events'] if e['body'] == 'owner original']
@@ -5719,9 +5493,9 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(self._shared_count(), 1)
 
     def test_shared_request_cross_run_and_closed(self):
-        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
-        run_a = store.create_run('Run A', 'lead', [{'id': 'codex', 'agentId': 'echo'}])['id']
-        run_b = store.create_run('Run B', 'lead', [{'id': 'codex', 'agentId': 'echo'}])['id']
+        store = Teams(self.relay)
+        run_a = store.create_run('Run A', [{'id': 'codex', 'agentId': 'echo'}])['id']
+        run_b = store.create_run('Run B', [{'id': 'codex', 'agentId': 'echo'}])['id']
         base_a = '/v1/teams/' + run_a + '/shared-requests'
         base_b = '/v1/teams/' + run_b + '/shared-requests'
         status, created = self.request('POST', base_a, {'text': 'run A text'})
@@ -5747,13 +5521,9 @@ LEGACY_DEFAULT = {'profile': 'medium', 'mode': 'balanced', 'concurrency': 3,
                   'retries': 1, 'reviewers': 1,
                   'checkpointIntervalSeconds': 900,
                   'checkpointIntervalMinutes': 15,
-                  'routing': {'light': None, 'scoped': None, 'review': None}}
-# Native-only fields (docs/delegation-preferences.md): the Python relay has
-# no notify, snapshot or recovery policy, so Rust effective() adds them.
-RUST_LEGACY_DEFAULT = dict(LEGACY_DEFAULT, notificationMode='automatic',
-                           worktreeSnapshots=False,
-                           recovery={'mode': 'ask', 'maxRetries': 1,
-                                     'fallbackAgents': []})
+                  'routing': {'light': None, 'scoped': None, 'review': None},
+                  'notificationMode': 'automatic', 'worktreeSnapshots': False,
+                  'recovery': {'mode': 'ask', 'maxRetries': 1, 'fallbackAgents': []}}
 LEGACY_WORKER = '''import json, os, sys, time
 json.load(sys.stdin)
 with open(os.environ["RESULT_FILE"], "w") as f:
@@ -5764,37 +5534,29 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
 '''
 
 
-class LegacyHomeParity(unittest.TestCase):
-    """#702: a disposable legacy home behaves the same in Python and Rust.
+class LegacyHome(unittest.TestCase):
+    """#702: the relay starts on a home folder that the Python service used.
 
-    Every case uses a synthetic home under a temp dir and loopback only.
     The synthetic token value must never appear in output or responses.
-    Known divergences are asserted as observed: malformed preferences fail
-    Rust startup but only fail Python requests, and Python has no token
-    uid check (mode plus readability only).
     """
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        # Resolve the /var symlink on macOS: the Rust sqlite open uses NOFOLLOW.
-        self.home = Path(self.tmp.name).resolve()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name).resolve()
         self.cfg = self.home / '.config' / 'agent-relay'
         self.cfg.mkdir(parents=True)
-        self.worker_script = self.home / 'capture-worker.py'
-        self.worker_script.write_text(LEGACY_WORKER)
         self.worker_result = self.home / 'worker-result.json'
+        (self.home / 'capture-worker.py').write_text(LEGACY_WORKER)
+        self.env = {'HOME': self.home, 'XDG_CONFIG_HOME': None, 'AGENT_RELAY_TOKEN': None,
+                    'AGENT_RELAY_AGENTS_FILE': None, 'AGENT_RELAY_PREFERENCES_FILE': None}
         self.write_registry()
         self.write_token()
-        self._starts = 0
-        self._procs = []
-        self._output_handles = []
-        self.addCleanup(self._stop_all)
 
     def write_registry(self):
         (self.cfg / 'agents.json').write_text(json.dumps({'agents': [
             {'id': 'lead', 'type': 'stdio', 'command': sys.executable,
-             'args': [str(self.worker_script)], 'delegateTo': ['echo'],
+             'args': [str(self.home / 'capture-worker.py')], 'delegateTo': ['echo'],
              'env': {'RESULT_FILE': str(self.worker_result)}},
             {'id': 'echo', 'command': '/bin/echo'}]}))
 
@@ -5805,8 +5567,6 @@ class LegacyHomeParity(unittest.TestCase):
         elif token.is_dir():
             token.rmdir()
         real = self.cfg / 'real-token'
-        if real.exists() or real.is_symlink():
-            real.unlink()
         if kind == 'file':
             token.write_text(value + '\n' if value else '')
             token.chmod(mode)
@@ -5819,343 +5579,173 @@ class LegacyHomeParity(unittest.TestCase):
             token.chmod(mode)
         return token
 
-    def base_env(self):
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith(('AGENT_RELAY_', 'A2A_'))}
-        env.update(HOME=str(self.home),
-                   AGENT_RELAY_TOKEN_FILE=str(self.cfg / 'token'),
-                   AGENT_RELAY_AGENTS_FILE=str(self.cfg / 'agents.json'),
-                   AGENT_RELAY_PREFERENCES_FILE=str(self.cfg / 'delegation.json'),
-                   PYTHONPATH=str(ROOT / 'src'), AGENT_RELAY_PRESSURE_GUARD='0')
-        return env
+    def start(self, **env):
+        relay = Relay([], folder=tempfile.mkdtemp(dir=self.home), token=LEGACY_SECRET, env={**self.env, **env})
+        self.addCleanup(relay.stop)
+        return relay
 
-    def start(self, kind):
-        self._starts += 1
-        label = '%s-%d' % (kind, self._starts)
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 0))
-            port = sock.getsockname()[1]
-        out_path = self.home / (label + '.out')
-        err_path = self.home / (label + '.err')
-        out_handle, err_handle = open(out_path, 'w'), open(err_path, 'w')
-        env = dict(self.base_env(), AGENT_RELAY_PORT=str(port), A2A_RELAY_PORT=str(port),
-                   AGENT_RELAY_STATE_DIR=str(self.home / ('state-' + label)))
-        cmd = [str(BIN), 'serve'] if kind == 'rust' else [sys.executable, str(ROOT / 'src' / 'server.py')]
-        proc = subprocess.Popen(cmd, env=env, stdout=out_handle, stderr=err_handle, cwd=str(ROOT))
-        self._procs.append(proc)
-        self._output_handles.extend((out_handle, err_handle))
-        handle = {'kind': kind, 'proc': proc, 'port': port, 'out': out_path,
-                  'err': err_path, 'handles': (out_handle, err_handle), 'started': False}
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                return handle
-            status, _ = self.request(port, 'GET', '/healthz', token=None)
-            if status == 200:
-                handle['started'] = True
-                return handle
-            time.sleep(.05)
-        self.stop(handle)
-        return handle
+    def refused(self, **env):
+        with self.assertRaises(RuntimeError) as error:
+            self.start(**env)
+        self.assertIn(' exited with ', str(error.exception))
+        self.assertNotIn(LEGACY_SECRET, str(error.exception))
+        return str(error.exception)
 
-    def stop(self, handle):
-        proc = handle['proc']
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+    def get(self, relay, path):
+        status, body = relay.request('GET', path)
+        self.assertEqual(status, 200, body)
+        self.assertNotIn(LEGACY_SECRET, json.dumps(body) + relay.output())
+        return body
 
-    def _stop_all(self):
-        for proc in self._procs:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-        for stream in self._output_handles:
-            try:
-                stream.close()
-            except OSError:
-                pass
+    def preferences(self, relay):
+        shown = subprocess.run([str(BIN), 'preferences'], env=relay.env, capture_output=True, text=True, timeout=15)
+        return shown.returncode, shown.stdout, shown.stderr
 
-    def output(self, handle):
-        self.stop(handle)
-        for stream in handle['handles']:
-            try:
-                stream.close()
-            except OSError:
-                pass
-        return handle['err'].read_text(errors='replace') + handle['out'].read_text(errors='replace')
+    def test_defaults_and_server_load_a_legacy_home(self):
+        relay = self.start()
+        self.assertEqual(json.loads(self.preferences(relay)[1]), LEGACY_DEFAULT)
+        self.assertIn('echo', [agent['id'] for agent in self.get(relay, '/v1/agents')['agents']])
+        for bad_token in (None, 'wrong-token'):
+            status, refused = relay.request('GET', '/v1/agents', token=bad_token)
+            self.assertEqual(status, 401, refused)
+            self.assertNotIn(LEGACY_SECRET, json.dumps(refused) + relay.output())
 
-    def assert_no_secret(self, text, extra=()):
-        self.assertNotIn(LEGACY_SECRET, text)
-        for value in extra:
-            if value:
-                self.assertNotIn(value, text)
-
-    def request(self, port, method, path, body=None, token=LEGACY_SECRET):
-        headers = {'Content-Type': 'application/json'}
-        if token is not None:
-            headers['Authorization'] = 'Bearer ' + token
-        req = urllib.request.Request('http://127.0.0.1:%d%s' % (port, path),
-                                     data=None if body is None else json.dumps(body).encode(),
-                                     headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=5) as response:
-                return response.status, json.loads(response.read() or b'null')
-        except urllib.error.HTTPError as exc:
-            raw = exc.read()
-            return exc.code, json.loads(raw or b'null')
-        except (OSError, urllib.error.URLError):
-            return None, None
-
-    def python_prefs(self, script):
-        return subprocess.run([sys.executable, '-c', script], env=self.base_env(),
-                              capture_output=True, text=True, timeout=15)
-
-    def python_effective(self):
-        proc = self.python_prefs('import delegation_preferences as p, json; '
-                                  'print(json.dumps(p.effective(), sort_keys=True))')
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        return json.loads(proc.stdout)
-
-    def rust_effective(self):
-        proc = subprocess.run([str(BIN), 'preferences'], env=self.base_env(),
-                              capture_output=True, text=True, timeout=15)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        return json.loads(proc.stdout)
-
-    def test_defaults_match_both_runtimes_and_servers_load_legacy_home(self):
-        self.assertEqual(self.python_effective(), LEGACY_DEFAULT)
-        self.assertEqual(self.rust_effective(), RUST_LEGACY_DEFAULT)
-        for kind in ('python', 'rust'):
-            with self.subTest(kind=kind):
-                handle = self.start(kind)
-                self.assertTrue(handle['started'])
-                status, body = self.request(handle['port'], 'GET', '/v1/agents')
-                self.assertEqual(status, 200, body)
-                self.assertIn('echo', [a['id'] for a in body['agents']])
-                for bad_token in (None, 'wrong-token'):
-                    status, refused = self.request(handle['port'], 'GET', '/v1/agents', token=bad_token)
-                    self.assertEqual(status, 401, refused)
-                    self.assert_no_secret(json.dumps(refused))
-                self.assert_no_secret(self.output(handle))
-
-    def test_explicit_override_survives_restart_in_both_runtimes(self):
+    def test_explicit_override_survives_restart(self):
         (self.cfg / 'delegation.json').write_text(json.dumps({
             'version': 1, 'revision': 3, 'history': [], 'proposals': [],
             'policies': {'global': {'expiresAt': None, 'changes': {
                 'concurrency': 2, 'timeoutMs': 12345, 'routing': {'light': 'echo'}}}}}))
         expected = dict(LEGACY_DEFAULT, concurrency=2, timeoutMs=12345,
                         routing={'light': 'echo', 'scoped': None, 'review': None})
-        self.assertEqual(self.python_effective(), expected)
-        self.assertEqual(self.rust_effective(),
-                         dict(RUST_LEGACY_DEFAULT, **{
-                             k: expected[k] for k in ('concurrency', 'timeoutMs', 'routing')}))
-        for kind in ('python', 'rust'):
-            with self.subTest(restart_kind=kind):
-                handle = self.start(kind)
-                self.assertTrue(handle['started'])
-                status, body = self.request(handle['port'], 'GET', '/v1/delegation/policy')
-                self.assertEqual(status, 200, body)
-                self.assertEqual(body['policy']['concurrency'], 2)
-                self.assertEqual(body['policy']['timeoutMs'], 12345)
-                self.assertEqual(body['policy']['routing']['light'], 'echo')
-                self.assert_no_secret(json.dumps(body))
-                self.assert_no_secret(self.output(handle))
-        # Python rewrites the file; fresh Rust and Python readers see it.
-        proc = self.python_prefs("import delegation_preferences as p; "
-                                  "p.set_policy({'concurrency': 4})")
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(self.python_effective()['concurrency'], 4)
-        self.assertEqual(self.rust_effective()['concurrency'], 4)
-        # Rust records a proposal; Python approves it; both readers see it.
-        handle = self.start('rust')
-        self.assertTrue(handle['started'])
-        status, proposal = self.request(handle['port'], 'POST', '/v1/delegation/proposals',
-                                         {'changes': {'timeoutMs': 23456}, 'reason': 'parity test'})
+        relay = self.start()
+        for _ in range(2):
+            self.assertEqual(json.loads(self.preferences(relay)[1]), expected)
+            policy = self.get(relay, '/v1/delegation/policy')['policy']
+            self.assertEqual({key: policy[key] for key in expected}, expected)
+            relay.stop()
+            relay.start()
+        status, proposal = relay.request('POST', '/v1/delegation/proposals',
+                                         {'changes': {'timeoutMs': 23456}, 'reason': 'owner approves it'})
         self.assertEqual(status, 201, proposal)
-        self.assert_no_secret(self.output(handle))
-        proc = self.python_prefs('import delegation_preferences as p; p.approve(%r)' % proposal['id'])
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(self.rust_effective()['timeoutMs'], 23456)
-        self.assertEqual(self.python_effective()['timeoutMs'], 23456)
-        handle = self.start('python')
-        self.assertTrue(handle['started'])
-        status, body = self.request(handle['port'], 'GET', '/v1/delegation/policy')
-        self.assertEqual((status, body['policy']['timeoutMs']), (200, 23456), body)
-        self.assert_no_secret(self.output(handle))
+        self.assertEqual(approve_proposal(relay.env, proposal['id']), 0)
+        self.assertEqual(self.get(relay, '/v1/delegation/policy')['policy']['timeoutMs'], 23456)
+        stored = json.loads((self.cfg / 'delegation.json').read_text())
+        self.assertEqual((stored['version'], stored['policies']['global']['changes']['timeoutMs']), (1, 23456))
 
-    @unittest.skipUnless(os.name == 'posix', 'file modes are POSIX-only')
-    def test_token_permission_matrix_both_runtimes(self):
-        cases = [
-            ('0600 owned token', dict(mode=0o600), True, None),
-            ('0644 world-readable', dict(mode=0o644), False,
-             {'python': 'accessible to other users', 'rust': 'unsafe relay token file'}),
-            ('0640 group-readable', dict(mode=0o640), False,
-             {'python': 'accessible to other users', 'rust': 'unsafe relay token file'}),
-            ('symlink to 0600 token', dict(kind='symlink'), False,
-             {'python': 'is a symlink', 'rust': 'relay token unavailable'}),
-            ('directory token path', dict(kind='dir', mode=0o700), False,
-             {'python': 'cannot load the API token', 'rust': 'unsafe relay token file'}),
-            ('empty token file', dict(value=''), False,
-             {'python': 'is empty', 'rust': 'is empty'}),
-        ]
-        for label, kwargs, accepted, errors in cases:
-            for kind in ('python', 'rust'):
-                with self.subTest(case=label, kind=kind):
-                    self.write_token(**kwargs)
-                    handle = self.start(kind)
-                    if accepted:
-                        self.assertTrue(handle['started'])
-                        status, body = self.request(handle['port'], 'GET', '/v1/agents')
-                        self.assertEqual(status, 200, body)
-                        self.assert_no_secret(json.dumps(body))
-                        self.assert_no_secret(self.output(handle))
-                    else:
-                        self.assertFalse(handle['started'])
-                        self.assertNotEqual(handle['proc'].poll(), None)
-                        text = self.output(handle)
-                        self.assertIn(errors[kind], text)
-                        self.assert_no_secret(text)
+    def test_token_permission_matrix(self):
+        for label, kwargs, error in (
+                ('0644 world-readable', dict(mode=0o644), 'unsafe relay token file'),
+                ('0640 group-readable', dict(mode=0o640), 'unsafe relay token file'),
+                ('symlink to 0600 token', dict(kind='symlink'), 'relay token unavailable'),
+                ('directory token path', dict(kind='dir', mode=0o700), 'unsafe relay token file'),
+                ('empty token file', dict(value=''), 'is empty')):
+            with self.subTest(case=label):
+                self.write_token(**kwargs)
+                self.assertIn(error, self.refused())
 
-    @unittest.skipUnless(os.name == 'posix', 'file ownership is POSIX-only')
     def test_wrong_owner_token_refused(self):
         # Constructing a readable other-owned 0600 file needs root. Without
         # it, an other-owned world-readable system file still exercises the
-        # Rust uid check, and both loaders refuse the file.
+        # owner check.
         token = self.write_token()
         try:
             os.chown(token, 65534 if os.geteuid() != 65534 else 0, -1)
-            token_path = str(token)
         except PermissionError:
-            candidate = next((p for p in ('/etc/hosts', '/etc/passwd')
-                              if os.path.exists(p) and os.stat(p).st_uid != os.geteuid()), None)
-            if candidate is None:
+            token = next((path for path in ('/etc/hosts', '/etc/passwd')
+                          if os.path.exists(path) and os.stat(path).st_uid != os.geteuid()), None)
+            if token is None:
                 self.skipTest('cannot construct an other-owned token without root')
-            token_path = candidate
-        for kind in ('python', 'rust'):
-            with self.subTest(kind=kind):
-                if kind == 'python' and os.geteuid() == 0 and token_path == str(token):
-                    continue  # root can read any 0600 file; Python has no uid check
-                handle = self.start(kind) if token_path == str(token) else None
-                if handle is None:
-                    # Restart with the system file as the token file.
-                    with socket.socket() as sock:
-                        sock.bind(('127.0.0.1', 0))
-                        free_port = sock.getsockname()[1]
-                    proc_env = dict(self.base_env(), AGENT_RELAY_TOKEN_FILE=token_path,
-                                    AGENT_RELAY_PORT=str(free_port), A2A_RELAY_PORT=str(free_port),
-                                    AGENT_RELAY_STATE_DIR=str(self.home / ('state-wrong-owner-' + kind)))
-                    proc = subprocess.run(
-                        [str(BIN), 'serve'] if kind == 'rust'
-                        else [sys.executable, str(ROOT / 'src' / 'server.py')],
-                        env=proc_env, capture_output=True, text=True, timeout=15)
-                    self.assertNotEqual(proc.returncode, 0)
-                    self.assert_no_secret(proc.stdout + proc.stderr)
-                    continue
-                self.assertFalse(handle['started'])
-                self.assert_no_secret(self.output(handle))
+        self.refused(AGENT_RELAY_TOKEN_FILE=token)
 
-    def test_worker_context_refused_owner_routes_both_runtimes(self):
-        owner_routes = [('GET', '/v1/delegation/history', None),
-                        ('POST', '/v1/inbox/peek', {'recipient': 'owner'}),
-                        ('GET', '/v1/sessions', None), ('GET', '/v1/workflows', None),
-                        ('GET', '/v1/status', None)]
-        for kind in ('python', 'rust'):
-            with self.subTest(kind=kind):
-                if self.worker_result.exists():
-                    self.worker_result.unlink()
-                handle = self.start(kind)
-                self.assertTrue(handle['started'])
-                status, task = self.request(handle['port'], 'POST', '/v1/tasks',
-                                             {'agentId': 'lead', 'input': 'hold'})
-                self.assertEqual(status, 202, task)
-                deadline = time.monotonic() + 10
-                while time.monotonic() < deadline and not self.worker_result.exists():
-                    time.sleep(.05)
-                self.assertTrue(self.worker_result.exists(), 'worker credential not captured')
-                info = json.loads(self.worker_result.read_text())
-                self.assertTrue(info['token'] and info['parent'])
-                bodies = []
-                for method, path, body in owner_routes:
-                    worker_status, worker_body = self.request(
-                        handle['port'], method, path, body, token=info['token'])
-                    owner_status, owner_body = self.request(handle['port'], method, path, body)
-                    self.assertEqual(worker_status, 403, (method, path, worker_body))
-                    self.assertEqual(owner_status, 200, (method, path, owner_body))
-                    bodies.append((worker_body, owner_body))
-                worker_status, _ = self.request(handle['port'], 'GET', '/v1/history/tasks',
-                                                 token=info['token'])
-                self.assertEqual(worker_status, 403)
-                policy_status, policy_body = self.request(
-                    handle['port'], 'GET', '/v1/delegation/policy?taskId=' + info['parent'],
-                    token=info['token'])
-                self.assertEqual(policy_status, 200, policy_body)
-                bodies.append(policy_body)
-                self.assert_no_secret(json.dumps(bodies), (info['token'],))
-                self.request(handle['port'], 'DELETE', '/v1/tasks/' + info['parent'])
-                self.assert_no_secret(self.output(handle), (info['token'],))
+    def test_worker_context_refused_owner_routes(self):
+        relay = self.start()
+        status, task = relay.submit(agentId='lead', input='hold')
+        self.assertEqual(status, 202, task)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not self.worker_result.exists():
+            time.sleep(.05)
+        self.assertTrue(self.worker_result.exists(), 'worker credential not captured')
+        info = json.loads(self.worker_result.read_text())
+        self.assertTrue(info['token'] and info['parent'])
+        bodies = []
+        for method, path, body in (('GET', '/v1/delegation/history', None),
+                                   ('POST', '/v1/inbox/peek', {'recipient': 'owner'}),
+                                   ('GET', '/v1/sessions', None), ('GET', '/v1/workflows', None),
+                                   ('GET', '/v1/status', None), ('GET', '/v1/history/tasks', None)):
+            worker_status, worker_body = relay.request(method, path, body, token=info['token'])
+            owner_status, owner_body = relay.request(method, path, body)
+            self.assertEqual((worker_status, owner_status), (403, 200), (method, path, worker_body, owner_body))
+            bodies.append((worker_body, owner_body))
+        status, policy = relay.request('GET', '/v1/delegation/policy?taskId=' + info['parent'], token=info['token'])
+        self.assertEqual(status, 200, policy)
+        relay.request('DELETE', '/v1/tasks/' + info['parent'])
+        shown = json.dumps([bodies, policy]) + relay.output()
+        self.assertNotIn(LEGACY_SECRET, shown)
+        self.assertNotIn(info['token'], shown)
 
-    def test_malformed_registry_refused_both_runtimes(self):
-        cases = [('broken json', '{broken', None),
-                 ('agents not an array', '{"agents": {}}', 'config.agents must be an array')]
-        for label, content, needle in cases:
-            (self.cfg / 'agents.json').write_text(content)
-            for kind in ('python', 'rust'):
-                with self.subTest(case=label, kind=kind):
-                    handle = self.start(kind)
-                    self.assertFalse(handle['started'])
-                    text = self.output(handle)
-                    self.assert_no_secret(text)
-                    if needle:
-                        self.assertIn(needle, text)
-                    elif kind == 'python':
-                        self.assertIn('Configuration error', text)
-                    else:
-                        self.assertIn('error:', text)
-        self.write_registry()
+    def test_malformed_registry_refused(self):
+        for content, error in (('{broken', 'error:'), ('{"agents": {}}', 'config.agents must be an array')):
+            with self.subTest(content=content):
+                (self.cfg / 'agents.json').write_text(content)
+                self.assertIn(error, self.refused())
 
-    def test_malformed_preferences_refused_both_runtimes(self):
-        cases = [('broken json', '{broken', 'invalid delegation preferences file'),
-                 ('wrong version', json.dumps({'version': 2, 'revision': 0, 'policies': {},
-                                                'history': [], 'proposals': []}),
-                  'invalid delegation preferences file'),
-                 ('unknown preference', json.dumps({'version': 1, 'revision': 0, 'history': [],
-                                                     'proposals': [], 'policies': {'global': {
-                                                         'expiresAt': None,
-                                                         'changes': {'bogus': 1}}}}),
-                  'unknown preference: bogus')]
-        for label, content, needle in cases:
-            (self.cfg / 'delegation.json').write_text(content)
+    def test_malformed_preferences_refused(self):
+        relay = self.start()
+        relay.stop()
+        for label, content, needle in (
+                ('broken json', '{broken', 'invalid delegation preferences file'),
+                ('wrong version', json.dumps({'version': 2, 'revision': 0, 'policies': {},
+                                              'history': [], 'proposals': []}),
+                 'invalid delegation preferences file'),
+                ('unknown preference', json.dumps({'version': 1, 'revision': 0, 'history': [],
+                                                   'proposals': [], 'policies': {'global': {
+                                                       'expiresAt': None, 'changes': {'bogus': 1}}}}),
+                 'unknown preference: bogus')):
             with self.subTest(case=label):
-                py = self.python_prefs('import delegation_preferences as p; p.effective()')
-                self.assertNotEqual(py.returncode, 0)
-                self.assertIn(needle, py.stderr)
-                self.assert_no_secret(py.stdout + py.stderr)
-                rs = subprocess.run([str(BIN), 'preferences'], env=self.base_env(),
-                                    capture_output=True, text=True, timeout=15)
-                self.assertNotEqual(rs.returncode, 0)
-                self.assertIn(needle, rs.stderr)
-                self.assert_no_secret(rs.stdout + rs.stderr)
-                rust = self.start('rust')
-                self.assertFalse(rust['started'])
-                rust_text = self.output(rust)
-                self.assertIn(needle, rust_text)
-                self.assert_no_secret(rust_text)
-                python = self.start('python')
-                self.assertTrue(python['started'])
-                status, body = self.request(python['port'], 'GET', '/v1/delegation/policy')
-                self.assertEqual(status, 400, body)
-                self.assertIn(needle, json.dumps(body))
-                self.assert_no_secret(json.dumps(body))
-                self.assert_no_secret(self.output(python))
-            (self.cfg / 'delegation.json').unlink()
+                (self.cfg / 'delegation.json').write_text(content)
+                code, _, error = self.preferences(relay)
+                self.assertNotEqual(code, 0)
+                self.assertIn(needle, error)
+                self.assertIn(needle, self.refused())
+
+
+class SymlinkedStateFolder(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.real = self.root / 'real'
+        self.real.mkdir(mode=0o700)
+        self.link = self.root / 'link'
+        self.link.symlink_to(self.real)
+
+    def assert_runs_a_task(self, **state):
+        relay = Relay({'id': 'echo', 'command': '/bin/echo'}, folder=self.root, env={
+            'AGENT_RELAY_STATE_DIR': None, 'XDG_STATE_HOME': None, **state})
+        self.addCleanup(relay.stop)
+        self.assertEqual(relay.run_task(agentId='echo', input='through the link')['output'], 'through the link')
+
+    def test_relay_runs_when_the_state_folder_is_a_symlink(self):
+        self.assert_runs_a_task(AGENT_RELAY_STATE_DIR=self.link)
+        self.assertTrue((self.real / 'executions.sqlite3').is_file())
+
+    def test_relay_runs_when_a_parent_of_the_state_folder_is_a_symlink(self):
+        self.assert_runs_a_task(A2A_RELAY_STATE_DIR=self.link / 'new/state')
+        self.assertTrue((self.real / 'new/state/executions.sqlite3').is_file())
+
+    def test_relay_runs_when_the_default_state_folder_is_behind_a_symlink(self):
+        (self.root / 'home/.local').mkdir(parents=True)
+        (self.root / 'home/.local/state').symlink_to(self.real)
+        self.assert_runs_a_task()
+        self.assertTrue((self.real / 'agent-relay/executions.sqlite3').is_file())
+
+    def test_a_symlinked_database_inside_the_state_folder_is_still_refused(self):
+        elsewhere = self.root / 'elsewhere.sqlite3'
+        elsewhere.touch(mode=0o600)
+        (self.real / 'executions.sqlite3').symlink_to(elsewhere)
+        with self.assertRaisesRegex(RuntimeError, ' exited with '):
+            self.assert_runs_a_task(AGENT_RELAY_STATE_DIR=self.real)
+        self.assertEqual(elsewhere.stat().st_size, 0)
 
 
 if __name__ == '__main__':

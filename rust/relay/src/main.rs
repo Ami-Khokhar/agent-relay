@@ -1,3 +1,5 @@
+#[macro_use]
+mod log;
 mod release_artifact_service;
 mod release_artifact_update;
 #[allow(dead_code)]
@@ -14,13 +16,16 @@ mod console_mutation;
 mod console_server;
 mod console_session;
 mod conversations;
+mod decision_cli;
+mod decisions;
 mod delivery;
+#[path = "../../development_build.rs"]
+mod development_build;
 mod diagnostics;
 mod doorway_authority;
 mod doorway_dispatch;
 mod doorway_inbox;
 mod doorway_lifecycle;
-mod doorway_pin;
 mod doorway_read;
 mod doorway_server;
 mod doorway_sync;
@@ -30,6 +35,7 @@ mod events;
 mod feedback;
 mod file_lock;
 mod history_git;
+mod install;
 mod harness_setup;
 mod peer_delivery;
 mod peers;
@@ -43,49 +49,35 @@ mod output_store;
 mod owner_tools;
 mod preferences;
 mod preferences_cli;
+mod project_folders;
 mod project_participants;
 mod projects;
-mod release_abort;
 mod release_activation;
-mod release_checkout;
 mod release_consent;
 mod release_coordinator;
-mod release_definition;
 mod pressure;
 mod release_discovery;
 mod release_download;
-mod release_drain;
 mod release_identity;
-mod release_inventory;
 mod release_manifest;
-#[allow(dead_code)]
 pub(crate) mod release_metadata;
-#[allow(dead_code)]
 pub(crate) mod release_verify;
-#[allow(dead_code)]
-mod release_native_restart;
-mod release_native_service;
 mod release_notices;
-mod release_operations;
 mod release_package_operations;
-#[allow(dead_code)]
 mod release_package_files;
-#[allow(dead_code)]
 mod release_package_swap;
-mod release_prepare;
+mod release_previous;
 mod release_proof;
-mod release_receipt;
-mod release_running;
 mod release_schema;
-mod release_service;
 mod release_snapshot;
-mod release_stage;
 mod release_status;
 mod release_transition;
 mod readiness;
 mod revision;
 mod sandbox;
 mod service;
+mod service_definition;
+mod service_manager;
 mod session_capability;
 mod session_continuation;
 mod session_resume;
@@ -93,6 +85,8 @@ mod sessions;
 mod setup;
 mod shared_requests;
 mod skills;
+mod status;
+mod stores;
 mod task_resources;
 mod tasks;
 mod team_assign;
@@ -116,6 +110,8 @@ mod team_snapshot;
 mod team_tools;
 mod team_wake;
 mod team_worktree;
+#[cfg(test)]
+mod testing;
 mod teams;
 #[cfg(test)]
 mod recovery_integration_tests;
@@ -131,42 +127,54 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, io::{self, IsTerminal}};
 
 #[derive(Parser)]
-#[command(name = "agent-relay", about = "Local relay client")]
+#[command(name = "agent-relay", about = "A shared place where people and agents work together on projects")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
 }
 #[derive(Subcommand)]
 enum Command {
-    Console(console_server::Console),
-    Doorway(doorway_read::Doorway),
-    Serve,
+    #[command(about = "Show what needs you, what is stuck, what runs, what is done and what you decided")]
+    Status {
+        #[arg(long, help = "Only this project, by its ID or exact name")]
+        project: Option<String>,
+        #[arg(long, default_value = status::WINDOW, help = "How far back stuck and done reach, such as 45m, 12h or 3d")]
+        since: String,
+        #[arg(long, help = "Print the answer as JSON on one line")]
+        json: bool,
+    },
+    #[command(about = "Ask the owner a question; it waits in agent-relay status until it has an answer")]
+    Ask(decision_cli::Ask),
+    #[command(about = "Answer a question in your own words; the first answer counts")]
+    Answer(decision_cli::Answer),
+    /// Preview, submit, poll, wait on, and save task outputs without a shell wrapper
+    Tasks(tasks::TasksCli),
+    #[command(about = "Read and handle the messages that wait for one agent or person")]
     Inbox(Inbox),
-    /// Send and read team messages as a worker launched by Relay
-    Team(team_cli::Team),
+    #[command(about = "List past tasks or messages")]
     History(History),
+    #[command(about = "Count tasks, time and tokens")]
     Usage(Filters),
+    #[command(about = "Name a session, so that its tasks are easy to find again")]
     Sessions {
         #[command(subcommand)]
         action: Session,
     },
-    Status {
-        #[arg(long)]
-        json: bool,
-    },
+    #[command(about = "Show or change how much your agents may delegate")]
+    Preferences(preferences_cli::Preferences),
     /// Report caller, daemon and worker readiness with a recovery action; never starts the relay
     Diagnose {
-        #[arg(long)]
+        #[arg(long, help = "Also check whether this agent can start")]
         agent: Option<String>,
-        #[arg(long, value_parser = ["readOnly", "resume", "steer", "teamMessaging"])]
+        #[arg(long, value_parser = ["readOnly", "resume", "steer", "teamMessaging"], help = "Also check that the agent can do this")]
         require: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Also ask the agent whether it is signed in, without running a model; only pi answers")]
         check: bool,
-        #[arg(long)]
+        #[arg(long, help = "Print the answer as JSON on one line")]
         json: bool,
     },
-    Inspect(Inspect),
-    Mcp,
+    /// Print the relay address, releases page, token file and checkout
+    Info,
     /// Create the registry and the `agent-relay` command, and print the MCP registrations
     Setup {
         /// Also copy the agent-relay skill into each client's skill folder
@@ -176,251 +184,212 @@ enum Command {
         #[arg(long)]
         configure: bool,
     },
-    Preferences(preferences_cli::Preferences),
-    /// Preview, submit, poll, wait on, and save task outputs without a shell wrapper
-    Tasks(tasks::TasksCli),
+    #[command(about = "Install this build as your relay service, or replace the running one after your yes")]
+    Install {
+        #[arg(long, default_value_t = 120, help = "How long the new relay may take to answer")]
+        wait_seconds: u64,
+    },
+    #[command(about = "Go back to the version before the last install or update, after your yes; run it twice to undo it")]
+    Rollback {
+        #[arg(long, default_value_t = 120, help = "How long the earlier relay may take to answer")]
+        wait_seconds: u64,
+    },
+    #[command(about = "Check for, approve and install releases")]
     Release {
         #[command(subcommand)]
         action: Release,
     },
-    /// Print the relay address, releases page, token file and checkout
-    Info,
-    /// Print the pin that binds a doorway profile to this worker and workspace
-    DoorwayPin { agent_id: String, cwd: String },
+    #[command(about = "Stop and remove the relay, the artifact service, the command and the program; keep your data")]
+    Uninstall,
+    #[command(about = "Run the relay in this terminal")]
+    Serve,
+    #[command(about = "Serve the Relay tools to a coding agent over standard input and output")]
+    Mcp,
+    /// Send and read team messages as a worker launched by Relay
+    Team(team_cli::Team),
+    #[command(about = "Serve the owner's console, a page on this computer that opens with a one-use code")]
+    Console(console_server::Console),
+    #[command(about = "Decide on tasks that connected apps ask for, and manage their keys")]
+    Doorway(doorway_read::Doorway),
+    #[command(about = "Read past tasks or usage from the files of the relay, also when it is not running")]
+    Inspect(Inspect),
 }
 #[derive(Subcommand)]
 enum Release {
-    InspectNativeService,
-    CheckRunning,
-    Activate {
-        #[arg(long)]
-        transaction_id: String,
-        #[arg(long)]
-        installation: std::path::PathBuf,
-    },
-    Recover {
-        transaction_id: String,
-    },
-    RecoverAbort {
-        transaction_id: String,
-    },
-    Status,
     /// Fetch the approved release package, ready for prepare-native
     Download,
     /// Download, prepare and apply the approved release
     Install {
         #[arg(long, default_value_t = 120)]
+        #[arg(help = "How long this step may take, 1 to 600 seconds")]
         wait_seconds: u64,
     },
+    #[command(about = "Check a downloaded package and make it ready to install")]
     PrepareNative {
-        #[arg(long)]
+        #[arg(long, help = "Tag of the approved release, such as v1.2.0")]
         tag: String,
-        #[arg(long)]
+        #[arg(long, help = "Downloaded package file")]
         package: std::path::PathBuf,
-        #[arg(long)]
+        #[arg(long, help = "Downloaded identity file; needs --manifest")]
         identity: Option<std::path::PathBuf>,
-        #[arg(long)]
+        #[arg(long, help = "Downloaded manifest file; needs --identity")]
         manifest: Option<std::path::PathBuf>,
-        #[arg(long, default_value_t = 120)]
+        #[arg(long, default_value_t = 120, help = "How long this step may take, 1 to 600 seconds")]
         wait_seconds: u64,
     },
+    #[command(about = "Install the prepared package; the earlier program comes back if it fails")]
     ApplyNative {
-        #[arg(long)]
+        #[arg(long, help = "ID that prepare-native printed")]
         transaction_id: String,
-        #[arg(long, default_value_t = 120)]
+        #[arg(long, default_value_t = 120, help = "How long this step may take, 1 to 600 seconds")]
         wait_seconds: u64,
     },
+    #[command(about = "Show an update that is under way")]
     StatusNative,
+    #[command(about = "Finish or undo an update that was cut off")]
     RecoverNative {
+        #[arg(help = "ID from status-native")]
         transaction_id: String,
-        #[arg(long, default_value_t = 120)]
+        #[arg(long, default_value_t = 120, help = "How long this step may take, 1 to 600 seconds")]
         wait_seconds: u64,
     },
-    Prepare {
-        #[arg(long)]
-        stage: std::path::PathBuf,
-        #[arg(long)]
-        installation: std::path::PathBuf,
-        #[arg(long)]
-        tag: String,
-    },
-    RehearseDrain {
-        #[arg(long)]
-        stage: std::path::PathBuf,
-        #[arg(long)]
-        installation: std::path::PathBuf,
-        #[arg(long)]
-        transaction_id: Option<String>,
-    },
-    Stage {
-        #[arg(long)]
-        tag: String,
-        #[arg(long)]
-        installation: std::path::PathBuf,
-    },
-    Approve {
-        #[arg(long)]
-        tag: String,
-        #[arg(long)]
-        installation: std::path::PathBuf,
-    },
-    Inspect {
-        #[arg(long)]
-        tag: String,
-    },
-    VerifyInventory {
-        #[arg(long)]
-        stage: std::path::PathBuf,
-        #[arg(long)]
-        tag: String,
-        #[arg(long)]
-        commit: String,
-    },
-    ValidateManifest {
-        #[arg(long)]
-        tag: String,
-        #[arg(long)]
-        commit: String,
-    },
-    VerifyReceipt {
-        #[arg(long)]
-        stage: std::path::PathBuf,
-    },
-    VerifyStage {
-        #[arg(long)]
-        stage: std::path::PathBuf,
-        #[arg(long)]
-        commit: String,
-        #[arg(long)]
-        tag: String,
-    },
-    InspectCheckout {
-        #[arg(long)]
-        installation: std::path::PathBuf,
-    },
+    #[command(about = "Ask GitHub for a newer version, without storing anything")]
     Check {
-        #[arg(long)]
+        #[arg(long, help = "Compare with this version instead of the installed one")]
         installed: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Also offer versions that are not final")]
         include_prereleases: bool,
     },
-    Discover {
-        #[arg(long)]
-        installed: String,
-        #[arg(long)]
-        include_prereleases: bool,
-    },
+    #[command(about = "Show the newest known release and what you decided about it")]
     Updates {
-        #[arg(long)]
+        #[arg(long, help = "Compare with this version instead of the installed one")]
         installed: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Folder of another installation; without it, the one this program runs from")]
         installation: Option<std::path::PathBuf>,
-        #[arg(long)]
+        #[arg(long, help = "Print the answer as JSON on one line")]
         json: bool,
-        #[arg(long)]
+        #[arg(long, help = "Look for a new release first")]
         check: bool,
     },
+    #[command(about = "Put off, skip or cancel a release")]
     Notice {
-        #[arg(long, value_parser = ["snooze", "skip", "cancel"])]
+        #[arg(long, value_parser = ["snooze", "skip", "cancel"], help = "snooze asks again after a day, skip never asks again for this version, cancel takes your yes back")]
         action: String,
-        #[arg(long)]
+        #[arg(long, help = "identityDigest of the release, from release updates --json")]
         identity_digest: String,
-        #[arg(long)]
+        #[arg(long, help = "Folder of another installation; without it, the one this program runs from")]
         installation: Option<std::path::PathBuf>,
     },
+    #[command(about = "Say yes to a release; installs nothing")]
     ApproveRelease {
-        #[arg(long)]
+        #[arg(long, help = "Folder of another installation; without it, the one this program runs from")]
         installation: Option<std::path::PathBuf>,
-        #[arg(long)]
+        #[arg(long, help = "identityDigest of the release; without it, the one that waits for your answer")]
         identity_digest: Option<String>,
     },
+    #[command(about = "Look for new releases from time to time")]
     UpdatesEnable {
-        #[arg(long)]
+        #[arg(long, help = "Folder of another installation; without it, the one this program runs from")]
         installation: Option<std::path::PathBuf>,
     },
+    #[command(about = "Stop looking for new releases")]
     UpdatesDisable {
-        #[arg(long)]
+        #[arg(long, help = "Folder of another installation; without it, the one this program runs from")]
         installation: Option<std::path::PathBuf>,
     },
 }
 #[derive(Args)]
 struct Inbox {
-    #[arg(value_parser=["peek","claim","ack","release"])]
+    #[arg(value_parser=["peek","claim","ack","release"], help = "peek only reads, claim takes messages for a while, ack marks one as handled, release gives one back")]
     action: String,
-    #[arg(long = "as")]
+    #[arg(long = "as", help = "Whose messages: the ID of an agent or person")]
     recipient: String,
-    #[arg(long)]
+    #[arg(long, help = "At most this many messages")]
     limit: Option<u32>,
-    #[arg(long)]
+    #[arg(long, help = "Seconds until an unhandled message can be claimed again, 2 to 300; only for claim")]
     lease: Option<u32>,
-    #[arg(long, value_parser=["team","artifact"])]
+    #[arg(long, value_parser=["team","artifact"], help = "Where the message is from; only for ack and release")]
     surface: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "sourceId of the message; only for ack and release")]
     source_id: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "ID of the message; only for ack and release")]
     id: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Receipt that claim gave; only for ack and release")]
     receipt: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Read the receipt from standard input")]
     receipt_stdin: bool,
-    #[arg(long)]
+    #[arg(long, help = "Print the answer as JSON on one line")]
     json: bool,
 }
 #[derive(Args)]
 struct Filters {
-    #[arg(long)]
+    #[arg(long, help = "Only this task")]
     task_id: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Only this task and the tasks that came from it")]
     root_task_id: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Only this session, by its ID")]
     session_id: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Only this agent")]
     agent_id: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Only this workflow")]
     workflow_id: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Only this team")]
     team_id: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Only tasks with this status, such as running or failed")]
     status: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Print the answer as JSON on one line")]
     json: bool,
 }
 #[derive(Args)]
 struct History {
-    #[arg(value_parser=["tasks","conversations"])]
+    #[arg(value_parser=["tasks","conversations"], help = "What to list")]
     kind: String,
     #[command(flatten)]
     filters: Filters,
-    #[arg(long)]
+    #[arg(long, help = "Only messages on this artifact")]
     slug: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Only this conversation")]
     thread_id: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Only messages from here: team or artifact")]
     surface: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Only messages to this agent or person")]
     recipient: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "Only messages that nobody handled yet")]
     unread_only: bool,
-    #[arg(long)]
+    #[arg(long, help = "At most this many")]
     limit: Option<u32>,
-    #[arg(long)]
+    #[arg(long, help = "Continue after the last answer: its nextCursor")]
     cursor: Option<String>,
 }
 #[derive(Subcommand)]
 enum Session {
-    Create { name: String },
-    List { name: Option<String> },
-    Rename { id: String, name: String },
+    #[command(about = "Make a session with a name")]
+    Create {
+        #[arg(help = "Name for the session")]
+        name: String,
+    },
+    #[command(about = "List your named sessions")]
+    List {
+        #[arg(help = "Only sessions with this name")]
+        name: Option<String>,
+    },
+    #[command(about = "Change the name of a session")]
+    Rename {
+        #[arg(help = "ID of the session")]
+        id: String,
+        #[arg(help = "New name")]
+        name: String,
+    },
 }
 #[derive(Args)]
 struct Inspect {
-    #[arg(value_parser=["tasks","usage"])]
+    #[arg(value_parser=["tasks","usage"], help = "What to read")]
     kind: String,
     #[command(flatten)]
     filters: Filters,
-    #[arg(long)]
+    #[arg(long, help = "At most this many")]
     limit: Option<u32>,
-    #[arg(long)]
+    #[arg(long, help = "Continue after the last answer: its nextCursor")]
     cursor: Option<String>,
 }
 fn filters(f: &Filters) -> BTreeMap<String, String> {
@@ -537,8 +506,7 @@ fn maybe_hint() {
         return;
     }
     let (Ok(state), Ok(installation)) = (release_notices::owner_state_dir(), release_notices::default_installation()) else { return };
-    let Ok(installed) = owner_tools::installed_version() else { return };
-    let Ok(list) = release_notices::list_notice(&state, &installation, installed, release_now()) else { return };
+    let Ok(list) = release_notices::list_notice(&state, &installation, revision::VERSION, release_now()) else { return };
     let pending = list["pending"].as_array().cloned().unwrap_or_default();
     let first = pending.iter().find(|n| {
         hint_notice_eligible(
@@ -583,7 +551,8 @@ fn run() -> Result<(), String> {
             e.exit()
         }
     };
-    run_with(cli, release_discovery::fetch_releases, print_value)
+    development_build::keep_to_a_private_home()?;
+    run_with(cli)
 }
 fn check_release(
     installed: &str,
@@ -594,98 +563,18 @@ fn check_release(
     let releases = fetch()?;
     release_discovery::discover(installed, include_prereleases, &releases)
 }
-fn release_check_installed(installed: Option<String>) -> Result<String, String> {
-    installed.map_or_else(|| owner_tools::installed_version().map(str::to_owned), Ok)
+fn installed_or_this(installed: Option<String>) -> String {
+    installed.unwrap_or_else(|| revision::VERSION.to_owned())
 }
-fn run_with(
-    c: Cli,
-    fetch: impl FnOnce() -> Result<Value, String>,
-    output: impl FnOnce(&Value, bool),
-) -> Result<(), String> {
+fn run_with(c: Cli) -> Result<(), String> {
     let (value, pretty) = match c.command {
         Command::Team(team) => {
-            output(&team.run()?, false);
+            print_value(&team.run()?, false);
             return Ok(());
         }
         Command::Info => {
             print!("{}", client::info(&std::env::current_exe().map_err(|e| e.to_string())?));
             return Ok(());
-        }
-        Command::DoorwayPin { agent_id, cwd } => {
-            let (agents, _) = service::load_registry()?;
-            let agent = agents
-                .iter()
-                .find(|a| a["id"] == agent_id.as_str())
-                .ok_or_else(|| format!("unknown agent: {agent_id}"))?;
-            println!("{}", doorway_pin::pin(agent, &cwd)?.0);
-            return Ok(());
-        }
-        Command::Release {
-            action: Release::Recover { transaction_id },
-        } => {
-            owner()?;
-            (release_operations::recover(&transaction_id)?, false)
-        }
-        Command::Release {
-            action:
-                Release::Activate {
-                    transaction_id,
-                    installation,
-                },
-        } => {
-            owner()?;
-            if transaction_id.is_empty()
-                || transaction_id.len() > 128
-                || !transaction_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_.~-".contains(&b))
-            {
-                return Err("invalid transaction ID".into());
-            }
-            let state = release_consent::state_dir()?;
-            let mut operations = release_operations::ReleaseOperations::new(
-                &state,
-                &installation,
-                std::time::Duration::from_secs(120),
-            )?;
-            match release_coordinator::activate(&mut operations, &transaction_id)? {
-                release_coordinator::Outcome::Activated => (
-                    json!({"transactionId":transaction_id,"phase":"activated"}),
-                    false,
-                ),
-                release_coordinator::Outcome::RolledBack => {
-                    return Err(
-                        "activation failed; the prior revision was restored and admission reopened"
-                            .into(),
-                    )
-                }
-            }
-        }
-        Command::Release {
-            action: Release::RecoverAbort { transaction_id },
-        } => {
-            owner()?;
-            (release_abort::abort(&transaction_id)?, false)
-        }
-        Command::Release {
-            action:
-                Release::Prepare {
-                    stage,
-                    installation,
-                    tag,
-                },
-        } => {
-            owner()?;
-            (
-                release_prepare::prepare(&stage, &installation, &tag)?,
-                false,
-            )
-        }
-        Command::Release {
-            action: Release::Status,
-        } => {
-            owner()?;
-            (release_status::status()?, false)
         }
         Command::Release {
             action: Release::Download,
@@ -736,118 +625,15 @@ fn run_with(
         }
         Command::Release {
             action:
-                Release::RehearseDrain {
-                    stage,
-                    installation,
-                    transaction_id,
-                },
-        } => {
-            owner()?;
-            (
-                release_drain::rehearse(io::stdin().lock(), &stage, &installation, transaction_id)?,
-                false,
-            )
-        }
-        Command::Release {
-            action: Release::Stage { tag, installation },
-        } => {
-            owner()?;
-            (
-                {
-                    let receipt = release_stage::stage(&tag, &installation)?;
-                    json!({"tag": tag, "commit": receipt["identity"]["commit"], "stage": receipt["stage"]})
-                },
-                false,
-            )
-        }
-        Command::Release {
-            action: Release::Approve { tag, installation },
-        } => {
-            owner()?;
-            return release_consent::approve(&tag, &installation);
-        }
-        Command::Release {
-            action: Release::Inspect { tag },
-        } => {
-            owner()?;
-            (release_identity::inspect(&tag)?, false)
-        }
-        Command::Release {
-            action: Release::VerifyInventory { stage, tag, commit },
-        } => {
-            owner()?;
-            (
-                release_inventory::verify(io::stdin().lock(), &stage, &tag, &commit)?,
-                false,
-            )
-        }
-        Command::Release {
-            action: Release::ValidateManifest { tag, commit },
-        } => {
-            owner()?;
-            (
-                release_manifest::validate(io::stdin().lock(), &tag, &commit)?,
-                false,
-            )
-        }
-        Command::Release {
-            action: Release::VerifyReceipt { stage },
-        } => {
-            owner()?;
-            (release_receipt::verify(io::stdin().lock(), &stage)?, false)
-        }
-        Command::Release {
-            action: Release::VerifyStage { stage, commit, tag },
-        } => {
-            owner()?;
-            (
-                release_stage::verify(io::stdin().lock(), &stage, &tag, &commit)?,
-                false,
-            )
-        }
-        Command::Release {
-            action: Release::InspectCheckout { installation },
-        } => {
-            owner()?;
-            (release_checkout::inspect(&installation)?, false)
-        }
-        Command::Release {
-            action: Release::InspectNativeService,
-        } => {
-            owner()?;
-            (release_native_service::inspect()?, false)
-        }
-        Command::Release {
-            action: Release::CheckRunning,
-        } => {
-            owner()?;
-            (release_running::check()?, false)
-        }
-        Command::Release {
-            action:
-                Release::Discover {
-                    installed,
-                    include_prereleases,
-                },
-        } => {
-            owner()?;
-            let releases = release_discovery::read_releases(io::stdin().lock())?;
-            (
-                release_discovery::discover(&installed, include_prereleases, &releases)?,
-                false,
-            )
-        }
-        Command::Release {
-            action:
                 Release::Check {
                     installed,
                     include_prereleases,
                 },
         } => {
             owner()?;
-            let installed = release_check_installed(installed)?;
+            let installed = installed_or_this(installed);
             (
-                check_release(&installed, include_prereleases, fetch)?,
+                check_release(&installed, include_prereleases, release_discovery::fetch_releases)?,
                 false,
             )
         }
@@ -856,10 +642,7 @@ fn run_with(
         } => {
             owner()?;
             let installation = resolve_installation(&installation)?;
-            let installed = match installed {
-                Some(version) => version,
-                None => owner_tools::installed_version()?.to_string(),
-            };
+            let installed = installed_or_this(installed);
             let state = release_notices::owner_state_dir()?;
             let now = release_now();
             if check {
@@ -936,13 +719,13 @@ fn run_with(
             let digest = match identity_digest {
                 Some(d) => d,
                 None => {
-                    let list = release_notices::list_notice(&state, &installation, owner_tools::installed_version()?, now)?;
+                    let list = release_notices::list_notice(&state, &installation, revision::VERSION, now)?;
                     let first = list["pending"].as_array().and_then(|p| p.first())
                         .and_then(|n| n["identityDigest"].as_str().map(str::to_owned));
                     first.ok_or("no pending release to approve; run `release updates` first")?
                 }
             };
-            release_notices::require_newer(&state, &installation, &digest, owner_tools::installed_version()?)?;
+            release_notices::require_newer(&state, &installation, &digest, revision::VERSION)?;
             let cand = release_notices::pending_candidate(&state, &installation, &digest)?;
             let approval = release_consent::approve_release(&state, &installation, &cand, now)?;
             println!("Consent recorded for {} ({}). Nothing was installed.", approval.version, approval.identity_digest);
@@ -968,7 +751,11 @@ fn run_with(
         }
         Command::Serve => {
             owner()?;
-            return service::run();
+            if let Err(e) = service::run() {
+                log!("{e}");
+                std::process::exit(2)
+            }
+            return Ok(());
         }
         Command::Inbox(a) => {
             owner()?;
@@ -1118,9 +905,31 @@ fn run_with(
                 None => return Ok(()),
             }
         }
-        Command::Status { json } => {
+        Command::Ask(ask) => return ask.run(),
+        Command::Answer(answer) => return answer.run(),
+        Command::Status { project, since, json } => {
+            if decision_cli::in_a_worker() {
+                return decision_cli::status(project.is_some() || since != status::WINDOW, json);
+            }
             owner()?;
-            (client::request("GET", "/v1/status", None)?, !json)
+            let mut query = BTreeMap::from([("since".to_owned(), since.clone())]);
+            query.extend(project.map(|project| ("project".to_owned(), project)));
+            let answer = client::request("GET", &path("/v1/status", &query), None);
+            if let (Err(_), Ok(url)) = (&answer, client::base_url()) {
+                if client::health(&url, std::time::Duration::from_secs(2)).is_none() {
+                    eprintln!("Relay is not running at {}.\nStart it with `agent-relay serve`, or see why with `agent-relay diagnose`.", url.as_str().trim_end_matches('/'));
+                    std::process::exit(1)
+                }
+            }
+            let answer = answer?;
+            if answer["needsYou"].is_null() {
+                return Err("the running Relay is older than this command; restart it".into());
+            }
+            if !json {
+                print!("{}", status::render(&answer, &since));
+                return Ok(());
+            }
+            (answer, false)
         }
         Command::Diagnose { agent, require, check, json } => {
             owner()?;
@@ -1148,6 +957,18 @@ fn run_with(
                 setup::run(install_skill)?;
             }
             return Ok(());
+        }
+        Command::Install { wait_seconds } => {
+            owner()?;
+            return install::install(native_wait(wait_seconds)?);
+        }
+        Command::Rollback { wait_seconds } => {
+            owner()?;
+            return install::rollback(native_wait(wait_seconds)?);
+        }
+        Command::Uninstall => {
+            owner()?;
+            return install::uninstall();
         }
         Command::Mcp => {
             let participant = match std::env::var_os("AGENT_RELAY_TEAM_TOKEN") {
@@ -1178,7 +999,7 @@ fn run_with(
             (ledger::query(&a.kind, &m)?, !a.filters.json)
         }
     };
-    output(&value, pretty);
+    print_value(&value, pretty);
     Ok(())
 }
 fn print_value(v: &Value, pretty: bool) {
@@ -1200,6 +1021,33 @@ fn main() {
     if let Err(e) = result {
         eprintln!("error: {e}");
         std::process::exit(2)
+    }
+}
+
+#[cfg(test)]
+mod help_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn missing(command: &clap::Command, path: &str, found: &mut Vec<String>) {
+        for argument in command.get_arguments().filter(|argument| argument.get_help().is_none()) {
+            found.push(format!("{path} {argument}"));
+        }
+        for command in command.get_subcommands().filter(|command| !command.is_hide_set()) {
+            let path = format!("{path} {}", command.get_name());
+            if command.get_about().is_none() {
+                found.push(path.clone());
+            }
+            missing(command, &path, found);
+        }
+    }
+
+    #[test]
+    fn help_says_what_each_command_and_option_does() {
+        let (mut command, mut found) = (Cli::command(), Vec::new());
+        command.build();
+        missing(&command, "agent-relay", &mut found);
+        assert!(found.is_empty(), "no help for:\n{}", found.join("\n"));
     }
 }
 
@@ -1239,7 +1087,7 @@ mod release_command_tests {
         let Command::Release { action: Release::Check { installed, .. } } = cli.command else {
             panic!("not a release check");
         };
-        assert_eq!(release_check_installed(installed).unwrap(), owner_tools::installed_version().unwrap());
+        assert_eq!(installed_or_this(installed), env!("CARGO_PKG_VERSION"));
     }
 
     #[test]

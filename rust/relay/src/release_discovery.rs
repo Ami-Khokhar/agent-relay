@@ -367,7 +367,7 @@ mod tests {
         let notes = format!("a\u{200b}\u{1b}\n\t{}", "x".repeat(1997));
         let mut invalid = release("9.0.0", "");
         invalid["html_url"] = json!("https://example.com");
-        let offer = discover("1.0.0", false, &json!([invalid, release("1.1.0", &notes)])).unwrap();
+        let offer = discover("1.0.0", false, &json!([null, release("not-semver", ""), invalid, release("1.1.0", &notes)])).unwrap();
         assert_eq!(offer["version"], "1.1.0");
         assert_eq!(offer["notes"], format!("a\n\t{}", "x".repeat(1997)));
         assert_eq!(offer["notesTruncated"], false);

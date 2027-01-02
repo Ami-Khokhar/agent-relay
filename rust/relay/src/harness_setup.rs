@@ -337,7 +337,7 @@ mod tests {
     use super::*;
     #[test]
     fn save_refuses_registry_changed_during_setup() {
-        let dir = std::env::temp_dir().join(format!("setup-registry-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("setup-registry-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("agents.json");
         let original = br#"{"agents":[]}"#;
@@ -351,7 +351,7 @@ mod tests {
     }
     #[test]
     fn catalog_times_out_when_descendant_keeps_stdout_open() {
-        let dir = std::env::temp_dir().join(format!("relay-catalog-hang-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos()));
+        let dir = crate::testing::temp_dir().join(format!("relay-catalog-hang-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("pi");
         std::fs::write(&script, "#!/bin/sh\n(sleep 5) &\nprintf 'provider model\\nlocal fast-model\\n'\nexit 0\n").unwrap();

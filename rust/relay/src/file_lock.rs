@@ -26,7 +26,7 @@ mod tests {
 
     #[test]
     fn a_dropped_lock_is_free_although_a_starting_child_shares_the_file() {
-        let path = std::env::temp_dir().join(format!("relay-lock-{}", uuid::Uuid::new_v4()));
+        let path = crate::testing::temp_dir().join(format!("relay-lock-{}", uuid::Uuid::new_v4()));
         let open = || File::options().create(true).append(true).open(&path).unwrap();
         let file = open();
         let child = file.try_clone().unwrap();

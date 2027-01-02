@@ -2,8 +2,8 @@
 //! `docs/release-metadata.md`). B/C consume `VerifiedRelease` from
 //! `release_verify`; this module owns the envelope shape, canonical signed
 //! bytes and the trust store only.
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use serde_json::{json, Map, Value};
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::OpenOptions;
@@ -71,9 +71,10 @@ pub(crate) struct ReleasePayload {
     pub data_schema: u32,
     pub reads_data_schemas: Vec<u32>,
 }
+#[cfg(test)]
 impl ReleasePayload {
     pub(crate) fn to_json(&self) -> Value {
-        json!({
+        serde_json::json!({
             "schema": PAYLOAD_SCHEMA, "repository": REPOSITORY,
             "sequence": self.sequence, "issuedAt": self.issued_at,
             "expiresAt": self.expires_at, "version": self.version,
@@ -352,7 +353,9 @@ pub(crate) fn payload_digest(payload: &Value) -> String {
 }
 /// Sign canonical payload bytes with a fixture/test key. Production signing
 /// happens offline on the publisher side; see docs/release-metadata.md.
-pub(crate) fn sign_payload(payload: &Value, signing_key: &SigningKey) -> String {
+#[cfg(test)]
+pub(crate) fn sign_payload(payload: &Value, signing_key: &ed25519_dalek::SigningKey) -> String {
+    use ed25519_dalek::Signer;
     encode_hex(&signing_key.sign(&canonical_bytes(payload)).to_bytes())
 }
 pub(crate) fn verify_signature(
@@ -452,6 +455,7 @@ impl TrustStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
     pub(crate) fn fixture_payload() -> Value {
         json!({
@@ -528,7 +532,7 @@ mod tests {
     }
     #[test]
     fn trust_file_requires_private_owner_only_file() {
-        let dir = std::env::temp_dir().join(format!("relay-trust-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-trust-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("trust.json");
         let doc = json!({"schema": TRUST_SCHEMA, "keys": [
@@ -549,7 +553,7 @@ mod tests {
     }
     #[test]
     fn fixture_signing_verifies_and_detects_tamper() {
-        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
         let payload = fixture_payload();
         let sig = sign_payload(&payload, &key);
         let pubkey = key.verifying_key().to_bytes();

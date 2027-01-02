@@ -1,5 +1,5 @@
-//! `prepare_feedback`, mirrored from `src/feedback.py`: a bounded issue draft for a person to
-//! review and submit. It reads nothing and sends nothing.
+//! `prepare_feedback`: a bounded issue draft for a person to review and submit. It reads nothing
+//! and sends nothing.
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::sync::LazyLock;
@@ -29,7 +29,7 @@ static VERSION: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// A Bearer value of 16 or more characters, or of 6 or more with a digit in it. The regex
-/// crate has no lookahead, so this half of Python's pattern is read by hand.
+/// crate has no lookahead, so this half of the pattern is read by hand.
 fn has_bearer(text: &str) -> bool {
     BEARER.find_iter(text).any(|scheme| {
         let value: Vec<char> = text[scheme.end()..]
@@ -41,7 +41,7 @@ fn has_bearer(text: &str) -> bool {
 }
 
 fn field<'a>(value: &'a str, name: &str, limit: usize) -> Result<&'a str, String> {
-    // Python's strip() also takes the four ASCII separators.
+    // The four ASCII separators count as space too.
     let stripped =
         value.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c));
     if value.chars().count() > limit || stripped.is_empty() {
@@ -67,7 +67,6 @@ fn free_text<'a>(value: &'a str, name: &str, limit: usize) -> Result<&'a str, St
     Ok(value)
 }
 
-/// Encode as Python's `urlencode` does, so both runtimes give the same link.
 fn quote_plus(value: &str) -> String {
     value
         .bytes()

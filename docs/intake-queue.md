@@ -12,7 +12,7 @@ one queue entry plus one dedupe row to a separate private SQLite database
 and only then returns `202` with `"durableQueued": true`.
 
 - File: `$STATE/intake-queue.sqlite3` (service state dir,
-  `AGENT_RELAY_STATE_DIR` or `~/.local/state/agent-relay-native`), file
+  `AGENT_RELAY_STATE_DIR` or `~/.local/state/agent-relay`), file
   `0600`, auxiliary lock `intake-queue.lock`, WAL, `synchronous=FULL`,
   `busy_timeout=5000`, `BEGIN IMMEDIATE` per enqueue.
 - Schema: `agent-relay.intake-queue/v1` (`meta`, `entries`, `dedupe`,
@@ -47,12 +47,16 @@ and only then returns `202` with `"durableQueued": true`.
   - durable task visible shape carries `"durableQueued": true` until
     transferred;
   - `GET /v1/tasks/:id` falls back to the intake entry when the task is
-    not in the engine;
+    not in the engine. With `waitMs` it waits for the end of the task like
+    for any other: the entry is cancelled, refused by the drain, or it
+    becomes a task that ends. An `ambiguous` entry ends only when somebody
+    cancels it, so its `failure` is worth reading before another wait;
   - `GET /v1/tasks?status=queued` includes durable queued entries;
   - `DELETE /v1/tasks/:id` on a durable queued entry marks it `cancelled`
     durably (entry + dedupe) and returns the cancelled shape. A cancelled
     entry is never dispatched by the drain (D4). The same applies to an
     `ambiguous` entry and to a transfer the engine has not adopted yet.
+    Cancelling the task that submitted an entry cancels the entry with it.
 - A foreign/invalid update state (barrier without a transaction id) still
   fails closed with the previous refusal instead of queueing.
 
@@ -63,7 +67,7 @@ JSON (object keys recursively sorted, array order preserved, UTF-8) over
 exactly these meaningful fields when present: `agentId`, `input`,
 `sessionId`, `timeoutMs`, `notify`, `urgency`, `readOnly`, `parentTaskId`,
 `rootTaskId`, `teamId`, `participantId`, `assignmentId`, `attemptId`,
-`workflowId`, `stepId`, `cwd`, `workspace`, `depth`, `options`.
+`workflowId`, `stepId`, `cwd`, `workspace`, `depth`, `options`, `projectId`.
 `cwd`/`workspace` are normalized (canonical path when it exists, trailing
 slashes stripped otherwise). Excluded by omission: `waitMs`, `requestId`,
 submission timestamps, retry counters and headers. No semantic similarity:
@@ -142,7 +146,8 @@ For each queued entry, in receipt order:
    the entry was not cancelled, records the task in the journal, inserts it
    in memory and dispatches it normally. If the journal write fails, nothing
    starts and the transfer stays `committed` for the next pass. A successful
-   hand-off marks the transfer `dispatched`.
+   hand-off marks the transfer `dispatched`. A task that the removed doorway
+   accepted then fails with `doorway_removed` instead of starting (D148).
 3. Crash recovery (next drain pass): a `committed` transfer whose task
    already exists in the engine or journal is reconciled to `dispatched`
    without launching again; a committed transfer with no task record first

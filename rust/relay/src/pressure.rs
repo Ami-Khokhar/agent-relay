@@ -292,7 +292,8 @@ pub fn start_guard() {
             let killed = crate::workflows::kill_all(&hold.message());
             hold.reset();
             if !killed.is_empty() {
-                eprintln!("relay: device pressure critical: stopped {} workflow run(s)", killed.len());
+                let ids: Vec<&str> = killed.iter().filter_map(Value::as_str).collect();
+                log!("device pressure critical: stopped {} workflow run(s) {ids:?}", ids.len());
             }
         }
     });
@@ -441,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn swap_and_thermal_parsers_read_python_fixture_text() {
+    fn swap_and_thermal_parsers_read_the_text_of_the_system() {
         let (used, total) = parse_swap("total = 2048.00M  used = 100.00M  free = 1948.00M  (encrypted)");
         assert_eq!(used, Some(100 * 1024 * 1024));
         assert_eq!(total, Some(2048 * 1024 * 1024));

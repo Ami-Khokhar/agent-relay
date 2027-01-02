@@ -4,7 +4,6 @@
 //! across restarts, CLI and console. Only signed metadata candidates are
 //! accepted (`Candidate`, the A-lane `VerifiedRelease` shape); package
 //! bytes are never fetched here. All timestamps are epoch seconds (UTC).
-#![allow(dead_code)]
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
@@ -250,12 +249,6 @@ impl Candidate {
             artifact_size: value.get("artifactSize").and_then(Value::as_u64).ok_or("stored release artifactSize is invalid")?,
         })
     }
-    /// Severe releases surface promptly: any important/critical severity,
-    /// which includes severe bug fixes (bugfix + important|critical).
-    pub(crate) fn is_prompt_surface(&self) -> bool {
-        matches!(self.severity.as_str(), "important" | "critical")
-            || (self.category == "bugfix" && matches!(self.severity.as_str(), "important" | "critical"))
-    }
     pub(crate) fn to_json(&self) -> Value {
         json!({
             "repository": self.repository, "version": self.version, "tag": self.tag,
@@ -321,7 +314,7 @@ fn resolve_owner_state_dir() -> Result<PathBuf, String> {
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
         if home.is_absolute() {
-            if let Some(state) = crate::release_native_service::configured_notice_state(&home)? {
+            if let Some(state) = crate::service_definition::configured_notice_state(&home)? {
                 return Ok(state);
             }
         } else if !home.as_os_str().is_empty() {
@@ -373,8 +366,7 @@ pub(crate) fn default_installation() -> Result<String, String> {
     installation_id(dir).or_else(|_| Ok(dir.to_string_lossy().into_owned()))
 }
 
-struct Lock(File);
-fn lock(state: &Path) -> Result<Lock, String> {
+fn lock(state: &Path) -> Result<File, String> {
     crate::release_consent::prepare_state(state)?;
     let f = OpenOptions::new().read(true).write(true).create(true).mode(0o600)
         .custom_flags(libc::O_NOFOLLOW).open(state.join("release-notices.lock"))
@@ -382,7 +374,7 @@ fn lock(state: &Path) -> Result<Lock, String> {
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err("cannot lock release notice store".into());
     }
-    Ok(Lock(f))
+    Ok(f)
 }
 
 fn schema(db: &Connection) -> Result<(), String> {
@@ -692,41 +684,6 @@ pub(crate) fn get_notice(state: &Path, installation: &str, identity_digest: &str
         params![installation, identity_digest], notice_json).map_err(|_| "notice_not_found".to_string())
 }
 
-/// Run one claimed check. `fetch` returns metadata candidates only and is
-/// called at most once, only after a successful claim.
-pub(crate) fn run_check<F: FnOnce() -> Result<Vec<Candidate>, String>>(
-    state: &Path, installation: &str, installed_version: &str, trigger: &str, now: i64,
-    jitter: Option<i64>, fetch: F,
-) -> Result<Value, String> {
-    match claim_check(state, installation, trigger, now, jitter)? {
-        Claim::Acquired(check_id) => {
-            match fetch() {
-                Ok(cands) => {
-                    let mut stored = Vec::new();
-                    let mut errors = Vec::new();
-                    for cand in &cands {
-                        match store_candidate(state, installation, installed_version, cand, now) {
-                            Ok(v) => stored.push(v),
-                            Err(e) => errors.push(json!({"version": cand.version, "error": e})),
-                        }
-                    }
-                    let seen = cands.len() as i64;
-                    finish_check(state, installation, check_id, now, true, None, seen)?;
-                    Ok(json!({"outcome":"success","releasesSeen":seen,"stored":stored,"errors":errors}))
-                }
-                Err(e) => {
-                    finish_check(state, installation, check_id, now, false, Some(&e), 0)?;
-                    Ok(json!({"outcome":"failure","error":e}))
-                }
-            }
-        }
-        Claim::InProgress => Ok(json!({"outcome":"in_progress"})),
-        Claim::NotDue => Ok(json!({"outcome":"not_due"})),
-        Claim::Disabled => Ok(json!({"outcome":"disabled"})),
-        Claim::Backoff => Ok(json!({"outcome":"backoff"})),
-    }
-}
-
 pub(crate) fn freshness(state: &Path, installation: &str) -> Result<Freshness, String> {
     let Some(db) = open_existing(state)? else { return Ok(Freshness::default()); };
     let row: Option<(Option<i64>, Option<String>, Option<String>)> = db.query_row(
@@ -747,21 +704,6 @@ fn a_freshness(state: &Path, installation: &str) -> Result<crate::release_verify
         highest_metadata_digest: f.highest_metadata_digest,
         highest_version: f.highest_version,
     })
-}
-
-/// Verify one signed metadata envelope with Lane A and store the resulting
-/// candidate. Trust comes from the compiled production store or the
-/// fixture override file, never from the download. Returns the stored
-/// notice JSON.
-pub(crate) fn verify_and_store_candidate(
-    state: &Path, installation: &str, installed_version: &str, raw_envelope: &[u8],
-    trust: &crate::release_metadata::TrustStore, now: i64,
-) -> Result<Value, String> {
-    let fresh = a_freshness(state, installation)?;
-    let now_time = UNIX_EPOCH + std::time::Duration::from_secs(now.max(0) as u64);
-    let verified = crate::release_verify::verify_envelope(raw_envelope, trust, now_time, &fresh, installed_version)?;
-    let cand = Candidate::from_verified(&verified)?;
-    store_candidate(state, installation, installed_version, &cand, now)
 }
 
 fn host_platform() -> Option<String> {
@@ -862,15 +804,15 @@ pub(crate) fn fetch_signed_envelopes() -> Result<(Value, Vec<(String, Vec<u8>)>)
     Ok((releases, envelopes))
 }
 
-/// One claimed signed-metadata check shared by the CLI and the console:
-/// claim once, fetch+verify signed envelopes only, store candidates, and
-/// finish the check exactly once. Mirrors `run_check` outcome shapes.
-pub(crate) fn run_signed_check(
+/// Run one claimed check. `fetch` returns metadata candidates only and is
+/// called at most once, only after a successful claim.
+fn run_check<F: FnOnce() -> Result<(Vec<Candidate>, Vec<Value>), String>>(
     state: &Path, installation: &str, installed_version: &str, trigger: &str, now: i64,
+    jitter: Option<i64>, fetch: F,
 ) -> Result<Value, String> {
-    match claim_check(state, installation, trigger, now, None)? {
+    match claim_check(state, installation, trigger, now, jitter)? {
         Claim::Acquired(check_id) => {
-            match fetch_signed_candidates(state, installation, installed_version, now) {
+            match fetch() {
                 Ok((cands, skipped)) => {
                     let mut stored = Vec::new();
                     let mut errors = Vec::new();
@@ -897,16 +839,25 @@ pub(crate) fn run_signed_check(
     }
 }
 
+/// One claimed signed-metadata check shared by the CLI and the console:
+/// claim once, fetch+verify signed envelopes only, store candidates, and
+/// finish the check exactly once.
+pub(crate) fn run_signed_check(
+    state: &Path, installation: &str, installed_version: &str, trigger: &str, now: i64,
+) -> Result<Value, String> {
+    run_check(state, installation, installed_version, trigger, now, None, || {
+        fetch_signed_candidates(state, installation, installed_version, now)
+    })
+}
+
 /// Start one quiet background checker for the lifetime of the owner service.
 /// Claiming in the persistent store coordinates this worker with manual checks
 /// and with other service processes for the same installation.
 pub(crate) fn start_scheduled_checks() {
     let _ = std::thread::Builder::new().name("release-checks".into()).spawn(|| loop {
         if crate::release_metadata::TrustStore::from_env().is_ok_and(|trust| !trust.is_empty()) {
-            if let (Ok(state), Ok(installation), Ok(installed)) = (
-                owner_state_dir(), default_installation(), crate::owner_tools::installed_version(),
-            ) {
-                let _ = run_signed_check(&state, &installation, installed, "scheduled", release_now());
+            if let (Ok(state), Ok(installation)) = (owner_state_dir(), default_installation()) {
+                let _ = run_signed_check(&state, &installation, crate::revision::VERSION, "scheduled", release_now());
             }
         }
         std::thread::sleep(std::time::Duration::from_secs(60));
@@ -1323,7 +1274,7 @@ pub(crate) fn approval_for_activation(state: &Path, installation: &str, identity
     if notice_state == "superseded" { return Err("superseded".into()); }
     if notice_state != "approved" { return Err("not_approved".into()); }
     // Download, prepare and apply all pass here: none of them may downgrade.
-    let installed = crate::owner_tools::installed_version()?;
+    let installed = crate::revision::VERSION;
     if !is_newer(&approval.version, installed) {
         return Err(format!("not_newer: approved release {} is not newer than the installed version {installed}", approval.version));
     }
@@ -1431,7 +1382,7 @@ mod tests {
         }
     }
     fn state_dir(tag: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!("relay-notices-{tag}-{}", crate::release_consent::random_hex().unwrap()));
+        let base = crate::testing::temp_dir().join(format!("relay-notices-{tag}-{}", crate::release_consent::random_hex().unwrap()));
         std::fs::create_dir_all(&base).unwrap();
         let canon = std::fs::canonicalize(&base).unwrap();
         std::fs::remove_dir_all(&base).unwrap();
@@ -1578,7 +1529,7 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let check = |at| run_check(&state, "/inst", "1.0.0", "scheduled", at, Some(600), || {
             calls.set(calls.get() + 1);
-            Ok(vec![])
+            Ok((vec![], vec![]))
         }).unwrap();
         assert_eq!(check(now)["outcome"], "success");
         assert_eq!(check(now + DAY + 599)["outcome"], "not_due");
@@ -1600,14 +1551,14 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let out = run_check(&state, "/inst", "1.0.0", "manual", now, None, || {
             calls.set(calls.get() + 1);
-            Ok(vec![])
+            Ok((vec![], vec![]))
         }).unwrap();
         assert_eq!(out["outcome"], "in_progress");
         assert_eq!(calls.get(), 0);
         finish_check(&state, "/inst", 1, now, true, None, 0).unwrap();
         let out = run_check(&state, "/inst", "1.0.0", "manual", now, None, || {
             calls.set(calls.get() + 1);
-            Ok(vec![cand("2.0.0", 9, "important", "security")])
+            Ok((vec![cand("2.0.0", 9, "important", "security")], vec![]))
         }).unwrap();
         assert_eq!(calls.get(), 1);
         assert_eq!(out["stored"][0]["majorChange"], true);
@@ -1717,17 +1668,18 @@ mod tests {
     #[test]
     fn signed_envelope_verifies_and_stores_candidate() {
         use crate::release_metadata::{
-            encode_hex, payload_digest, sign_payload, ArtifactRef, ManifestRef, ReleasePayload,
-            TrustStore, ENVELOPE_SCHEMA,
+            artifact_name_for_platform, encode_hex, payload_digest, sign_payload, ArtifactRef, ManifestRef,
+            ReleasePayload, TrustStore, ENVELOPE_SCHEMA,
         };
         use ed25519_dalek::SigningKey;
         let state = state_dir("signed");
         let key = SigningKey::from_bytes(&[7u8; 32]);
         let trust = TrustStore::from_entries(vec![("fixture-1".into(), encode_hex(&key.verifying_key().to_bytes()))]).unwrap();
+        let platform = host_platform().unwrap();
         let payload = ReleasePayload {
             sequence: 12, issued_at: "2026-12-24T00:00:00Z".into(), expires_at: "2026-12-31T00:00:00Z".into(),
-            version: "1.3.0".into(), tag: "v1.3.0".into(), commit: "a".repeat(40), platform: "macos-aarch64".into(),
-            artifact: ArtifactRef { name: "agent-relay-native-macos-arm64.tar.gz".into(), sha256: "b".repeat(64), size: 5 },
+            version: "1.3.0".into(), tag: "v1.3.0".into(), commit: "a".repeat(40), platform: platform.clone(),
+            artifact: ArtifactRef { name: artifact_name_for_platform(&platform).unwrap().into(), sha256: "b".repeat(64), size: 5 },
             manifest: ManifestRef { name: "agent-relay-manifest.json".into(), sha256: "c".repeat(64) },
             severity: "routine".into(), category: "feature".into(), affected_versions: vec!["1.2.0".into()],
             notes: "hi".into(), data_schema: 2, reads_data_schemas: vec![1, 2],
@@ -1736,7 +1688,12 @@ mod tests {
         let envelope = json!({"schema": ENVELOPE_SCHEMA, "payload": payload_json.clone(),
             "signatures": [{"keyId": "fixture-1", "algorithm": "ed25519", "signature": sign_payload(&payload_json, &key)}]});
         let now = crate::release_metadata::parse_rfc3339_utc("2026-12-25T00:00:00Z").unwrap();
-        let stored = verify_and_store_candidate(&state, "/inst", "1.2.0", envelope.to_string().as_bytes(), &trust, now).unwrap();
+        let check = |installation: &str, envelope: &Value, trust: &TrustStore| {
+            let feed = [("v1.3.0".to_owned(), envelope.to_string().into_bytes())];
+            let (found, _) = select_candidates(&feed, trust, now, &a_freshness(&state, installation)?, "1.2.0")?;
+            store_candidate(&state, installation, "1.2.0", &found[0], now)
+        };
+        let stored = check("/inst", &envelope, &trust).unwrap();
         assert_eq!(stored["version"], "1.3.0");
         assert_eq!(stored["identityDigest"], payload_digest(&payload_json));
         let pending = pending_candidate(&state, "/inst", stored["identityDigest"].as_str().unwrap()).unwrap();
@@ -1745,9 +1702,9 @@ mod tests {
         // Tampered payload fails signature verification and stores nothing new.
         let mut tampered = envelope.clone();
         tampered["payload"]["notes"] = json!("changed");
-        assert!(verify_and_store_candidate(&state, "/inst", "1.2.0", tampered.to_string().as_bytes(), &trust, now).is_err());
+        assert!(check("/inst", &tampered, &trust).is_err());
         // Empty trust store fails closed.
-        assert!(verify_and_store_candidate(&state, "/inst2", "1.2.0", envelope.to_string().as_bytes(), &TrustStore::default(), now).is_err());
+        assert!(check("/inst2", &envelope, &TrustStore::default()).is_err());
         std::fs::remove_dir_all(&state).ok();
     }
 
@@ -1790,14 +1747,11 @@ mod tests {
     }
 
     #[test]
-    fn expired_approval_and_prompt_surface_rules() {
+    fn expired_approval_is_refused() {
         let state = state_dir("expired");
         let now = 1_700_000_600;
         let mut c = cand("1.2.0", 51, "important", "bugfix");
         c.expires_at = now + 100;
-        assert!(c.is_prompt_surface());
-        assert!(cand("9.0.0", 99, "critical", "maintenance").is_prompt_surface());
-        assert!(!cand("9.0.0", 99, "routine", "bugfix").is_prompt_surface());
         store_candidate(&state, "/inst", "1.0.0", &c, now).unwrap();
         approve_verified(&state, "/inst", &c, Surface::Cli, now).unwrap();
         assert_eq!(approval_for_activation(&state, "/inst", &c.identity_digest, now + 100).unwrap_err(), "expired");

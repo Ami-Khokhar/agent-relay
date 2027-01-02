@@ -23,7 +23,7 @@ pub struct Store {
 }
 impl Store {
     pub fn open(dir: &Path) -> Result<Self, String> {
-        let path = dir.join("peer-delivery.sqlite3");
+        let path = dir.join(crate::stores::PEER_DELIVERY);
         std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&path).map_err(|e| e.to_string())?;
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(|e| e.to_string())?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS outbound (id INTEGER PRIMARY KEY AUTOINCREMENT, peer_id TEXT NOT NULL, origin TEXT NOT NULL, event_id TEXT NOT NULL, stream TEXT NOT NULL, stream_seq INTEGER NOT NULL, body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL, acked_at REAL, UNIQUE(peer_id, origin, event_id)); CREATE TABLE IF NOT EXISTS receipts (origin TEXT NOT NULL, event_id TEXT NOT NULL, received_at REAL NOT NULL, handled_at REAL, PRIMARY KEY(origin, event_id));").map_err(|e| e.to_string())?;
@@ -102,13 +102,18 @@ pub fn enqueue_local(event: &Value) {
     let Ok(list) = peers.list() else { return; };
     let Ok(guard) = store() else { return; };
     let Some(store) = guard.as_ref() else { return; };
+    let of_task = event["kind"].as_str().is_some_and(|kind| kind.starts_with("task."));
+    let required = event["projectId"].as_str().filter(|_| !of_task);
     for peer in list {
         if peer["revoked"] == true || peer["confirmed"] != true || peer["remoteConfirmed"] != true { continue; }
-        if !crate::peers::Store::allows(&peer, "events.read", event["projectId"].as_str()) { continue; }
-        // Task events carry no project, so a peer limited to projects gets only those of tasks it submitted.
-        if event["projectId"].is_null() && peer["projects"].as_array().is_some_and(|rows| !rows.is_empty()) && !submitted(&peer, event) { continue; }
-        if let Err(e) = store.enqueue(peer["deviceId"].as_str().unwrap_or(""), event) {
-            eprintln!("relay: outbound enqueue failed: {e}");
+        if !crate::peers::Store::allows(&peer, "events.read", required) { continue; }
+        if required.is_none() && peer["projects"].as_array().is_some_and(|rows| !rows.is_empty()) && !submitted(&peer, event) { continue; }
+        let mut event = event.clone();
+        if !event["projectId"].as_str().is_some_and(|project| crate::peers::Store::lists(&peer, project)) {
+            event["projectId"] = Value::Null;
+        }
+        if let Err(e) = store.enqueue(peer["deviceId"].as_str().unwrap_or(""), &event) {
+            log!("outbound enqueue failed: {e}");
         }
     }
 }
@@ -159,7 +164,7 @@ pub fn flush() {
                 }
             }
             Err(e) => {
-                eprintln!("relay: peer delivery failed: {e}");
+                log!("peer delivery failed: {e}");
                 if let Ok(guard) = store() {
                     if let Some(db) = guard.as_ref() { let _ = db.backoff(id); }
                 }

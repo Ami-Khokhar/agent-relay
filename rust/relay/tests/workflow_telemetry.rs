@@ -1,6 +1,8 @@
 //! #855 integration proof: managed workflow steps report live lastProgress,
 //! process resource usage (RSS), queue/runtime timings, and provider-reported
 //! token usage, explicitly marking unavailable usage when a worker reports none.
+mod ending;
+
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -72,9 +74,7 @@ struct Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.dir);
+        ending::end(&mut self.child, &self.dir);
     }
 }
 
@@ -85,6 +85,7 @@ fn start_server(root: &Path, registry: &Path, sampling: bool) -> Server {
     let log_file = fs::OpenOptions::new().create(true).write(true).truncate(true).open(&log).unwrap();
     let mut child = Command::new(BIN)
         .arg("serve")
+        .env("HOME", root)
         .env_remove("AGENT_RELAY_WORKFLOW_RESOURCE_SAMPLING")
         .envs(if sampling { vec![("AGENT_RELAY_WORKFLOW_RESOURCE_SAMPLING", "1")] } else { vec![] })
         .env("AGENT_RELAY_AGENTS_FILE", registry)

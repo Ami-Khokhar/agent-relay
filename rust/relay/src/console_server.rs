@@ -11,23 +11,23 @@ use std::{
 const API: &str = "/api/console/v1";
 #[derive(Args)]
 pub(crate) struct Console {
-    #[arg(long)]
+    #[arg(long, help = "State folder of the doorway's inbox")]
     inbox_state: PathBuf,
-    #[arg(long)]
+    #[arg(long, help = "State folder of the doorway on this computer")]
     local_state: PathBuf,
-    #[arg(long, default_value_t = 43130)]
+    #[arg(long, default_value_t = 43130, help = "Port of the page")]
     port: u16,
-    #[arg(long)]
+    #[arg(long, help = "Team database to show; it is only read")]
     team_db: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, help = "Also show what messages say")]
     show_conversation_text: bool,
-    #[arg(long)]
+    #[arg(long, help = "Let the page make, replace and revoke keys of connected apps")]
     allow_key_management: bool,
-    #[arg(long)]
+    #[arg(long, help = "Let the page deny a job that waits for your yes")]
     allow_job_denial: bool,
-    #[arg(long)]
+    #[arg(long, help = "Folder of another installation; without it, the one this program runs from")]
     release_installation: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, help = "Compare with this version instead of the installed one")]
     release_installed: Option<String>,
 }
 struct Request {
@@ -213,15 +213,15 @@ fn handle(
         let asset = match req.path.as_str() {
             "/console/" | "/console/index.html" => Some((
                 "text/html",
-                include_bytes!("../../../src/console/index.html").as_slice(),
+                include_bytes!("web/console/index.html").as_slice(),
             )),
             "/console/console.js" => Some((
                 "text/javascript",
-                include_bytes!("../../../src/console/console.js").as_slice(),
+                include_bytes!("web/console/console.js").as_slice(),
             )),
             "/console/console.css" => Some((
                 "text/css",
-                include_bytes!("../../../src/console/console.css").as_slice(),
+                include_bytes!("web/console/console.css").as_slice(),
             )),
             _ => None,
         };
@@ -424,17 +424,11 @@ fn handle(
     fail(stream, 404, "not_found");
 }
 
-fn installed_version() -> String {
-    crate::owner_tools::installed_version()
-        .unwrap_or("unknown")
-        .to_string()
-}
-
 fn release_section(cfg: &Console, now: i64) -> Value {
     let installed = cfg
         .release_installed
         .clone()
-        .unwrap_or_else(installed_version);
+        .unwrap_or_else(|| crate::revision::VERSION.to_owned());
     let fallback = json!({"currentVersion": installed, "installedVersion": installed, "enabled": true, "jitterSeconds": 0, "lastCheckAt": null, "nextCheckAt": null, "pending": [], "approved": null, "skippedVersions": [], "available": false});
     let Ok(state) = crate::release_notices::owner_state_dir() else { return fallback };
     let installation = match &cfg.release_installation {
@@ -462,7 +456,7 @@ fn release_identity(cfg: &Console) -> Result<(PathBuf, String, String), String> 
     let installed = cfg
         .release_installed
         .clone()
-        .unwrap_or_else(installed_version);
+        .unwrap_or_else(|| crate::revision::VERSION.to_owned());
     Ok((state, installation, installed))
 }
 

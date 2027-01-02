@@ -1,4 +1,4 @@
-use rusqlite::{params, types::ValueRef, OptionalExtension};
+use rusqlite::{params, types::ValueRef, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 use std::{
     collections::BTreeMap,
@@ -26,6 +26,19 @@ struct ReplyTarget {
     thread_id: Option<String>,
     assignment_id: Option<String>,
     request_kind: Option<String>,
+}
+
+fn acknowledge(
+    db: &Connection,
+    run: &str,
+    event: &str,
+    recipient: &str,
+    time: f64,
+) -> rusqlite::Result<usize> {
+    db.execute(
+        "UPDATE deliveries SET acknowledged=COALESCE(acknowledged,?),ack_receipt=COALESCE(receipt,ack_receipt),receipt=NULL,lease_until=NULL WHERE event_id=? AND recipient=? AND event_id IN (SELECT id FROM events WHERE run_id=?)",
+        params![time, event, recipient, run],
+    )
 }
 
 fn now() -> f64 {
@@ -76,7 +89,7 @@ pub fn route_as(
     {
         return (400, json!({"error":"invalid_unread_only"}));
     }
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     let db = match if action == "inbox" {
         crate::team_db::open_read(&path)
     } else {
@@ -187,8 +200,7 @@ pub fn route_as(
                     "Run, actor, participant, assignment, and thread IDs must be nonempty strings",
                 ));
             }
-            let n=db.execute("UPDATE deliveries SET acknowledged=COALESCE(acknowledged,?),receipt=NULL,lease_until=NULL,ack_receipt=NULL WHERE event_id=? AND recipient=? AND event_id IN (SELECT id FROM events WHERE run_id=?)",params![now(),e,actor,id])?;
-            if n == 0 {
+            if acknowledge(&db, id, e, actor, now())? == 0 {
                 return Ok(err(
                     404,
                     "delivery_not_found",
@@ -273,9 +285,11 @@ pub fn route_as(
             return Ok(err(409, "run_closed", "Closed team runs cannot be changed"));
         }
         let limits: Value = serde_json::from_str(&limits)?;
-        if limits["max_elapsed_seconds"]
-            .as_f64()
-            .is_some_and(|v| now() - window.unwrap_or(created) >= v)
+        let answers_request = actor == lead && reply_to.is_some() && request_kind.is_none();
+        if !answers_request
+            && limits["max_elapsed_seconds"]
+                .as_f64()
+                .is_some_and(|v| now() - window.unwrap_or(created) >= v)
         {
             return Ok(err(
                 409,
@@ -319,6 +333,7 @@ pub fn route_as(
         }
         let mut effective_thread: Option<String> = thread.map(str::to_owned);
         let mut effective_assignment: Option<String> = assignment.map(str::to_owned);
+        let mut asked: Option<String> = None;
         if let Some(target_id) = reply_to {
             let target: Option<ReplyTarget> = db
                 .query_row(
@@ -388,6 +403,7 @@ pub fn route_as(
             if effective_assignment.is_none() {
                 effective_assignment = t_assignment;
             }
+            asked = t_recipient;
         }
         if actor != lead {
             if let Some(t) = &effective_thread {
@@ -432,11 +448,14 @@ pub fn route_as(
         }
         let eid = uuid::Uuid::new_v4().simple().to_string();
         let time = now();
-        db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created,request_kind,reply_to) VALUES(?,?,?,?,?,?,?,?,?,?,?)",params![eid,id,kind,actor,recipient,effective_thread.as_deref().unwrap_or(&eid),effective_assignment.as_deref(),text.trim(),time,request_kind,reply_to])?;
+        db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created,request_kind,reply_to) VALUES(?,?,?,?,?,?,?,?,?,?,?)",params![eid,id,kind,actor,recipient,effective_thread.as_deref().unwrap_or(&eid),effective_assignment.as_deref(),text,time,request_kind,reply_to])?;
         db.execute(
             "INSERT INTO deliveries(event_id,recipient) VALUES(?,?)",
             params![eid, recipient],
         )?;
+        if let (Some(request), Some(asked)) = (reply_to, asked) {
+            acknowledge(&db, id, request, &asked, time)?;
+        }
         db.execute("UPDATE runs SET updated=? WHERE id=?", params![time, id])?;
         let mut team = crate::teams::snapshot(&db, id, true)?.unwrap_or(Value::Null);
         if actor != lead {
@@ -445,7 +464,7 @@ pub fn route_as(
         db.execute_batch("COMMIT")?;
         Ok((200, json!({"ok":true,"wake":[],"team":team})))
     })();
-    result.unwrap_or_else(|_| (500, json!({"error":"internal_error"})))
+    result.unwrap_or_else(|error| err(500, "team_persistence_error", &error.to_string()))
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! Owner-only MCP tools mirrored from `src/mcp_server.py`: same definitions, results and errors.
+//! Owner-only MCP tools.
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 
@@ -35,7 +35,7 @@ pub(crate) fn non_empty<'a>(
         })
 }
 
-/// Percent-encode one path segment, as Python's `quote(value, safe="")` does.
+/// Percent-encode one path segment.
 pub(crate) fn segment(value: &str) -> String {
     value
         .bytes()
@@ -65,21 +65,11 @@ fn relay_within(
     body: Option<Value>,
     timeout: Duration,
 ) -> Result<Value, Value> {
-    crate::client::owner_request(method, path, body.as_ref(), timeout).map_err(|e| {
-        e.reply
-            .unwrap_or_else(|| json!({"error":"relay_request_failed","message":e.message}))
-    })
+    crate::client::owner_request(method, path, body.as_ref(), timeout)
+        .map_err(crate::client::RequestError::into_reply)
 }
 
-/// The version of the source this binary was built from, which is what Python reports.
-pub(crate) fn installed_version() -> Result<&'static str, String> {
-    include_str!("../../../pyproject.toml")
-        .lines()
-        .find_map(|line| line.strip_prefix("version = \"")?.split('"').next())
-        .ok_or_else(|| "cannot determine installed version".into())
-}
-
-fn version_from_pyproject(text: &str) -> Option<&str> {
+fn version_in_manifest(text: &str) -> Option<&str> {
     let version = text
         .lines()
         .find_map(|line| line.strip_prefix("version = \"")?.split('"').next())?;
@@ -95,18 +85,16 @@ fn disk_version(embedded: &str) -> String {
     let Some(root) = crate::client::checkout(&executable) else {
         return embedded.to_owned();
     };
-    let Ok(text) = std::fs::read_to_string(root.join("pyproject.toml")) else {
+    let Ok(text) = std::fs::read_to_string(root.join("rust/relay/Cargo.toml")) else {
         return embedded.to_owned();
     };
-    version_from_pyproject(&text)
-        .unwrap_or(embedded)
-        .to_owned()
+    version_in_manifest(&text).unwrap_or(embedded).to_owned()
 }
 
 /// Installed vs running version evidence (#852), with no network use.
 /// Shared by `check_updates` and diagnostics so both report the same fields.
 pub(crate) fn version_evidence() -> Value {
-    let running = installed_version().unwrap_or("unknown");
+    let running = crate::revision::VERSION;
     let installed = disk_version(running);
     json!({"installedVersion":installed,"runningMcpVersion":running,"mcpRestartRequired":installed != running})
 }
@@ -124,7 +112,7 @@ fn check_updates(prereleases: bool) -> Result<Value, String> {
         Err(e) => return Err(e),
     };
     let offer = discover(installed, prereleases, &releases)?;
-    // Indexing the null of "no offer" gives null fields, as Python returns.
+    // Indexing the null of "no offer" gives null fields.
     Ok(
         json!({"installedVersion":evidence["installedVersion"],"runningMcpVersion":evidence["runningMcpVersion"],"mcpRestartRequired":evidence["mcpRestartRequired"],"updateAvailable":!offer.is_null(),"availableVersion":offer["version"],"releaseUrl":offer["url"],"releaseNotes":offer["notes"],"releaseNotesTruncated":offer["notesTruncated"]}),
     )
@@ -162,7 +150,7 @@ fn wait_workflow_events(args: &Map<String, Value>) -> Result<Result<Value, Value
         let limit = relay("GET", "/healthz", None)
             .ok()
             .and_then(|health| health["limits"]["maxWaitMs"].as_u64())
-            // An older native relay reports no limits; its limit was fixed.
+            // An older relay reports no limits; its limit was fixed.
             .unwrap_or(600_000);
         if limit == 0 || limit >= wait {
             return Err(refusal);
@@ -203,7 +191,7 @@ pub fn call(name: &str, args: &Map<String, Value>) -> Result<Value, (i32, String
             let id = non_empty(args, "sessionId", Some(128))?;
             let name = non_empty(args, "name", None)?;
             if id == "." || id == ".." {
-                // A URL drops dot segments, so answer as the Python route answers these ids.
+                // A URL drops dot segments, so these ids are answered here.
                 Err(
                     json!({"error":"invalid_session_id","message":"invalid_session_id","status":400}),
                 )

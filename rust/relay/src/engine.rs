@@ -1,13 +1,18 @@
+use crate::project_folders::{Joined, Place};
 use sha2::{Digest, Sha256};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::AtomicBool,
         Arc, Condvar, Mutex, RwLock,
     },
     time::{Duration, Instant},
 };
+
+mod task_state;
+use task_state::TaskData;
 
 #[derive(Clone, Copy)]
 pub struct TeamContext<'a> {
@@ -34,7 +39,7 @@ struct TeamAdmission {
 }
 
 struct Task {
-    data: Value,
+    data: TaskData,
     request: Value,
     team: Option<TeamAdmission>,
     cancel: Arc<AtomicBool>,
@@ -48,6 +53,7 @@ struct Task {
     policy: Option<Value>,
     workspace: Option<String>,
     session_scope: Option<String>,
+    stored_children: Vec<String>,
 }
 struct State {
     tasks: HashMap<String, Task>,
@@ -59,16 +65,17 @@ pub struct Engine {
     pub(crate) update_gate: crate::update_gate::Gate,
     /// Swapped whole by a reload; a caller keeps the snapshot it took.
     agents: RwLock<Arc<Vec<Value>>>,
-    journal: crate::journal::Journal,
+    pub(crate) journal: crate::journal::Journal,
     state: Mutex<State>,
     changed: Condvar,
     max_active: usize,
     team_writer: std::sync::mpsc::Sender<TeamWrite>,
-    state_dir: std::path::PathBuf,
-    intake: crate::intake_queue::IntakeQueue,
+    pub(crate) state_dir: std::path::PathBuf,
+    pub(crate) intake: crate::intake_queue::IntakeQueue,
     intake_drain_lock: Mutex<()>,
     readiness: crate::readiness::Readiness,
     output_store: Arc<crate::output_store::OutputStore>,
+    pub(crate) projects: crate::project_folders::ProjectFolders,
 }
 /// Keeps a session idle while a resume is dispatched into it. Its tasks are admitted
 /// but stay queued, so no lock is held across the adapter call and other sessions run.
@@ -81,7 +88,6 @@ impl Drop for SessionReservation {
         let mut s = self.engine.state.lock().unwrap_or_else(|e| e.into_inner());
         s.reserved.remove(&self.session);
         self.engine.drain(&mut s);
-        self.engine.changed.notify_all();
     }
 }
 enum TeamWrite {
@@ -137,7 +143,7 @@ fn team_writer(state: std::path::PathBuf) -> std::sync::mpsc::Sender<TeamWrite> 
                         queue.pop_front();
                     }
                     Err(e) => {
-                        eprintln!("relay: failed to persist team attempt {attempt}; retrying: {e}");
+                        log!("failed to persist team attempt {attempt}; retrying: {e}");
                         item.retry_at = Instant::now() + item.delay;
                         item.delay = (item.delay * 2).min(Duration::from_secs(30));
                     }
@@ -186,7 +192,6 @@ fn limit(name: &str, legacy: &str, default: u64) -> u64 {
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
 }
-/// `AGENT_RELAY_MAX_WAIT_MS`, refused as `_positive_int` in src/server.py refuses it.
 pub(crate) fn max_wait_setting() -> Result<u64, String> {
     let names = ["AGENT_RELAY_MAX_WAIT_MS", "A2A_RELAY_MAX_WAIT_MS"];
     let Some(raw) = crate::client::env_first(&names) else {
@@ -198,6 +203,10 @@ pub(crate) fn max_wait_setting() -> Result<u64, String> {
 /// The longest wait one request may ask for. The daemon checks the setting before it serves.
 pub(crate) fn max_wait_ms() -> u64 {
     max_wait_setting().unwrap_or(600_000)
+}
+pub(crate) fn invalid_wait() -> (u16, Value) {
+    let message = format!("waitMs must be an integer from 1 to {}; GET /v1/tasks/:id?waitMs= waits on an existing task", max_wait_ms());
+    (400, json!({"error":"invalid_wait","message":message}))
 }
 pub(crate) fn max_command_input() -> u64 {
     limit(
@@ -261,31 +270,34 @@ fn cap_policy(policy: &mut Value) {
     }
 }
 fn make_room(s: &mut State, capacity: usize) -> bool {
-    while s.tasks.len() >= capacity {
-        let root = s
-            .tasks
-            .values()
-            .filter(|t| terminal(&t.data) && !t.active)
-            .filter_map(|t| t.data["rootTaskId"].as_str())
-            .filter(|root| {
-                s.tasks
-                    .values()
-                    .filter(|t| t.data["rootTaskId"] == *root)
-                    .all(|t| terminal(&t.data) && !t.active)
-            })
-            .min_by_key(|root| {
-                s.tasks
-                    .get(*root)
-                    .and_then(|t| t.data["createdAt"].as_str())
-                    .unwrap_or("")
-                    .to_owned()
-            })
-            .map(str::to_owned);
-        let Some(root) = root else { return false };
-        s.tasks.retain(|_, t| t.data["rootTaskId"] != root);
-        s.queue.retain(|id| s.tasks.contains_key(id));
+    if s.tasks.len() < capacity {
+        return true;
     }
-    true
+    let mut trees: HashMap<&str, (bool, usize, Option<&str>)> = HashMap::new();
+    for task in s.tasks.values() {
+        if let Some(root) = task.data["rootTaskId"].as_str() {
+            let (ended, size, last) = trees.entry(root).or_insert((true, 0, None));
+            *ended &= terminal(&task.data) && !task.active;
+            *size += 1;
+            *last = (*last).max(task.data["finishedAt"].as_str());
+        }
+    }
+    let mut oldest: BinaryHeap<_> = trees
+        .into_iter()
+        .filter(|(_, (ended, _, _))| *ended)
+        .map(|(root, (_, size, last))| Reverse((last, root, size)))
+        .collect();
+    let mut left = s.tasks.len();
+    let mut dropped = HashSet::new();
+    while left >= capacity {
+        let Some(Reverse((_, root, size))) = oldest.pop() else { break };
+        left -= size;
+        dropped.insert(root.to_owned());
+    }
+    let kept = |t: &Task| t.data["rootTaskId"].as_str().is_none_or(|root| !dropped.contains(root));
+    s.tasks.retain(|_, t| kept(t));
+    s.queue.retain(|id| s.tasks.contains_key(id));
+    left < capacity
 }
 pub(crate) fn read_only_refusal(agent: &Value) -> Option<String> {
     let id = agent["id"].as_str().unwrap_or("");
@@ -497,6 +509,14 @@ fn mint_consumer_references(this: &Engine, preview: &[Value], task_id: &str) -> 
 fn revoke_consumer_references(this: &Engine, task_id: &str) {
     let _ = this.output_store().revoke_references_for_scope("worker", task_id);
 }
+fn start_refusal(agent: &Value, cwd: Option<&str>) -> Option<Value> {
+    let mut effective = agent.clone();
+    if let Some(cwd) = cwd {
+        effective["cwd"] = json!(cwd);
+    }
+    let launch = launchability(&effective);
+    (launch["status"] == "blocked").then(|| json!({"error":"agent_not_launchable","message":launch["message"],"launchability":launch}))
+}
 /// POST /v1/tasks/preview: same validation as admission, zero launches.
 fn preview_task(this: &Engine, body: &Value, worker_id: &Option<String>) -> RefError {
     // Returns (status, value); 200 with canRun=false for refusals that are
@@ -553,6 +573,17 @@ fn preview_task(this: &Engine, body: &Value, worker_id: &Option<String>) -> RefE
             let _ = st;
             can_run = false;
             refusal_v = json!({"code": v["error"].clone(), "message": v.get("message").cloned().unwrap_or(Value::Null)});
+        }
+    }
+    if refusal_v.is_null() {
+        let cwd = body.get("cwd").filter(|v| !v.is_null()).map(|requested| resolve_cwd(&agent, requested)).transpose();
+        let refusal = match cwd {
+            Ok(cwd) => start_refusal(&agent, cwd.as_deref()),
+            Err((_, refusal)) => Some(refusal),
+        };
+        if let Some(refusal) = refusal {
+            can_run = false;
+            refusal_v = json!({"code": refusal["error"], "message": refusal["message"]});
         }
     }
     let over_by = allowed.map_or(0, |n| actual.saturating_sub(n));
@@ -713,7 +744,7 @@ fn entry_workspace(entry: &crate::intake_queue::Entry, request: &Value) -> Optio
 fn default_timeout() -> u64 {
     limit("AGENT_RELAY_TIMEOUT_MS", "A2A_RELAY_TIMEOUT_MS", 900000).max(1)
 }
-/// Why a command or stdio worker cannot start, judged as `_worker_launchability` in src/server.py.
+/// Why a command or stdio worker cannot start.
 pub(crate) fn launchability(agent: &Value) -> Value {
     use std::os::unix::fs::PermissionsExt;
     let blocked = |reason: &str, message: &str| json!({"status":"blocked","reason":reason,"message":message});
@@ -752,8 +783,8 @@ pub(crate) fn launchability(agent: &Value) -> Value {
         blocked("worker_command_unavailable", "Worker command is not executable in its effective cwd and PATH.")
     }
 }
-/// The public view of a registry entry, field for field what `_agent_listing` in src/server.py
-/// reports. Never add `command`, `args`, `env` or `url`: they can carry secrets.
+/// The public view of a registry entry. Never add `command`, `args`, `env` or `url`: they can
+/// carry secrets.
 fn listing(agent: &Value) -> Value {
     let mut entry = json!({
         "id": agent["id"],
@@ -799,6 +830,69 @@ fn now() -> String {
 fn terminal(v: &Value) -> bool {
     !matches!(v["status"].as_str(), Some("queued" | "running"))
 }
+fn may_delegate(agents: &[Value], from: &Value, to: &str) -> bool {
+    agents
+        .iter()
+        .find(|a| a["id"] == *from)
+        .and_then(|a| a["delegateTo"].as_array())
+        .is_some_and(|list| list.iter().any(|v| v == to || v == "*"))
+}
+fn delegation_refusal(
+    tasks: &HashMap<String, Task>,
+    agents: &[Value],
+    parent: &str,
+    agent: &str,
+) -> Option<(u16, Value)> {
+    if !tasks.get(parent).is_some_and(|t| may_delegate(agents, &t.data["agentId"], agent)) {
+        return Some((403, json!({"error":"delegation_not_allowed"})));
+    }
+    let mut cursor = Some(parent);
+    while let Some(task) = cursor.and_then(|id| tasks.get(id)) {
+        if task.data["agentId"] == agent {
+            return Some((409, json!({"error":"delegation_cycle"})));
+        }
+        cursor = task.data["parentTaskId"].as_str();
+    }
+    None
+}
+fn delegation_limit_refusal(
+    tasks: &HashMap<String, Task>,
+    parent: &Task,
+    policy: Option<&Value>,
+) -> Option<(u16, Value)> {
+    let limit = |key: &str| policy.and_then(|p| p[key].as_u64());
+    let root = &parent.data["rootTaskId"];
+    if parent.data["depth"].as_u64().unwrap_or(0) >= limit("maxDepth").unwrap_or_else(max_depth) {
+        return Some((409, json!({"error":"delegation_depth_exceeded"})));
+    }
+    let used = tasks
+        .values()
+        .filter(|t| t.data["rootTaskId"] == *root && t.data.get("parentTaskId").is_some())
+        .count() as u64;
+    (used >= limit("maxTasks").unwrap_or_else(max_tasks))
+        .then(|| (429, json!({"error":"delegation_budget_exhausted"})))
+}
+fn submission_policy(
+    workspace: Option<&str>,
+    session: Option<&str>,
+    parent: Option<(&str, &Task)>,
+) -> Result<Option<Value>, (u16, Value)> {
+    let mut policy = crate::preferences::resolved(workspace, session, parent.map(|(id, _)| id))
+        .map_err(|message| (400, json!({"error":"invalid_policy","message":message})))?;
+    if let Some(policy) = policy.as_mut() {
+        cap_policy(policy);
+    }
+    if let Some(parent_policy) = parent.and_then(|(_, task)| task.policy.as_ref()) {
+        let effective = policy.get_or_insert_with(|| parent_policy.clone());
+        for key in ["concurrency", "maxTasks", "maxDepth", "timeoutMs"] {
+            if let (Some(a), Some(b)) = (effective[key].as_u64(), parent_policy[key].as_u64()) {
+                effective[key] = json!(a.min(b));
+            }
+        }
+    }
+    Ok(policy)
+}
+
 fn cancelled_ancestor<'a>(
     tasks: &'a HashMap<String, Task>,
     mut cursor: Option<&'a str>,
@@ -872,10 +966,9 @@ fn strip_output(mut v: Value) -> Value {
     }
     v
 }
-fn waited(data: &Value, include: bool, ms: Option<u64>) -> Value {
-    let mut result = visible(data, include);
+fn waited(mut result: Value, ms: Option<u64>) -> Value {
     if let Some(ms) = ms {
-        if !terminal(data) {
+        if !terminal(&result) {
             result["waitExpired"] = json!(true);
             result["waitedMs"] = json!(ms);
             result["hint"]=json!("The wait expired before the task finished. Call wait_task again with the same taskId, or repeat this request.");
@@ -884,7 +977,7 @@ fn waited(data: &Value, include: bool, ms: Option<u64>) -> Value {
     result
 }
 impl Engine {
-    /// Durable intake counts (queued, ambiguous) for status and idle views.
+    /// Durable intake counts (queued, ambiguous) for the idle view.
     pub(crate) fn durable_counts(&self) -> (usize, usize) {
         (
             self.intake.queued_count().unwrap_or(0),
@@ -909,6 +1002,14 @@ impl Engine {
         )
     }
 
+    pub(crate) fn holds(&self, task: &str) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).tasks.contains_key(task)
+    }
+
+    pub(crate) fn runs(&self, task: &str) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).tasks.get(task).is_some_and(|task| !terminal(&task.data))
+    }
+
     fn intake_reject_reason(&self, entry: &crate::intake_queue::Entry) -> Option<String> {
         if entry.status == "cancelled" {
             return Some("cancelled".into());
@@ -928,9 +1029,7 @@ impl Engine {
             let s = self.state.lock().unwrap();
             let Some(p) = s.tasks.get(parent) else { return Some("unauthorized_parent".into()); };
             if p.data["status"] != "running" || cancelled_ancestor(&s.tasks, p.data["parentTaskId"].as_str()).is_some() { return Some("unauthorized_parent".into()); }
-            let agents = self.agents();
-            let parent_agent = agents.iter().find(|a| a["id"] == p.data["agentId"]);
-            if !parent_agent.and_then(|a| a["delegateTo"].as_array()).is_some_and(|a| a.iter().any(|v| v == agent_id || v == "*")) { return Some("delegation_not_allowed".into()); }
+            if !may_delegate(&self.agents(), &p.data["agentId"], agent_id) { return Some("delegation_not_allowed".into()); }
             if data["parentTaskId"].as_str() != Some(parent) { return Some("unauthorized_parent".into()); }
         } else if entry.submitter_id.starts_with("owner") {
             let current = crate::intake_queue::owner_submitter(&self.state_dir);
@@ -949,7 +1048,6 @@ impl Engine {
         let mut data = entry.request();
         let Some(obj) = data.as_object_mut() else { return Err("invalid stored task".into()); };
         obj.insert("id".into(), json!(entry.task_id));
-        obj.insert("status".into(), json!("queued"));
         obj.insert("createdAt".into(), json!(entry.receipt_at));
         for k in ["startedAt", "finishedAt", "output", "error", "usage", "durableQueued", "inputChars", "outputTruncated"] { obj.remove(k); }
         let mut request = entry.submission_request();
@@ -960,17 +1058,24 @@ impl Engine {
         let workspace = entry_workspace(entry, &request);
         let session_scope = request["sessionId"].as_str().map(str::to_owned);
         let policy = crate::preferences::resolved(workspace.as_deref(), session_scope.as_deref(), data["parentTaskId"].as_str()).ok().flatten();
+        let mut project = Ok(None);
+        if data.get("projectId").is_none() {
+            let folder = data["cwd"].as_str().or(workspace.as_deref().filter(|_| !entry.submitter_id.starts_with("worker:")));
+            project = folder.map_or(Ok(None), |folder| self.projects.of_folder(folder.as_ref()));
+            if let Ok(Some(project)) = &project {
+                data["projectId"] = json!(project);
+            }
+        }
         let mut s = self.state.lock().unwrap();
         if s.tasks.contains_key(&entry.task_id) { return Ok(true); }
         // Cancellation holds the state lock too, so it finds either this entry or the task.
         if !matches!(self.intake.get_entry(&entry.task_id), Ok(Some(e)) if e.status == "transferred") { return Ok(false); }
-        if let Err(e) = self.journal.record(&data, &delegator) {
-            eprintln!("relay: intake transfer {} not adopted, the next drain retries it: {e}", entry.task_id);
+        let task = Task { data: TaskData::queued(data), request, team: None, cancel: Arc::new(AtomicBool::new(false)), token: None, active: false, pid: None, http: false, team_revoked: false, delegator, policy, workspace, session_scope, stored_children: vec![] };
+        if let Err(e) = self.admit(&mut s, task) {
+            log!("intake transfer {} not adopted, the next drain retries it: {e}", entry.task_id);
             return Ok(false);
         }
-        self.record_team(&data);
-        s.tasks.insert(entry.task_id.clone(), Task { data: data.clone(), request, team: None, cancel: Arc::new(AtomicBool::new(false)), token: None, active: false, pid: None, http: false, team_revoked: false, delegator, policy, workspace, session_scope });
-        s.queue.push_back(entry.task_id.clone());
+        crate::project_folders::log_failure(&entry.task_id, &project);
         self.drain(&mut s);
         Ok(true)
     }
@@ -996,15 +1101,13 @@ impl Engine {
                         // like an ordinarily queued entry; a restart must not
                         // bypass revocation, cancellation or compatibility.
                         if let Some(reason) = self.intake_reject_reason(&entry) {
-                            eprintln!("relay: committed intake transfer {task_id} rejected: {reason}");
-                            revoke_consumer_references(self, &task_id);
-                            let _ = self.intake.reject_transfer(&task_id, &reason);
+                            self.refuse_stored(&task_id, &reason);
                             continue;
                         }
                         match self.adopt_entry(&entry) {
                             Ok(true) => { let _ = self.intake.mark_dispatched(&task_id); adopted += 1; }
                             Ok(false) => {}
-                            Err(e) => { eprintln!("relay: intake transfer {task_id} ambiguous: {e}"); let _ = self.intake.mark_ambiguous(&task_id, &e); }
+                            Err(e) => { log!("intake transfer {task_id} ambiguous: {e}"); let _ = self.intake.mark_ambiguous(&task_id, &e); }
                         }
                     }
                     _ => { let _ = self.intake.mark_ambiguous(&task_id, "transfer_without_entry"); }
@@ -1014,20 +1117,18 @@ impl Engine {
         let entries = self.intake.list_queued(1000).unwrap_or_default();
         for entry in entries {
             if let Some(reason) = self.intake_reject_reason(&entry) {
-                eprintln!("relay: intake entry {} rejected: {}", entry.task_id, reason);
-                revoke_consumer_references(self, &entry.task_id);
-                let _ = self.intake.mark_failed(&entry.task_id, &reason);
+                self.refuse_stored(&entry.task_id, &reason);
                 continue;
             }
             let transfer_id = uuid::Uuid::new_v4().to_string();
             if let Err(e) = self.intake.commit_transfer(&entry.task_id, &transfer_id, &crate::intake_queue::now_rfc3339(), &entry.request_json) {
-                eprintln!("relay: intake transfer commit failed for {}: {}", entry.task_id, e);
+                log!("intake transfer commit failed for {}: {}", entry.task_id, e);
                 continue;
             }
             match self.adopt_entry(&entry) {
                 Ok(true) => { let _ = self.intake.mark_dispatched(&entry.task_id); adopted += 1; }
                 Ok(false) => {}
-                Err(e) => { eprintln!("relay: intake adoption failed for {}: {}", entry.task_id, e); let _ = self.intake.mark_ambiguous(&entry.task_id, &e); }
+                Err(e) => { log!("intake adoption failed for {}: {}", entry.task_id, e); let _ = self.intake.mark_ambiguous(&entry.task_id, &e); }
             }
         }
         adopted
@@ -1066,11 +1167,10 @@ impl Engine {
         journal: crate::journal::Journal,
         state_dir: &std::path::Path,
     ) -> Result<Arc<Self>, String> {
-        let max_active = std::env::var("AGENT_RELAY_MAX_ACTIVE")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(4);
+        let max_active = match limit("AGENT_RELAY_MAX_ACTIVE", "A2A_RELAY_MAX_ACTIVE", 4) {
+            0 => 4,
+            n => n as usize,
+        };
         let output_store = Arc::new(crate::output_store::OutputStore::open(state_dir)?);
         let intake = crate::intake_queue::IntakeQueue::open(state_dir)?;
         intake.settle_after_restart(|id| journal.task_status(id))?;
@@ -1078,7 +1178,7 @@ impl Engine {
         // Reclaim bytes only after orphaned task grants have been revoked.
         if output_store.is_persistent() {
             if let Err(e) = output_store.cleanup() {
-                eprintln!("relay: output retention cleanup on open failed: {e}");
+                log!("output retention cleanup on open failed: {e}");
             }
         }
         Ok(Arc::new(Self {
@@ -1099,6 +1199,7 @@ impl Engine {
             state_dir: state_dir.to_owned(),
             readiness: crate::readiness::Readiness::from_env(),
             output_store,
+            projects: crate::project_folders::ProjectFolders::new(state_dir),
         }))
     }
     pub fn output_store(&self) -> Arc<crate::output_store::OutputStore> {
@@ -1153,7 +1254,7 @@ impl Engine {
                 .send(TeamWrite::Transition(Value::Object(transition)))
                 .is_err()
             {
-                eprintln!("relay: team persistence writer stopped");
+                log!("team persistence writer stopped");
             }
         }
     }
@@ -1187,22 +1288,8 @@ impl Engine {
                 .get(&id)
                 .and_then(|t| cancelled_ancestor(&s.tasks, t.data["parentTaskId"].as_str()));
             if let Some(cancelled_by) = blocked_by {
-                if let Some(task) = s.tasks.get_mut(&id) {
-                    if task.data["status"] == "queued" {
-                        task.token = None;
-                        if task.data.get("teamId").is_some() {
-                            task.team_revoked = true;
-                        }
-                        task.cancel.store(true, Ordering::SeqCst);
-                        task.data["status"] = json!("cancelled");
-                        task.data["finishedAt"] = json!(now());
-                        task.data["cancelledBy"] = json!(cancelled_by);
-                        task.data["cancellationConfirmed"] = json!(true);
-                        self.record_team(&task.data);
-                        if self.journal.record(&task.data, &task.delegator).is_err() {
-                            eprintln!("relay: failed to record task transition");
-                        }
-                    }
+                if let Some(task) = s.tasks.get_mut(&id).filter(|t| t.data["status"] == "queued") {
+                    self.cancel_task(task, &cancelled_by);
                 }
                 continue;
             }
@@ -1218,6 +1305,7 @@ impl Engine {
                 task.team.as_ref().is_some_and(|team| team.channel != (a["communication"] != "none"))
             };
             let refusal = match agent {
+                _ if task.request.get("doorwayPin").is_some() => Some("doorway_removed: this Relay no longer has the doorway that accepted the task, so it did not start. A normal task has none of the limits of that doorway. If you still want it, read its text first, then submit it as read-only with a new requestId".to_owned()),
                 None => Some("unknown_agent".to_owned()),
                 Some(a) if channel_changed(&a) => Some("team_communication_changed: the worker team channel was enabled or disabled after admission; review its configuration and submit a new request".to_owned()),
                 Some(a) => entry_refusal(a, &task.data).map(|(code, message)| match message.as_str() {
@@ -1226,47 +1314,30 @@ impl Engine {
                 }),
             };
             if let Some(error) = refusal {
-                task.data["status"] = json!("failed");
-                task.data["finishedAt"] = json!(now());
-                task.data["error"] = json!(error);
-                self.record_team(&task.data);
-                if self.journal.record(&task.data, &task.delegator).is_err() {
-                    eprintln!("relay: failed to record task transition");
-                }
-                let _ = self.intake.update_task_status(&id, "failed");
-                revoke_consumer_references(self, &id);
-                self.changed.notify_all();
+                self.change_state(task, "failed", json!({"error": error}));
                 continue;
             }
             let agent = agent.cloned().unwrap_or(Value::Null);
             let team_role = task.team.as_ref().map(|team| team.role.clone());
+            let mut details = json!({});
             // The record names what runs: a reload may have replaced the default instructions.
             if let Some(role) = agent.get("_role").filter(|_| team_role.is_none()) {
-                record_role(&mut task.data, role);
+                record_role(&mut details, role);
             }
-            task.data["status"] = json!("running");
-            task.data["startedAt"] = json!(now());
-            // As in src/server.py, a read-only task gets no worker capability, so it cannot
-            // delegate work that is not read-only. A team's token is its scoped message channel.
+            self.change_state(task, "running", details);
+            // A read-only task gets no worker capability, so it cannot delegate work that is
+            // not read-only. A team's token is its scoped message channel.
             task.token = (task.data["readOnly"] != true || task.data.get("teamId").is_some())
                 .then(|| uuid::Uuid::new_v4().to_string());
             let token = task.token.clone().unwrap_or_default();
             task.active = true;
             task.http = agent["type"] == "http";
             let data = task.data.clone();
-            let pin = task.request["doorwayPin"].as_str().map(str::to_owned);
-            let doorway_state = (task.request["doorwayAuto"] == true)
-                .then(|| task.request["doorwayState"].clone());
             let cancel = task.cancel.clone();
-            let delegator = task.delegator.clone();
-            self.record_team(&data);
             if let Some(session) = data["sessionId"].as_str() {
                 if crate::sessions::touch(session).is_err() {
-                    eprintln!("relay: failed to update session");
+                    log!("failed to update session");
                 }
-            }
-            if self.journal.record(&data, &delegator).is_err() {
-                eprintln!("relay: failed to record task transition");
             }
             s.active += 1;
             // The prompt of a team attempt already holds its participant's instructions, so the
@@ -1276,16 +1347,12 @@ impl Engine {
             if let Ok(args) = crate::agent_options::resolve(&agent, &data["options"]) {
                 data["_extra_args"] = json!(args);
             }
-            if let Some(state) = doorway_state {
-                data["_doorway_state"] = state;
-            }
             if let Some(role) = team_role {
                 data["_team_role"] = role;
                 data["_team_role_precomposed"] = json!(true);
             }
             let engine = self.clone();
             std::thread::spawn(move || {
-                let agent_snapshot = agent.clone();
                 let mut run_data = data.clone();
                 if let Some(bindings) = run_data.get("inputReferenceBindings").cloned() {
                     let manifest = manifest_for_bindings(&bindings);
@@ -1308,89 +1375,72 @@ impl Engine {
                         t.pid = Some(pid);
                     }
                 };
-                let result = match pin {
-                    Some(pin) => crate::doorway_pin::run(agent, &run_data, &pin, &cancel),
-                    None => match team_evidence {
-                        Some((run_id, assignment_id, attempt_id)) => {
-                            crate::adapter::run_observed(
-                                &agent,
-                                &run_data,
-                                &token,
-                                &cancel,
-                                |pid| {
-                                    record_pid(pid);
-                                    if let Err(error) = crate::team_execution::record_spawn(
-                                        &engine.state_dir,
-                                        &run_id,
-                                        &assignment_id,
-                                        &attempt_id,
-                                        pid,
-                                    ) {
-                                        eprintln!(
-                                            "relay: failed to record process evidence for team attempt {attempt_id}: {error}"
-                                        );
-                                    }
-                                },
-                            )
-                        }
-                        None => crate::adapter::run_observed(&agent, &run_data, &token, &cancel, record_pid),
-                    },
+                let result = match team_evidence {
+                    Some((run_id, assignment_id, attempt_id)) => {
+                        crate::adapter::run_observed(
+                            &agent,
+                            &run_data,
+                            &token,
+                            &cancel,
+                            |pid| {
+                                record_pid(pid);
+                                if let Err(error) = crate::team_execution::record_spawn(
+                                    &engine.state_dir,
+                                    &run_id,
+                                    &assignment_id,
+                                    &attempt_id,
+                                    pid,
+                                ) {
+                                    log!(
+                                        "failed to record process evidence for team attempt {attempt_id}: {error}"
+                                    );
+                                }
+                            },
+                        )
+                    }
+                    None => crate::adapter::run_observed(&agent, &run_data, &token, &cancel, record_pid),
                 };
                 let mut s = engine.state.lock().unwrap();
                 let mut finished: Option<String> = None;
                 if let Some(t) = s.tasks.get_mut(&id) {
-                    t.token = None;
                     t.active = false;
                     t.pid = None;
                     if !terminal(&t.data) {
-                        let status = result["status"].as_str().unwrap_or("failed");
-                        finished = Some(status.to_owned());
-                        t.data["status"] = json!(status);
-                        t.data["finishedAt"] = json!(now());
+                        let status = result["status"].as_str().unwrap_or("failed").to_owned();
+                        let mut details = json!({"finishedAt": now()});
                         for key in ["output", "outputTruncated", "error", "usage"] {
                             if let Some(v) = result.get(key) {
-                                t.data[key] = v.clone();
+                                details[key] = v.clone();
                             }
                         }
                         // Publish before the terminal transition is journalled below,
                         // so outputObjectId never names incomplete content. A store
                         // failure leaves the task completed in memory only (#871 opt-in).
                         if status == "completed" && engine.output_store.is_persistent() {
-                            if let Some(output) = t.data.get("output").cloned() {
-                                let bytes = match &output {
+                            if let Some(output) = details.get("output") {
+                                let bytes = match output {
                                     Value::String(s) => s.clone().into_bytes(),
                                     other => other.to_string().into_bytes(),
                                 };
-                                let attempt = t.data["attemptId"].as_str().unwrap_or(id.as_str()).to_owned();
-                                let truncated = t.data["outputTruncated"] == true;
-                                let delegator = t.delegator.clone();
-                                match engine.output_store.publish(&id, &attempt, &delegator, &bytes, truncated) {
-                                    Ok(m) => { t.data["outputObjectId"] = json!(m.object_id); }
-                                    Err(e) => eprintln!("relay: failed to store output for task {id}: {e}"),
+                                let attempt = t.data["attemptId"].as_str().unwrap_or(id.as_str());
+                                let truncated = details["outputTruncated"] == true;
+                                match engine.output_store.publish(&id, attempt, &t.delegator, &bytes, truncated) {
+                                    Ok(m) => { details["outputObjectId"] = json!(m.object_id); }
+                                    Err(e) => log!("failed to store output for task {id}: {e}"),
                                 }
                             }
                         }
-                        engine.record_team(&t.data);
-                        if engine.journal.record(&t.data, &t.delegator).is_err() {
-                            eprintln!("relay: failed to record task transition");
-                        }
-                        if let Some(st) = t.data["status"].as_str() { let _ = engine.intake.update_task_status(&id, st); }
-                        if finished.is_some() { revoke_consumer_references(&engine, &id); }
+                        engine.change_state(t, &status, details);
                         // Under the state lock, so no observer can see this
                         // terminal status before its readiness evidence lands.
-                        engine.readiness.record_execution(&agent_snapshot, status, crate::readiness::now_ms());
+                        engine.readiness.record_execution(&agent, &status, crate::readiness::now_ms());
+                        finished = Some(status);
                     } else if t.data["status"] == "cancelled" {
-                        if !t.http {
-                            t.data["cancellationConfirmed"] = json!(true);
-                        }
-                        if result["status"] != "cancelled" {
-                            t.data["lateResultSuppressed"] = json!(true);
-                        }
+                        t.data.run_returned_after_cancel(!t.http, result["status"] != "cancelled");
                     }
                 }
                 s.active -= 1;
                 engine.drain(&mut s);
-                engine.changed.notify_all();
                 drop(s);
                 if matches!(
                     finished.as_deref(),
@@ -1399,6 +1449,30 @@ impl Engine {
                     let _ = engine.attempt_session_resume(&id, None, false);
                 }
             });
+        }
+    }
+    pub(crate) fn end_by_signal_with_workers(&self, signal: libc::c_int) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.queue.clear();
+        let starting = |s: &State| s.tasks.values().any(|t| t.active && !t.http && t.pid.is_none());
+        while starting(&s) && Instant::now() < deadline {
+            let (next, _) = self
+                .changed
+                .wait_timeout(s, Duration::from_millis(5))
+                .unwrap_or_else(|e| e.into_inner());
+            s = next;
+        }
+        for pid in s.tasks.values().filter_map(|t| t.pid) {
+            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+        }
+        let name = if signal == libc::SIGINT { "SIGINT" } else { "SIGTERM" };
+        let unfinished: Vec<&str> =
+            s.tasks.iter().filter(|(_, t)| !terminal(&t.data)).map(|(id, _)| id.as_str()).collect();
+        log!("stopped by {name} with {} unfinished task(s) {unfinished:?}", unfinished.len());
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
         }
     }
     pub(crate) fn sample_task_resources(&self, task_id: &str) -> Option<Value> {
@@ -1418,6 +1492,7 @@ impl Engine {
             body,
             None,
             RouteContext::Workflow(workflow_id, step_id),
+            None,
         )
     }
     pub fn submit_team(self: &Arc<Self>, body: Value, team: TeamContext<'_>) -> (u16, Value) {
@@ -1428,9 +1503,10 @@ impl Engine {
             body,
             None,
             RouteContext::Team(team),
+            None,
         )
     }
-    /// `limits` on /healthz, as `_limits` in src/server.py names them, with what applies here.
+    /// `limits` on /healthz.
     pub fn limits(&self, max_body: u64, max_role_prompt: u64) -> Value {
         json!({
             "timeoutMs": default_timeout(),
@@ -1499,6 +1575,9 @@ impl Engine {
             .map(|t| t.delegator.clone())
     }
     pub fn delegator_for_token(&self, token: &str) -> Option<String> {
+        self.for_worker(token, |task| task["id"].as_str().map(str::to_owned))
+    }
+    pub(crate) fn for_worker<T>(&self, token: &str, read: impl FnOnce(&Value) -> Option<T>) -> Option<T> {
         let state = self.state.lock().unwrap();
         state
             .tasks
@@ -1509,7 +1588,7 @@ impl Engine {
                     && t.data.get("teamId").is_none()
                     && cancelled_ancestor(&state.tasks, t.data["parentTaskId"].as_str()).is_none()
             })
-            .and_then(|t| t.data["id"].as_str().map(str::to_owned))
+            .and_then(|t| read(&t.data))
     }
     pub fn team_scope(&self, token: &str) -> Option<(String, String)> {
         let s = self.state.lock().unwrap();
@@ -1537,8 +1616,9 @@ impl Engine {
         body: Value,
         worker: Option<&str>,
     ) -> (u16, Value) {
-        self.route_inner(method, path, query, body, worker, RouteContext::Public)
+        self.route_inner(method, path, query, body, worker, RouteContext::Public, None)
     }
+    #[allow(clippy::too_many_arguments)]
     fn route_inner(
         self: &Arc<Self>,
         method: &str,
@@ -1547,6 +1627,7 @@ impl Engine {
         body: Value,
         worker: Option<&str>,
         context: RouteContext<'_>,
+        created: Option<Joined>,
     ) -> (u16, Value) {
         let worker_id = if let Some(token) = worker {
             let s = self.state.lock().unwrap();
@@ -1566,7 +1647,7 @@ impl Engine {
             && !((path == "/v1/tasks" && (method == "GET" || method == "POST"))
                 || path.starts_with("/v1/tasks/")
                 || (method == "GET"
-                    && (path == "/v1/delegation/usage" || path == "/v1/delegation/policy")))
+                    && ["/v1/agents", "/v1/delegation/usage", "/v1/delegation/policy"].contains(&path)))
         {
             return (403, json!({"error":"forbidden"}));
         }
@@ -1654,19 +1735,40 @@ impl Engine {
         }
         if method == "GET" && path == "/v1/agents" {
             let tags: Vec<&str> = query.get("tag").map_or(Vec::new(), |t| t.split('\n').collect());
-            let agents = self
-                .agents()
+            let registered = self.agents();
+            let mut agents: Vec<&Value> = registered
                 .iter()
                 .filter(|a| {
                     tags.iter().all(|tag| {
                         a["tags"].as_array().is_some_and(|t| t.iter().any(|v| v == tag))
                     })
                 })
-                .map(listing)
-                .collect::<Vec<_>>();
+                .collect();
+            if let Some(id) = worker_id.as_deref() {
+                let s = self.state.lock().unwrap();
+                let Some(parent) = s.tasks.get(id) else {
+                    return (401, json!({"error":"unauthorized"}));
+                };
+                let policy = match submission_policy(
+                    parent.workspace.as_deref(),
+                    parent.session_scope.as_deref(),
+                    Some((id, parent)),
+                ) {
+                    Ok(policy) => policy,
+                    Err(refusal) => return refusal,
+                };
+                if delegation_limit_refusal(&s.tasks, parent, policy.as_ref()).is_some() {
+                    agents.clear();
+                }
+                agents.retain(|a| {
+                    let agent = a["id"].as_str().unwrap_or("");
+                    delegation_refusal(&s.tasks, &registered, id, agent).is_none()
+                });
+            }
+            let agents: Vec<Value> = agents.into_iter().map(listing).collect();
             return (
                 200,
-                json!({"agents":agents,"revision":{"commit":crate::revision::commit()}}),
+                json!({"agents":agents,"revision":crate::revision::report()}),
             );
         }
         if let Some(rest) = path.strip_prefix("/v1/agents/") {
@@ -1704,13 +1806,11 @@ impl Engine {
             entry["readiness"] = self.readiness_for(&agent);
             return (
                 200,
-                json!({"agent":entry,"revision":{"commit":crate::revision::commit()}}),
+                json!({"agent":entry,"revision":crate::revision::report()}),
             );
         }
         if method == "GET" && path == "/v1/status" {
-            let s = self.state.lock().unwrap();
-            let (durable, ambiguous) = self.durable_counts();
-            return (200, json!({"active":s.active,"queued":s.queue.len(),"durableQueued":durable,"intakeAmbiguous":ambiguous}));
+            return crate::status::answer(self, query);
         }
         if path == "/v1/tasks/preview" {
             if method != "POST" {
@@ -1718,16 +1818,10 @@ impl Engine {
             }
             return preview_task(self, &body, &worker_id);
         }
-        // A doorway job is a task submission with a pin, held to stricter rules.
-        let doorway = path == "/v1/doorway-tasks" && method == "POST";
-        if (path == "/v1/tasks" || doorway) && method == "POST" {
+        if path == "/v1/tasks" && method == "POST" {
             let Some(obj) = body.as_object() else {
                 return (400, json!({"error":"invalid_request"}));
             };
-            let pinned = |k: &str| ["doorwayPin", "doorwayAuto", "doorwayState"].contains(&k);
-            if !doorway && obj.keys().any(|k| pinned(k)) {
-                return (400, json!({"error":"unknown_field","message":"doorway fields require /v1/doorway-tasks"}));
-            }
             for k in obj.keys() {
                 if ![
                         "agentId",
@@ -1743,9 +1837,9 @@ impl Engine {
                         "notify",
                         "urgency",
                         "inputReferences",
+                        "projectId",
                     ]
                     .contains(&k.as_str())
-                    && !pinned(k)
                 {
                     return (
                         400,
@@ -1783,11 +1877,6 @@ impl Engine {
             if body["input"].as_str().filter(|s| !s.is_empty()).is_none() {
                 return (400, json!({"error":"input_required"}));
             }
-            if doorway {
-                if let Some(reason) = crate::doorway_pin::admission_refusal(entry, obj) {
-                    return (400, json!({"error":"doorway_policy_mismatch","message":reason}));
-                }
-            }
             // A team prompt composes its participant's role itself, so no default applies to it.
             let role = entry
                 .get("_role")
@@ -1803,6 +1892,15 @@ impl Engine {
             if let Some(parent) = worker_id.as_ref() {
                 if body.get("parentTaskId").is_some() && body["parentTaskId"] != *parent {
                     return (403, json!({"error":"forbidden"}));
+                }
+            }
+            if let Some(project) = body.get("projectId") {
+                if worker_id.is_some() {
+                    return (403, json!({"error":"forbidden"}));
+                }
+                let (status, answer) = crate::projects::read(project.as_str().unwrap_or(""), &self.state_dir);
+                if status != 200 {
+                    return (status, answer);
                 }
             }
             for key in ["sessionId", "requestId"] {
@@ -1862,16 +1960,6 @@ impl Engine {
                 }
                 _ => None,
             };
-            if doorway {
-                let refusal = match crate::doorway_pin::pin(entry, cwd.as_deref().unwrap_or("")) {
-                    Ok((pin, _)) if body["doorwayPin"] == pin.as_str() => None,
-                    Ok(_) => Some("doorwayPin does not match the current registry and cwd".to_owned()),
-                    Err(reason) => Some(reason),
-                };
-                if let Some(message) = refusal {
-                    return (400, json!({"error":"doorway_policy_mismatch","message":message}));
-                }
-            }
             let task_cwd = match context {
                 RouteContext::Team(team) => team.cwd.and_then(std::path::Path::to_str),
                 _ => cwd.as_deref(),
@@ -1932,9 +2020,19 @@ impl Engine {
             request.as_object_mut().unwrap().remove("waitMs");
             if let Some(v) = body.get("waitMs") {
                 if v.as_u64().filter(|n| (1..=max_wait_ms()).contains(n)).is_none() {
-                    return (400, json!({"error":"invalid_wait"}));
+                    return invalid_wait();
                 }
             }
+            let takes_parent_project = worker_id.is_some() && cwd.is_none();
+            let folder = cwd.as_deref().or_else(|| entry["cwd"].as_str()).map(std::path::Path::new);
+            let blocked = matches!(context, RouteContext::Public).then(|| start_refusal(entry, cwd.as_deref())).flatten();
+            let place = match (created, context) {
+                (Some(created), _) => created.map(Place::Project),
+                _ if body.get("projectId").is_some() => Ok(Place::Project(body["projectId"].as_str().map(str::to_owned))),
+                _ if takes_parent_project => Ok(Place::Project(None)),
+                (_, RouteContext::Team(team)) => self.projects.of_run(team.run, team.source_repo, folder).map(Place::Project),
+                _ => folder.map_or(Ok(Place::Project(None)), |folder| self.projects.place(folder)),
+            };
             let admission = if matches!(context, RouteContext::Public) {
                 Some(self.update_gate.lock())
             } else {
@@ -1942,6 +2040,10 @@ impl Engine {
             };
             let mut s = self.state.lock().unwrap();
             let parent_scope = worker_id.as_ref().and_then(|id| s.tasks.get(id));
+            let place = match parent_scope.filter(|_| takes_parent_project) {
+                Some(parent) => Ok(Place::Project(parent.data["projectId"].as_str().map(str::to_owned))),
+                None => place,
+            };
             let team_workspace = match context {
                 RouteContext::Team(team) => team
                     .source_repo
@@ -1976,24 +2078,11 @@ impl Engine {
                 {
                     return (401, json!({"error":"unauthorized"}));
                 }
-                let agents = self.agents();
-                let parent_agent = agents.iter().find(|a| a["id"] == p.data["agentId"]);
-                if !parent_agent
-                    .and_then(|a| a["delegateTo"].as_array())
-                    .is_some_and(|a| a.iter().any(|v| v == agent || v == "*"))
-                {
-                    return (403, json!({"error":"delegation_not_allowed"}));
+                if let Some(refusal) = delegation_refusal(&s.tasks, &self.agents(), parent, agent) {
+                    return refusal;
                 }
                 let root = p.data["rootTaskId"].as_str().unwrap_or(parent).to_owned();
                 let depth = p.data["depth"].as_u64().unwrap_or(0) + 1;
-                let mut cursor = Some(parent.as_str());
-                while let Some(id) = cursor {
-                    let Some(t) = s.tasks.get(id) else { break };
-                    if t.data["agentId"] == agent {
-                        return (409, json!({"error":"delegation_cycle"}));
-                    }
-                    cursor = t.data["parentTaskId"].as_str();
-                }
                 for key in ["workflowId", "stepId"] {
                     if let Some(v) = p.data.get(key) {
                         request[key] = v.clone();
@@ -2034,52 +2123,15 @@ impl Engine {
                     return refusal;
                 }
             }
-            let mut policy = match crate::preferences::resolved(
-                workspace.as_deref(),
-                session_scope.as_deref(),
-                worker_id.as_deref(),
-            ) {
-                Ok(p) => p,
-                Err(message) => return (400, json!({"error":"invalid_policy","message":message})),
+            let parent = worker_id.as_deref().and_then(|id| Some((id, s.tasks.get(id)?)));
+            let policy = match submission_policy(workspace.as_deref(), session_scope.as_deref(), parent) {
+                Ok(policy) => policy,
+                Err(refusal) => return refusal,
             };
-            if let Some(policy) = policy.as_mut() {
-                cap_policy(policy);
-            }
-            if let Some(p) = worker_id.as_ref().and_then(|id| s.tasks.get(id)) {
-                if let Some(parent_policy) = &p.policy {
-                    let effective = policy.get_or_insert_with(|| parent_policy.clone());
-                    for key in ["concurrency", "maxTasks", "maxDepth", "timeoutMs"] {
-                        if let (Some(a), Some(b)) =
-                            (effective[key].as_u64(), parent_policy[key].as_u64())
-                        {
-                            effective[key] = json!(a.min(b));
-                        }
-                    }
-                }
-                let depth = p.data["depth"].as_u64().unwrap_or(0) + 1;
-                if depth
-                    > policy
-                        .as_ref()
-                        .and_then(|p| p["maxDepth"].as_u64())
-                        .unwrap_or_else(max_depth)
-                {
-                    return (409, json!({"error":"delegation_depth_exceeded"}));
-                }
-            }
-            if let Some(root) = request["rootTaskId"].as_str() {
-                if s.tasks
-                    .values()
-                    .filter(|t| {
-                        t.data["rootTaskId"] == root && t.data.get("parentTaskId").is_some()
-                    })
-                    .count() as u64
-                    >= policy
-                        .as_ref()
-                        .and_then(|p| p["maxTasks"].as_u64())
-                        .unwrap_or_else(max_tasks)
-                {
-                    return (429, json!({"error":"delegation_budget_exhausted"}));
-                }
+            if let Some(refusal) =
+                parent.and_then(|(_, task)| delegation_limit_refusal(&s.tasks, task, policy.as_ref()))
+            {
+                return refusal;
             }
             if let Some(timeout) = policy.as_ref().and_then(|p| p["timeoutMs"].as_u64()) {
                 if body["timeoutMs"].as_u64().is_some_and(|n| n > timeout) {
@@ -2097,6 +2149,17 @@ impl Engine {
             if !queue_for_barrier && !make_room(&mut s, capacity) {
                 return (429, json!({"error":"queue_full"}));
             }
+            let project = match place {
+                Ok(Place::Project(project)) => Ok(project),
+                Ok(Place::NewRepository(..)) if queue_for_barrier || blocked.is_some() => Ok(None),
+                Ok(Place::NewRepository(repository, deadline)) => {
+                    drop(s);
+                    drop(admission);
+                    let created = self.projects.create(&repository, deadline);
+                    return self.route_inner(method, path, query, body, worker, context, Some(created));
+                }
+                Err(reason) => Err(reason),
+            };
             let id = uuid::Uuid::new_v4().to_string();
             let mut data = request.clone();
             if data.get("timeoutMs").is_none() {
@@ -2119,20 +2182,18 @@ impl Engine {
             if let Some(role) = recorded {
                 record_role(&mut data, role);
             }
-            // The pin is enforced from the stored request and, as in Python, not listed.
-            if let Some(data) = data.as_object_mut() {
-                data.retain(|k, _| !pinned(k));
-            }
             // The request keeps the caller's spelling for replays; the task runs in the real path.
             if let Some(cwd) = cwd {
                 data["cwd"] = json!(cwd);
+            }
+            if let Ok(Some(project)) = &project {
+                data["projectId"] = json!(project);
             }
             data["id"] = json!(id);
             if data.get("rootTaskId").is_none() {
                 data["rootTaskId"] = json!(id);
                 data["depth"] = json!(0);
             }
-            data["status"] = json!("queued");
             data["notify"] = json!(notify_mode);
             data["urgency"] = json!(body
                 .get("urgency")
@@ -2148,6 +2209,7 @@ impl Engine {
                     Err(e) => return e,
                 }
             }
+            let data = TaskData::queued(data);
             if queue_for_barrier {
                 let submitter = worker_id
                     .as_ref()
@@ -2160,12 +2222,16 @@ impl Engine {
                 let client_task_id = body["requestId"].as_str().map(str::to_owned).unwrap_or_else(|| id.clone());
                 let fp = crate::intake_queue::fingerprint(&request);
                 let receipt_at = data["createdAt"].as_str().unwrap_or("").to_owned();
-                let stored = json!({"data":data,"request":request}).to_string();
+                let stored = json!({"data":*data,"request":request}).to_string();
                 return match self.intake.enqueue(&submitter, &workspace_id, &client_task_id, &fp, &stored, &id, &receipt_at) {
                     Ok(enq) => {
                         // A replay returns the original task; consumer refs
                         // minted above for this fresh id are throwaway.
-                        if enq.replay && enq.task_id != id { revoke_consumer_references(self, &id); }
+                        if enq.replay {
+                            revoke_consumer_references(self, &id);
+                        } else if let Some(parent) = worker_id.as_ref().and_then(|parent| s.tasks.get_mut(parent)) {
+                            parent.stored_children.push(id.clone());
+                        }
                         let shape = self.intake.current_entry(&enq.task_id).ok().flatten().map(|e| e.visible()).or_else(|| self.intake.get_dedupe_by_task(&enq.task_id).ok().flatten().map(|e| e.visible())).unwrap_or_else(|| visible(&data, false));
                         (if enq.replay { 200 } else { 202 }, shape)
                     }
@@ -2200,59 +2266,53 @@ impl Engine {
                     }
                 }
             }
+            if let Some(refusal) = blocked {
+                revoke_consumer_references(self, &id);
+                let _ = self.intake.release_reservation(&id);
+                return (503, refusal);
+            }
             let delegator = worker_id.clone().unwrap_or_else(|| "owner".into());
-            if self.journal.record(&data, &delegator).is_err() {
+            let accepted = visible(&data, false);
+            let task = Task {
+                data,
+                request,
+                team: match context {
+                    RouteContext::Team(team) => Some(TeamAdmission {
+                        role: team.role.cloned().unwrap_or(Value::Null),
+                        channel: entry["communication"] != "none",
+                    }),
+                    _ => None,
+                },
+                cancel: Arc::new(AtomicBool::new(false)),
+                token: None,
+                active: false,
+                pid: None,
+                http: false,
+                team_revoked: false,
+                delegator,
+                policy,
+                workspace,
+                session_scope,
+                stored_children: vec![],
+            };
+            if self.admit(&mut s, task).is_err() {
                 revoke_consumer_references(self, &id);
                 let _ = self.intake.release_reservation(&id);
                 return (500, json!({"error":"journal_error"}));
             }
-            self.record_team(&data);
-            let cancel = Arc::new(AtomicBool::new(false));
-            s.tasks.insert(
-                id.clone(),
-                Task {
-                    data: data.clone(),
-                    request,
-                    team: match context {
-                        RouteContext::Team(team) => Some(TeamAdmission {
-                            role: team.role.cloned().unwrap_or(Value::Null),
-                            channel: entry["communication"] != "none",
-                        }),
-                        _ => None,
-                    },
-                    cancel: cancel.clone(),
-                    token: None,
-                    active: false,
-                    pid: None,
-                    http: false,
-                    team_revoked: false,
-                    delegator,
-                    policy,
-                    workspace,
-                    session_scope,
-                },
-            );
-            s.queue.push_back(id.clone());
+            crate::project_folders::log_failure(&id, &project);
             drop(admission);
             self.drain(&mut s);
             if let Some(ms) = body["waitMs"].as_u64() {
-                let deadline = Instant::now() + Duration::from_millis(ms);
-                while s.tasks.get(&id).is_some_and(|t| !terminal(&t.data)) {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    let (next, _) = self.changed.wait_timeout(s, remaining).unwrap();
-                    s = next;
-                }
+                s = self.wait_for_end(s, &id, ms);
                 return s
                     .tasks
                     .get(&id)
                     .map_or((404, json!({"error":"unknown_task"})), |t| {
-                        (200, waited(&t.data, false, Some(ms)))
+                        (200, waited(visible(&t.data, false), Some(ms)))
                     });
             }
-            return (202, visible(&data, false));
+            return (202, accepted);
         }
         if path == "/v1/tasks" && method == "GET" {
             let s = self.state.lock().unwrap();
@@ -2304,38 +2364,32 @@ impl Engine {
             let cancel_request = (cancel && method == "POST") || (!cancel && method == "DELETE");
             let _dispatch = cancel_request.then(crate::session_resume::lock_dispatch);
             let mut s = self.state.lock().unwrap();
-            if !s.tasks.contains_key(id) {
-                return match self.intake.current_entry(id) {
+            if let Some(task) = s.tasks.get(id) {
+                if worker_id.as_ref().is_some_and(|parent| task.data["parentTaskId"] != *parent) {
+                    return (403, json!({"error":"forbidden"}));
+                }
+            } else {
+                match self.intake.current_entry(id) {
                     Ok(Some(entry)) => {
                         if worker_id.as_ref().is_some_and(|w| entry.request()["parentTaskId"] != *w) {
-                            (403, json!({"error":"forbidden"}))
-                        } else if cancel_request {
-                            match self.intake.cancel_entry(id, &now()) {
+                            return (403, json!({"error":"forbidden"}));
+                        }
+                        if cancel_request {
+                            return match self.cancel_stored(id) {
                                 Ok(Some(cancelled)) if cancelled.status == "cancelled" => (200, cancelled.visible()),
                                 Ok(_) => (200, entry.visible()),
                                 Err(m) => (500, json!({"error":"intake_unavailable","message":m})),
-                            }
-                        } else if !cancel && method == "GET" {
-                            (200, entry.visible())
-                        } else {
-                            (404, json!({"error":"not_found"}))
+                            };
                         }
                     }
-                    Ok(None) => (404, json!({"error":"unknown_task"})),
-                    Err(m) => (500, json!({"error":"intake_unavailable","message":m})),
-                };
-            }
-            if worker_id
-                .as_ref()
-                .is_some_and(|parent| s.tasks[id].data["parentTaskId"] != *parent)
-            {
-                return (403, json!({"error":"forbidden"}));
+                    Ok(None) => return (404, json!({"error":"unknown_task"})),
+                    Err(m) => return (500, json!({"error":"intake_unavailable","message":m})),
+                }
             }
             if cancel_request {
                 let order = subtree_ids(&s, id);
                 let wanted: std::collections::HashSet<&str> =
                     order.iter().map(String::as_str).collect();
-                let finished = now();
                 let mut stale = Vec::new();
                 let mut result = Value::Null;
                 for task_id in &order {
@@ -2344,53 +2398,23 @@ impl Engine {
                     };
                     if terminal(&t.data) {
                         if task_id != id && t.data["status"] != "cancelled" {
-                            t.data["stale"] = json!(true);
-                            t.data["supersededBy"] = json!(id);
+                            t.data.supersede(id);
                             stale.push(task_id.clone());
                         }
                     } else {
-                        let was_running = t.data["status"] == "running";
-                        t.token = None;
-                        if t.data.get("teamId").is_some() {
-                            t.team_revoked = true;
-                        }
-                        t.cancel.store(true, Ordering::SeqCst);
-                        t.data["status"] = json!("cancelled");
-                        t.data["finishedAt"] = json!(finished.clone());
-                        t.data["cancelledBy"] = json!(id);
-                        if was_running {
-                            t.data["cancellation"] = json!(if t.http {
-                                "request_only"
-                            } else {
-                                "process_signal"
-                            });
-                            t.data["cancellationConfirmed"] = json!(false);
-                            if t.http {
-                                // No remote kill exists: the HTTP request may
-                                // still run to completion at the adapter.
-                                t.data["remoteRequestMayStillRun"] = json!(true);
-                            }
-                        } else {
-                            t.data["cancellationConfirmed"] = json!(true);
-                        }
-                        self.record_team(&t.data);
-                        if self.journal.record(&t.data, &t.delegator).is_err() {
-                            eprintln!("relay: failed to record task transition");
-                        }
-                        let _ = self.intake.update_task_status(task_id, "cancelled");
+                        self.cancel_task(t, id);
                     }
+                    self.cancel_stored_children(t);
                     if task_id == id {
                         result = visible(&t.data, false);
                     }
                 }
                 if !stale.is_empty() {
                     if let Err(e) = self.journal.mark_stale(&stale) {
-                        eprintln!("relay: failed to mark stale outcomes: {e}");
+                        log!("failed to mark stale outcomes: {e}");
                     }
                 }
-                for task_id in &order { revoke_consumer_references(self, task_id); }
                 s.queue.retain(|queued| !wanted.contains(queued.as_str()));
-                self.changed.notify_all();
                 return (200, result);
             }
             if !cancel && method == "GET" {
@@ -2403,32 +2427,29 @@ impl Engine {
                         .filter(|n| (1..=max_wait_ms()).contains(n))
                         .is_none()
                 }) {
-                    return (400, json!({"error":"invalid_wait"}));
+                    return invalid_wait();
                 }
                 if let Some(ms) = query.get("waitMs").and_then(|v| v.parse::<u64>().ok()) {
-                    let deadline = Instant::now() + Duration::from_millis(ms);
-                    while s.tasks.get(id).is_some_and(|t| !terminal(&t.data)) {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            break;
-                        }
-                        let (next, _) = self.changed.wait_timeout(s, remaining).unwrap();
-                        s = next;
-                    }
+                    s = self.wait_for_end(s, id, ms);
                 }
                 let include_output = !query.get("includeOutput").is_some_and(|v| v == "false");
-                return s
-                    .tasks
-                    .get(id)
-                    .map_or((404, json!({"error":"unknown_task"})), |t| {
-                        let v = waited(
-                            &t.data,
-                            query.get("includeInput").is_some_and(|v| v == "true"),
-                            query.get("waitMs").and_then(|v| v.parse().ok()),
-                        );
-                        (200, if include_output { v } else { strip_output(v) })
-                    });
+                let include_input = query.get("includeInput").is_some_and(|v| v == "true");
+                let found = match s.tasks.get(id) {
+                    Some(task) => Some(visible(&task.data, include_input)),
+                    None => match self.stored_task(id) {
+                        Ok(stored) => stored,
+                        Err(m) => return (500, json!({"error":"intake_unavailable","message":m})),
+                    },
+                };
+                let Some(found) = found else { return (404, json!({"error":"unknown_task"})) };
+                let v = waited(found, query.get("waitMs").and_then(|v| v.parse().ok()));
+                return (200, if include_output { v } else { strip_output(v) });
             }
+        }
+        if path.starts_with("/v1/tasks/")
+            || ["/v1/tasks", "/v1/agents", "/v1/status", "/v1/delegation/policy", "/v1/delegation/usage"].contains(&path)
+        {
+            return (405, json!({"error":"method_not_allowed"}));
         }
         (404, json!({"error":"not_found"}))
     }
@@ -2487,8 +2508,13 @@ fn sample_pid_resources(pid: u32) -> Option<Value> {
 mod tests {
     use super::*;
     fn task(id: &str, root: &str, status: &str, active: bool) -> Task {
+        task_with(id, root, status, active, json!({}))
+    }
+    fn task_with(id: &str, root: &str, status: &str, active: bool, fields: Value) -> Task {
+        let mut data = json!({"id":id,"rootTaskId":root,"status":status,"createdAt":id});
+        data.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
         Task {
-            data: json!({"id":id,"rootTaskId":root,"status":status,"createdAt":id}),
+            data: TaskData::fixture(data),
             request: json!({}),
             team: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -2501,12 +2527,75 @@ mod tests {
             policy: None,
             workspace: None,
             session_scope: None,
+            stored_children: vec![],
+        }
+    }
+    #[test]
+    fn a_worker_may_delegate_only_where_its_agent_and_its_chain_allow() {
+        let agents = [
+            json!({"id":"lead","delegateTo":["helper"]}),
+            json!({"id":"unnamed"}),
+            json!({"id":"closed","delegateTo":[]}),
+            json!({"id":"any","delegateTo":["*"]}),
+        ];
+        let mut tasks = HashMap::new();
+        for (id, agent, parent) in [
+            ("lead-task", "lead", None),
+            ("unnamed-task", "unnamed", None),
+            ("closed-task", "closed", None),
+            ("any-task", "any", Some("lead-task")),
+            ("removed-task", "removed", None),
+        ] {
+            let fields = json!({"agentId": agent, "parentTaskId": parent});
+            tasks.insert(id.to_owned(), task_with(id, "root", "running", true, fields));
+        }
+        let (not_allowed, cycle) = ((403, "delegation_not_allowed"), (409, "delegation_cycle"));
+        for (parent, agent, expected) in [
+            ("lead-task", "helper", None),
+            ("lead-task", "any", Some(not_allowed)),
+            ("unnamed-task", "helper", Some(not_allowed)),
+            ("closed-task", "helper", Some(not_allowed)),
+            ("any-task", "helper", None),
+            ("any-task", "any", Some(cycle)),
+            ("any-task", "lead", Some(cycle)),
+            ("removed-task", "helper", Some(not_allowed)),
+            ("gone-task", "helper", Some(not_allowed)),
+        ] {
+            let refusal = delegation_refusal(&tasks, &agents, parent, agent);
+            let expected = expected.map(|(status, code)| (status, json!({"error": code})));
+            assert_eq!(refusal, expected, "{parent} to {agent}");
+        }
+    }
+    #[test]
+    fn a_task_tree_stops_at_its_depth_and_at_its_number_of_tasks() {
+        let mut tasks = HashMap::new();
+        for (id, root, fields) in [
+            ("a", "a", json!({"depth": 0})),
+            ("b", "a", json!({"depth": 1, "parentTaskId": "a"})),
+            ("c", "a", json!({"depth": 2, "parentTaskId": "b"})),
+            ("other", "other", json!({"depth": 0})),
+        ] {
+            tasks.insert(id.to_owned(), task_with(id, root, "running", true, fields));
+        }
+        let (deep, spent) = ((409, "delegation_depth_exceeded"), (429, "delegation_budget_exhausted"));
+        for (parent, policy, expected) in [
+            ("b", None, None),
+            ("c", None, Some(deep)),
+            ("c", Some(json!({"maxDepth":3})), None),
+            ("a", Some(json!({"maxDepth":0})), Some(deep)),
+            ("a", Some(json!({"maxTasks":2})), Some(spent)),
+            ("a", Some(json!({"maxTasks":3})), None),
+            ("other", Some(json!({"maxTasks":1})), None),
+        ] {
+            let refusal = delegation_limit_refusal(&tasks, &tasks[parent], policy.as_ref());
+            let expected = expected.map(|(status, code)| (status, json!({"error": code})));
+            assert_eq!(refusal, expected, "{parent} with {policy:?}");
         }
     }
     #[test]
     fn a_host_without_sandbox_exec_refuses_a_sandboxed_read_only_task() {
         crate::sandbox::EXEC.set("/nonexistent/sandbox-exec");
-        let dir = std::env::temp_dir().join(format!("relay-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let agent = json!({"id":"boxed","type":"command","command":"/bin/echo","cwd":"/","readOnly":{"sandbox":true}});
         let journal = crate::journal::Journal::open(&dir).unwrap();
@@ -2534,16 +2623,14 @@ mod tests {
     // Public submissions refuse readOnly here, so only a team task can wait with it.
     #[test]
     fn a_queued_read_only_task_is_not_run_once_a_reload_drops_the_profile() {
-        let dir = std::env::temp_dir().join(format!("relay-reload-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-reload-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let guarded = json!({"id":"echo","type":"command","command":"/bin/echo","readOnly":{"args":["-n"]}});
         let engine = Engine::new(vec![guarded], journal, &dir).unwrap();
         // Over HTTP nothing could keep the promise.
         engine.set_agents(vec![json!({"id":"echo","type":"http","url":"http://127.0.0.1:9/"})]);
         let mut s = engine.state.lock().unwrap();
-        let mut queued = task("t", "t", "queued", false);
-        queued.data["agentId"] = json!("echo");
-        queued.data["readOnly"] = json!(true);
+        let queued = task_with("t", "t", "queued", false, json!({"agentId":"echo","readOnly":true}));
         s.tasks.insert("t".into(), queued);
         s.queue.push_back("t".into());
         engine.drain(&mut s);
@@ -2556,7 +2643,7 @@ mod tests {
     fn team_writer_isolates_attempt_failures_and_flushes_in_order() {
         use rusqlite::Connection;
         let dir =
-            std::env::temp_dir().join(format!("relay-team-isolation-{}", uuid::Uuid::new_v4()));
+            crate::testing::temp_dir().join(format!("relay-team-isolation-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let db = Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(include_str!("team_schema.sql")).unwrap();
@@ -2611,7 +2698,7 @@ mod tests {
     #[test]
     fn team_writer_retries_contention_and_preserves_terminal_transition() {
         use rusqlite::{params, Connection};
-        let dir = std::env::temp_dir().join(format!("relay-team-writer-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-team-writer-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let db = Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(include_str!("team_schema.sql")).unwrap();
@@ -2652,7 +2739,7 @@ mod tests {
     }
     #[test]
     fn closing_team_revokes_running_and_queued_task_credentials_permanently() {
-        let dir = std::env::temp_dir().join(format!("relay-revoke-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-revoke-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![], journal, &dir).unwrap();
         {
@@ -2662,9 +2749,8 @@ mod tests {
                 ("queued", "closed", "queued"),
                 ("other", "other", "running"),
             ] {
-                let mut t = task(id, id, status, status == "running");
-                t.data["teamId"] = json!(run);
-                t.data["participantId"] = json!("worker");
+                let scope = json!({"teamId":run,"participantId":"worker"});
+                let mut t = task_with(id, id, status, status == "running", scope);
                 t.token = Some(id.to_owned());
                 state.tasks.insert(id.to_owned(), t);
             }
@@ -2676,7 +2762,7 @@ mod tests {
             // A queued task may start after closure and receive a fresh token.
             let mut state = engine.state.lock().unwrap();
             let queued = state.tasks.get_mut("queued").unwrap();
-            queued.data["status"] = json!("running");
+            engine.change_state(queued, "running", json!({}));
             queued.token = Some("fresh".to_owned());
         }
         assert!(engine.team_scope("fresh").is_none());
@@ -2687,9 +2773,8 @@ mod tests {
         // A task dispatched after reopening has a new, valid credential.
         {
             let mut state = engine.state.lock().unwrap();
-            let mut t = task("new", "new", "running", true);
-            t.data["teamId"] = json!("closed");
-            t.data["participantId"] = json!("worker");
+            let scope = json!({"teamId":"closed","participantId":"worker"});
+            let mut t = task_with("new", "new", "running", true, scope);
             t.token = Some("new".into());
             state.tasks.insert("new".into(), t);
         }
@@ -2697,35 +2782,127 @@ mod tests {
         drop(engine);
         std::fs::remove_dir_all(dir).unwrap();
     }
+    fn reserved_key(engine: &Engine, id: &str) {
+        engine.intake.reserve_normal("owner", "", id, "", id, &now(), "{}").unwrap();
+    }
+    fn granted_result(engine: &Engine, reader: &str) -> String {
+        let store = engine.output_store();
+        let output = store.publish("source", "source", "owner", b"report", false).unwrap();
+        store.create_consumer_reference(&output.object_id, reader).unwrap().ref_id
+    }
+    fn readable(engine: &Engine, reference: &str) -> bool {
+        engine.output_store().resolve(reference, &crate::output_store::Principal::owner()).is_ok()
+    }
     #[test]
-    fn drain_cancels_queued_child_of_cancelled_parent_without_starting_it() {
-        let dir = std::env::temp_dir().join(format!("relay-drain-{}", uuid::Uuid::new_v4()));
+    fn a_queued_child_of_a_cancelled_parent_ends_like_any_other_task() {
+        let dir = crate::testing::temp_dir().join(format!("relay-drain-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![], journal, &dir).unwrap();
+        let fields = json!({"parentTaskId":"parent","agentId":"missing"});
         {
             let mut state = engine.state.lock().unwrap();
-            let mut parent = task("parent", "parent", "cancelled", false);
-            parent.data["finishedAt"] = json!("2024-01-01T00:00:00Z");
-            let mut child = task("child", "parent", "queued", false);
-            child.data["parentTaskId"] = json!("parent");
-            child.data["agentId"] = json!("missing");
-            state.tasks.insert("parent".into(), parent);
-            state.tasks.insert("child".into(), child);
+            state.tasks.insert("parent".into(), task("parent", "parent", "cancelled", false));
+            state.tasks.insert("child".into(), task_with("child", "parent", "queued", false, fields));
             state.queue.push_back("child".into());
+        }
+        reserved_key(&engine, "child");
+        let granted = granted_result(&engine, "child");
+        let waiter = std::thread::spawn({
+            let engine = engine.clone();
+            move || {
+                let wait = BTreeMap::from([("waitMs".to_owned(), "5000".to_owned())]);
+                let (_, heard) = engine.route("GET", "/v1/tasks/child", &wait, json!({}), None);
+                (heard, Instant::now())
+            }
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!waiter.is_finished());
+        let cancelled = {
+            let mut state = engine.state.lock().unwrap();
             engine.drain(&mut state);
-            let child = state.tasks.get("child").unwrap();
-            assert_eq!(child.data["status"], "cancelled");
-            assert_eq!(child.data["cancelledBy"], "parent");
-            assert_eq!(child.data["cancellationConfirmed"], true);
             assert_eq!(state.active, 0);
             assert!(state.queue.is_empty());
-        }
+            Instant::now()
+        };
+        let (heard, at) = waiter.join().unwrap();
+        assert!(at - cancelled < Duration::from_millis(100), "{:?}", at - cancelled);
+        assert_eq!(
+            [&heard["status"], &heard["cancelledBy"], &heard["cancellationConfirmed"]],
+            [&json!("cancelled"), &json!("parent"), &json!(true)]
+        );
+        assert_eq!(engine.journal.task_status("child").unwrap().as_deref(), Some("cancelled"));
+        assert_eq!(engine.intake.get_dedupe_by_task("child").unwrap().unwrap().status, "cancelled");
+        assert!(!readable(&engine, &granted));
         drop(engine);
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn a_cancelled_parent_takes_its_stored_children_with_it() {
+        let dir = crate::testing::temp_dir().join(format!("relay-stored-child-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let agents = json!([{"id":"lead","type":"command","command":"/bin/true","delegateTo":["echo"]}, {"id":"echo","type":"command","command":"/bin/true"}]);
+        let engine = Engine::new(agents.as_array().unwrap().clone(), journal, &dir).unwrap();
+        for parent in ["parent", "other"] {
+            let mut running = task_with(parent, parent, "running", true, json!({"agentId":"lead"}));
+            running.token = Some(parent.to_owned());
+            engine.state.lock().unwrap().tasks.insert(parent.into(), running);
+        }
+        let outputs = engine.output_store();
+        let report = outputs.publish("source", "source", "owner", b"report", false).unwrap();
+        engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
+        let [held, in_transfer, of_another] = [("parent", "1"), ("parent", "2"), ("other", "1")].map(|(parent, request_id)| {
+            let shared = outputs.create_reference(&report.object_id, "task", parent, "owner").unwrap();
+            let request = json!({"agentId":"echo","input":"hi","requestId":request_id,"inputReferences":[shared.ref_id]});
+            let submit = || engine.route("POST", "/v1/tasks", &BTreeMap::new(), request.clone(), Some(parent));
+            let (status, child) = submit();
+            assert_eq!((status, &child["durableQueued"]), (202, &json!(true)), "{child}");
+            assert_eq!(submit(), (200, child.clone()));
+            let text = |value: &Value| value.as_str().unwrap().to_owned();
+            (text(&child["id"]), text(&child["inputReferenceBindings"][0]["refId"]))
+        });
+        engine.intake.commit_transfer(&in_transfer.0, "xfer", &now(), "{}").unwrap();
+        let in_hand = engine.intake.get_entry(&in_transfer.0).unwrap().unwrap();
+        let children = [&held, &in_transfer, &of_another];
+        let granted = || children.map(|(_, reference)| readable(&engine, reference));
+        assert_eq!(granted(), [true; 3]);
+        let stored = ["parent", "other"].map(|parent| engine.state.lock().unwrap().tasks[parent].stored_children.len());
+        assert_eq!(stored, [2, 1], "a repeated request adds no child");
+        engine.route("DELETE", "/v1/tasks/parent", &BTreeMap::new(), json!({}), None);
+        let states = || children.map(|(id, _)| engine.route("GET", &format!("/v1/tasks/{id}"), &BTreeMap::new(), json!({}), None).1["status"].clone());
+        assert_eq!(states(), ["cancelled", "cancelled", "queued"]);
+        assert_eq!(granted(), [false, false, true]);
+        assert!(!engine.adopt_entry(&in_hand).unwrap(), "the drain already held this entry when its parent was cancelled");
+        engine.update_gate.lock().barrier = None;
+        assert_eq!(engine.drain_intake(), 1);
+        assert_eq!(states()[..2], ["cancelled", "cancelled"]);
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn a_task_that_ended_has_no_credential_and_cannot_change_again() {
+        let dir = crate::testing::temp_dir().join(format!("relay-ended-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![], journal, &dir).unwrap();
+        for ended in ["completed", "failed", "timed_out", "cancelled"] {
+            let mut ending = task_with(ended, ended, "running", true, json!({"teamId":"run"}));
+            ending.token = Some("token".into());
+            engine.change_state(&mut ending, ended, json!({}));
+            assert!(ending.token.is_none());
+            let stopped = (ending.cancel.load(std::sync::atomic::Ordering::SeqCst), ending.team_revoked);
+            assert_eq!(stopped, (ended == "cancelled", ended == "cancelled"));
+            let recorded = ending.data.clone();
+            for next in ["queued", "running", "completed", "failed", "timed_out", "cancelled"] {
+                engine.change_state(&mut ending, next, json!({"error":"late"}));
+                assert_eq!(*ending.data, recorded, "{ended} to {next}");
+            }
+            assert_eq!(engine.journal.task_status(ended).unwrap().as_deref(), Some(ended));
+        }
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
     fn barrier_submission_is_durable_queued_and_cancellable() {
-        let dir = std::env::temp_dir().join(format!("relay-barrier-queue-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-barrier-queue-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
         engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
@@ -2737,6 +2914,7 @@ mod tests {
         let (s2, st) = engine.route("GET", "/v1/status", &BTreeMap::new(), json!({}), None);
         assert_eq!(s2, 200);
         assert_eq!(st["durableQueued"], json!(1));
+        assert_eq!((&st["running"]["items"][0]["id"], &st["running"]["items"][0]["status"]), (&json!(id), &json!("queued")));
         let (s3, got) = engine.route("GET", &format!("/v1/tasks/{id}"), &BTreeMap::new(), json!({}), None);
         assert_eq!(s3, 200);
         assert_eq!(got["durableQueued"], json!(true));
@@ -2752,9 +2930,73 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
     #[test]
+    fn a_waiter_hears_how_a_held_task_ended() {
+        let dir = crate::testing::temp_dir().join(format!("relay-held-wait-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let agents = ["echo", "gone"].map(|id| json!({"id":id,"type":"command","command":"/bin/cat"}));
+        let engine = Engine::new(agents.to_vec(), journal, &dir).unwrap();
+        for worker in ["parent", "stranger"] {
+            let mut running = task_with(worker, worker, "running", true, json!({"agentId":"echo"}));
+            running.token = Some(worker.to_owned());
+            engine.state.lock().unwrap().tasks.insert(worker.into(), running);
+        }
+        let hold = |agent: &str| {
+            engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
+            let (status, held) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":agent,"input":"hi"}), None);
+            assert_eq!((status, &held["durableQueued"]), (202, &json!(true)), "{held}");
+            format!("/v1/tasks/{}", held["id"].as_str().unwrap())
+        };
+        let wait = |ms: u64| BTreeMap::from([("waitMs".to_owned(), ms.to_string())]);
+        let heard_after = |path: &str, end: &dyn Fn()| {
+            let waiter = std::thread::spawn({
+                let (engine, path, wait) = (engine.clone(), path.to_owned(), wait(20_000));
+                move || engine.route("GET", &path, &wait, json!({}), None).1
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!waiter.is_finished());
+            let since = Instant::now();
+            end();
+            let task = waiter.join().unwrap();
+            assert!(since.elapsed() < Duration::from_secs(5), "{:?}", since.elapsed());
+            task
+        };
+        let release = || {
+            engine.update_gate.lock().barrier = None;
+            engine.drain_intake();
+        };
+
+        let held = hold("echo");
+        let (status, still_held) = engine.route("GET", &held, &wait(50), json!({}), None);
+        assert_eq!(
+            (status, &still_held["status"], &still_held["waitExpired"], &still_held["inputChars"]),
+            (200, &json!("queued"), &json!(true), &json!(2))
+        );
+        let began = Instant::now();
+        assert_eq!(engine.route("GET", &held, &wait(5000), json!({}), Some("stranger")).0, 403);
+        assert_eq!(engine.route("GET", &held, &wait(0), json!({}), None).0, 400);
+        assert!(began.elapsed() < Duration::from_secs(1));
+        let cancelled = heard_after(&held, &|| {
+            engine.route("DELETE", &held, &BTreeMap::new(), json!({}), None);
+        });
+        assert_eq!(cancelled["status"], "cancelled");
+
+        let ended = heard_after(&hold("echo"), &release);
+        assert!(terminal(&ended) && ended["startedAt"].is_string(), "{ended}");
+
+        let held = hold("gone");
+        let granted = granted_result(&engine, held.rsplit('/').next().unwrap());
+        assert!(readable(&engine, &granted));
+        engine.set_agents(agents[..1].to_vec());
+        let refused = heard_after(&held, &release);
+        assert_eq!([&refused["status"], &refused["failure"]], [&json!("failed"), &json!("unknown_agent")]);
+        assert!(!readable(&engine, &granted));
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
     fn normal_retry_crosses_restart_through_durable_dedupe() {
-        let dir = std::env::temp_dir().join(format!("relay-dedupe-restart-{}", uuid::Uuid::new_v4()));
-        let agents = || vec![json!({"id":"echo","type":"command","command":"/bin/true"})];
+        let dir = crate::testing::temp_dir().join(format!("relay-dedupe-restart-{}", uuid::Uuid::new_v4()));
+        let agents = || vec![json!({"id":"echo","type":"command","command":"/usr/bin/true"})];
         let id;
         {
             let journal = crate::journal::Journal::open(&dir).unwrap();
@@ -2791,8 +3033,8 @@ mod tests {
     }
     #[test]
     fn a_crash_settles_reserved_keys_from_the_journal() {
-        let dir = std::env::temp_dir().join(format!("relay-dedupe-crash-{}", uuid::Uuid::new_v4()));
-        let agents = || vec![json!({"id":"echo","type":"command","command":"/bin/true"})];
+        let dir = crate::testing::temp_dir().join(format!("relay-dedupe-crash-{}", uuid::Uuid::new_v4()));
+        let agents = || vec![json!({"id":"echo","type":"command","command":"/usr/bin/true"})];
         let at = &now();
         let request = |key: &str| json!({"agentId":"echo","input":"hi","requestId":key});
         {
@@ -2829,7 +3071,7 @@ mod tests {
     }
     #[test]
     fn committed_transfer_recovery_reapplies_authorization_checks() {
-        let dir = std::env::temp_dir().join(format!("relay-transfer-auth-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-transfer-auth-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
         let req = json!({"agentId":"echo","input":"child","parentTaskId":"missing-parent"});
@@ -2851,7 +3093,7 @@ mod tests {
     }
     #[test]
     fn drain_adopts_queued_entry_once_with_same_id() {
-        let dir = std::env::temp_dir().join(format!("relay-drain-intake-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-drain-intake-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
         engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
@@ -2872,7 +3114,7 @@ mod tests {
     }
     #[test]
     fn drain_never_launches_cancelled_or_unauthorized_entries() {
-        let dir = std::env::temp_dir().join(format!("relay-drain-reject-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-drain-reject-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
         engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
@@ -2895,13 +3137,44 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
     #[test]
+    fn an_upgrade_refuses_the_tasks_a_removed_doorway_left_open() {
+        let dir = crate::testing::temp_dir().join(format!("relay-doorway-upgrade-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("device-id"), "d00d".repeat(8)).unwrap();
+        for (name, rows) in [
+            ("executions.sqlite3", include_str!("../tests/fixtures/doorway_executions.sql")),
+            ("intake-queue.sqlite3", include_str!("../tests/fixtures/doorway_intake_queue.sql")),
+        ] {
+            rusqlite::Connection::open(dir.join(name)).unwrap().execute_batch(rows).unwrap();
+        }
+        let agent = |id: &str| json!({"id":id,"type":"command","command":"/bin/echo","allowedRoots":["/usr"],"readOnly":{"args":["--read-only"]}});
+        let engine = Engine::new(vec![agent("reader"), agent("auto")], crate::journal::Journal::open(&dir).unwrap(), &dir).unwrap();
+        engine.drain_intake();
+        let refused = engine.task_snapshot();
+        assert_eq!(refused.len(), 2);
+        for task in &refused {
+            assert!(task["error"].as_str().is_some_and(|why| why.starts_with("doorway_removed: ")), "{task}");
+            assert!(task.get("startedAt").is_none(), "{task}");
+        }
+        for (id, status) in [
+            ("7af250f0-7bb1-47c6-8f0b-874d7c75ddd3", "completed"),
+            ("ee145729-92c4-49c7-85e2-bfea9674ca31", "interrupted"),
+            ("ba896313-74b9-4376-9e76-db59ade5e690", "interrupted"),
+            ("9443fd9b-58cb-4eb5-b79c-4ce3413ea376", "failed"),
+            ("4282a568-cbe2-4b55-adec-b2fb2fd5fd1e", "failed"),
+        ] {
+            assert_eq!(engine.journal.task_status(id).unwrap().as_deref(), Some(status), "{id}");
+        }
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
     fn a_queued_child_does_not_take_a_policy_scope_from_its_cwd() {
-        let dir = std::env::temp_dir().join(format!("relay-drain-scope-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-drain-scope-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let cwd = std::fs::canonicalize(&dir).unwrap().to_str().unwrap().to_owned();
         let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true","allowedRoots":[cwd],"delegateTo":["echo"]})], journal, &dir).unwrap();
-        let mut parent = task("parent", "parent", "running", true);
-        parent.data["agentId"] = json!("echo");
+        let parent = task_with("parent", "parent", "running", true, json!({"agentId":"echo"}));
         engine.state.lock().unwrap().tasks.insert("parent".into(), parent);
         for (submitter, id, scope) in [("worker:parent", "child", None), ("owner", "own", Some(&cwd))] {
             let mut request = json!({"agentId":"echo","input":"hi","cwd":cwd});
@@ -2916,8 +3189,31 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
     #[test]
+    fn a_task_held_back_by_an_update_joins_its_project_when_it_starts() {
+        let root = crate::project_folders::tests::scratch("git init -q shop && mkdir plain");
+        let dir = root.join("state");
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let agent = |id: &str, folder: &str| json!({"id":id,"type":"command","command":"/bin/true","cwd":root.join(folder)});
+        let engine = Engine::new(vec![agent("inside", "shop"), agent("outside", "plain")], journal, &dir).unwrap();
+        engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
+        let held: Vec<Value> = ["inside", "outside"]
+            .iter()
+            .map(|agent| engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":agent,"input":"hi"}), None).1)
+            .collect();
+        assert!(held.iter().all(|task| task["durableQueued"] == true && task.get("projectId").is_none()), "{held:?}");
+        assert!(!dir.join("teams.sqlite3").exists(), "an update copies this store, so nothing may be added to it");
+        engine.update_gate.lock().barrier = None;
+        assert_eq!(engine.drain_intake(), 2);
+        let started = engine.task_snapshot();
+        let project = |task: &Value| started.iter().find(|t| t["id"] == task["id"]).unwrap()["projectId"].clone();
+        assert!(project(&held[0]).is_string());
+        assert!(project(&held[1]).is_null());
+        drop(engine);
+        std::fs::remove_dir_all(root).ok();
+    }
+    #[test]
     fn crash_after_transfer_commit_recovers_exactly_once() {
-        let dir = std::env::temp_dir().join(format!("relay-drain-crash-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-drain-crash-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
         engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
@@ -2935,7 +3231,7 @@ mod tests {
     }
     #[test]
     fn cancelling_a_transfer_the_engine_has_not_adopted_stops_it() {
-        let dir = std::env::temp_dir().join(format!("relay-cancel-transfer-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-cancel-transfer-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
         let request = json!({"agentId":"echo","input":"hi"});
@@ -2960,7 +3256,7 @@ mod tests {
     }
     #[test]
     fn a_failed_journal_write_leaves_the_transfer_for_the_next_drain() {
-        let dir = std::env::temp_dir().join(format!("relay-adopt-journal-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-adopt-journal-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
         let request = json!({"agentId":"echo","input":"hi"});
@@ -2978,7 +3274,7 @@ mod tests {
     }
     #[test]
     fn drain_rejects_revoked_and_unknown_submitters_and_marks_ambiguous_transfers() {
-        let dir = std::env::temp_dir().join(format!("relay-intake-reject-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-intake-reject-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![json!({"id":"echo","type":"bogus-test-agent"})], journal, &dir).unwrap();
@@ -3011,32 +3307,110 @@ mod tests {
         assert!(engine.intake.list_transfers("committed").unwrap().is_empty(), "rejected committed transfer is retired from recovery");
         assert_eq!(engine.intake.ambiguous_count().unwrap(), 1, "intakeAmbiguous surfaces the unresolved transfer");
         assert_eq!(engine.intake.list_queued(10).unwrap().len(), 0);
+        let (_, status) = engine.route("GET", "/v1/status", &BTreeMap::from([("since".into(), "36500d".into())]), Value::Null, None);
+        let stuck = status["stuck"]["items"].as_array().unwrap();
+        for (id, why) in [("t-team", "unauthorized_submitter"), ("t-unknown", "unknown_agent"), ("t-ambiguous", "adoption_failed")] {
+            assert_eq!(stuck.iter().find(|item| item["id"] == id).unwrap()["why"], why);
+        }
         assert!(engine.task_snapshot().is_empty(), "no rejected work was launched");
         assert_eq!(engine.drain_intake(), 0, "second drain relaunches nothing");
         drop(engine);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[test]
-    fn retention_evicts_only_inactive_terminal_trees() {
-        let mut s = State {
-            tasks: HashMap::new(),
+    fn stored(tasks: Vec<Task>) -> State {
+        State {
+            tasks: tasks.into_iter().map(|t| (t.data["id"].as_str().unwrap().to_owned(), t)).collect(),
             queue: VecDeque::new(),
             active: 0,
             reserved: HashSet::new(),
-        };
-        s.tasks
-            .insert("a".into(), task("a", "a", "completed", false));
-        s.tasks.insert("b".into(), task("b", "a", "running", true));
+        }
+    }
+    fn ids(s: &State) -> Vec<&str> {
+        let mut ids: Vec<_> = s.tasks.keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        ids
+    }
+    #[test]
+    fn retention_evicts_only_inactive_terminal_trees() {
+        let mut s = stored(vec![task("a", "a", "completed", false), task("b", "a", "running", true)]);
         assert!(!make_room(&mut s, 2));
-        s.tasks.get_mut("b").unwrap().data["status"] = json!("completed");
-        s.tasks.get_mut("b").unwrap().active = false;
+        assert_eq!(ids(&s), ["a", "b"]);
+        s.tasks.insert("b".into(), task("b", "a", "cancelled", true));
+        assert!(!make_room(&mut s, 2), "its process has not ended");
+        s.tasks.insert("b".into(), task("b", "a", "completed", false));
         assert!(make_room(&mut s, 2));
         assert!(s.tasks.is_empty());
     }
     #[test]
+    fn retention_drops_the_oldest_trees_and_no_more_than_needed() {
+        let mut s = stored(vec![
+            task("1", "1", "running", true),
+            task("2", "2", "completed", false),
+            task("2-child", "2", "failed", false),
+            task("3", "3", "cancelled", false),
+            task("4", "4", "completed", false),
+            task("5", "5", "queued", false),
+        ]);
+        s.queue.push_back("5".into());
+        assert!(make_room(&mut s, 7));
+        assert_eq!(s.tasks.len(), 6);
+        assert!(make_room(&mut s, 6));
+        assert_eq!(ids(&s), ["1", "3", "4", "5"]);
+        assert!(make_room(&mut s, 4));
+        assert_eq!(ids(&s), ["1", "4", "5"]);
+        assert!(make_room(&mut s, 3));
+        assert_eq!(ids(&s), ["1", "5"]);
+        assert!(!make_room(&mut s, 2));
+        assert_eq!((ids(&s), s.queue.len()), (vec!["1", "5"], 1));
+    }
+    #[test]
+    fn a_waiter_is_not_told_that_a_held_task_is_unknown_when_its_entry_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::testing::temp_dir().join(format!("relay-unreadable-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/cat"})], journal, &dir).unwrap();
+        engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
+        let held = engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":"echo","input":"hi"}), None).1;
+        let path = format!("/v1/tasks/{}", held["id"].as_str().unwrap());
+        let waiter = std::thread::spawn({
+            let (engine, path) = (engine.clone(), path.clone());
+            let wait = BTreeMap::from([("waitMs".to_owned(), "20000".to_owned())]);
+            move || engine.route("GET", &path, &wait, json!({}), None)
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let file = dir.join("intake-queue.sqlite3");
+        let set_mode = |mode| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        set_mode(0o000);
+        engine.changed.notify_all();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!waiter.is_finished());
+        assert_eq!(engine.route("GET", &path, &BTreeMap::new(), json!({}), None).0, 500);
+        set_mode(0o600);
+        engine.route("DELETE", &path, &BTreeMap::new(), json!({}), None);
+        let (status, heard) = waiter.join().unwrap();
+        assert_eq!((status, &heard["status"]), (200, &json!("cancelled")), "{heard}");
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn the_result_that_ended_last_is_dropped_last() {
+        let ended = |id: &str, at: &str| task_with(id, id, "completed", false, json!({"finishedAt":at}));
+        let child = task_with("2-child", "2", "completed", false, json!({"finishedAt":"2027-01-01T04"}));
+        let mut s = stored(vec![
+            ended("1", "2027-01-01T05"),
+            ended("2", "2027-01-01T02"),
+            child,
+            ended("3", "2027-01-01T03"),
+        ]);
+        assert!(make_room(&mut s, 4));
+        assert_eq!(ids(&s), ["1", "2", "2-child"]);
+        assert!(make_room(&mut s, 2));
+        assert_eq!(ids(&s), ["1"]);
+    }
+    #[test]
     fn team_local_task_records_real_spawned_process_group() {
         use rusqlite::Connection;
-        let dir = std::env::temp_dir()
+        let dir = crate::testing::temp_dir()
             .join(format!("relay-team-exec-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         {
@@ -3051,13 +3425,8 @@ mod tests {
         let engine = Arc::new(Engine::new(vec![agent], journal, &dir).unwrap());
         {
             let mut s = engine.state.lock().unwrap();
-            let mut t = task("task-id", "task-id", "queued", false);
-            t.data["agentId"] = json!("sh");
-            t.data["teamId"] = json!("run");
-            t.data["attemptId"] = json!("attempt");
-            t.data["assignmentId"] = json!("assignment");
-            t.data["input"] = json!("");
-            t.data["timeoutMs"] = json!(10000);
+            let fields = json!({"agentId":"sh","teamId":"run","attemptId":"attempt","assignmentId":"assignment","input":"","timeoutMs":10000});
+            let t = task_with("task-id", "task-id", "queued", false, fields);
             s.tasks.insert("task-id".into(), t);
             s.queue.push_back("task-id".into());
             engine.drain(&mut s);
@@ -3104,7 +3473,7 @@ mod tests {
     #[test]
     fn non_team_task_records_no_process_evidence() {
         use rusqlite::Connection;
-        let dir = std::env::temp_dir()
+        let dir = crate::testing::temp_dir()
             .join(format!("relay-non-team-exec-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         {
@@ -3116,10 +3485,8 @@ mod tests {
         let engine = Arc::new(Engine::new(vec![agent], journal, &dir).unwrap());
         {
             let mut s = engine.state.lock().unwrap();
-            let mut t = task("free-task", "free-task", "queued", false);
-            t.data["agentId"] = json!("true");
-            t.data["input"] = json!("");
-            t.data["timeoutMs"] = json!(5000);
+            let fields = json!({"agentId":"true","input":"","timeoutMs":5000});
+            let t = task_with("free-task", "free-task", "queued", false, fields);
             s.tasks.insert("free-task".into(), t);
             s.queue.push_back("free-task".into());
             engine.drain(&mut s);
@@ -3156,7 +3523,7 @@ mod tests {
     }
     #[test]
     fn a_link_without_a_target_resolves_to_the_name_it_gives() {
-        let dir = std::env::temp_dir().join(format!("relay-links-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("relay-links-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let dir = std::fs::canonicalize(dir).unwrap();
         let [dangling, looping] = [("dangling", "nowhere"), ("a", "a/../a")].map(|(name, target)| {

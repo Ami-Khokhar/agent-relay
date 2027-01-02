@@ -136,7 +136,6 @@ run such a suite keeps the option off and keeps the sandbox's socket block.
   capped by the default; `A2A_RELAY_MAX_TIMEOUT_MS` is the optional hard cap.
 - `A2A_RELAY_MAX_ACTIVE`: how many run at once (default 4). Raise for fan-out, lower to
   protect a machine.
-- `A2A_RELAY_MAX_OUTPUT_BYTES`: raise if agents return large reports (default 256 KiB).
 - `A2A_RELAY_MAX_COMMAND_INPUT_BYTES`: raise only for `command` adapters, and stay well
   under OS argument limits; prefer `stdio` for large prompts.
 - `AGENT_RELAY_MAX_DELEGATION_DEPTH` (default 2) and `AGENT_RELAY_MAX_DELEGATED_TASKS`

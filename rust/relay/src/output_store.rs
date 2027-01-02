@@ -19,10 +19,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex,
-    },
+    sync::Mutex,
 };
 
 pub const POLICY_ENV: &str = "AGENT_RELAY_OUTPUT_STORE";
@@ -70,11 +67,6 @@ impl Principal {
     fn allows_ref(&self, scope_kind: &str, scope_id: &str) -> bool {
         self.kind == "owner" || (self.kind == scope_kind && self.id == scope_id)
     }
-    fn allows_object(&self, m: &ObjectMeta) -> bool {
-        self.kind == "owner"
-            || (self.kind == "delegator" && self.id == m.delegator)
-            || (self.kind == "task" && self.id == m.task_id)
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -112,9 +104,9 @@ impl ObjectMeta {
 }
 /// Per-reference retention policy (#872). `Transient` lives only with the
 /// process (transient mode) or until explicit removal; `TaskLifetime` has no
-/// time expiry but is revoked when its task's lifetime ends
-/// (`revoke_task_lifetime`); `TtlSeconds` expires at a fixed epoch-ms
-/// deadline; `Pinned` never expires until the owner unpins or removes it.
+/// time expiry but is revoked when the task it is scoped to as `worker` ends;
+/// `TtlSeconds` expires at a fixed epoch-ms deadline; `Pinned` never expires
+/// until the owner unpins or removes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Retention {
     Transient,
@@ -122,16 +114,7 @@ pub enum Retention {
     TtlSeconds(u64),
     Pinned,
 }
-#[allow(dead_code)]
 impl Retention {
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Retention::Transient => "transient",
-            Retention::TaskLifetime => "task_lifetime",
-            Retention::TtlSeconds(_) => "ttl_seconds",
-            Retention::Pinned => "pinned",
-        }
-    }
     /// Parse an API retention object: `{kind}` plus `ttlSeconds` for
     /// `ttl_seconds`. Unknown kinds and out-of-range TTLs are rejected.
     pub fn parse(kind: &str, ttl_seconds: Option<u64>) -> Result<Self, String> {
@@ -144,14 +127,6 @@ impl Retention {
                 _ => Err("invalid_request: ttlSeconds must be between 1 and 2592000".into()),
             },
             other => Err(format!("invalid_request: unknown retention kind {other}")),
-        }
-    }
-    fn from_kind(kind: &str) -> Self {
-        match kind {
-            "transient" => Retention::Transient,
-            "task_lifetime" => Retention::TaskLifetime,
-            "pinned" => Retention::Pinned,
-            _ => Retention::TtlSeconds(DEFAULT_TTL_SECS),
         }
     }
 }
@@ -211,21 +186,6 @@ pub struct ReadLeaseInfo {
     pub ref_id: Option<String>,
     pub expires_at_ms: i64,
 }
-/// RAII read guard from `begin_read`: dropping it releases the lease.
-pub struct ReadGuard {
-    store: std::sync::Arc<OutputStore>,
-    pub info: ReadLeaseInfo,
-}
-impl ReadGuard {
-    pub fn object_id(&self) -> &str {
-        &self.info.object_id
-    }
-}
-impl Drop for ReadGuard {
-    fn drop(&mut self) {
-        let _ = self.store.release_read_lease(&self.info.lease_id);
-    }
-}
 /// An independent workflow dependency hold on one exact object version.
 /// A hold protects bytes from cleanup until the downstream step finishes; it
 /// grants no read access by itself (reads still check scope and expiry).
@@ -271,14 +231,7 @@ pub struct Reference {
     pub pinned: bool,
     pub revoked: bool,
 }
-#[allow(dead_code)]
 impl Reference {
-    pub fn retention(&self) -> Retention {
-        Retention::from_kind(&self.retention_kind)
-    }
-    pub fn is_live(&self, now_ms: i64) -> bool {
-        ref_live(self, now_ms)
-    }
     pub fn to_json(&self, m: &ObjectMeta) -> Value {
         let mut v = m.to_json(Some(&self.ref_id));
         v["scopeKind"] = json!(self.scope_kind);
@@ -332,7 +285,6 @@ pub struct OutputStore {
     mode: Mode,
     quota: u64,
     clock: Clock,
-    range_bytes_read: AtomicU64,
 }
 
 pub fn policy_from_env() -> Mode {
@@ -427,7 +379,6 @@ fn ensure_retention_columns(db: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-#[allow(dead_code)]
 impl OutputStore {
     pub fn open(state_dir: &Path) -> Result<Self, String> {
         Self::open_with(state_dir, policy_from_env(), quota_from_env())
@@ -449,10 +400,9 @@ impl OutputStore {
                 mode,
                 quota,
                 clock,
-                range_bytes_read: AtomicU64::new(0),
             });
         }
-        let dir = state_dir.join("outputs");
+        let dir = state_dir.join(crate::stores::OUTPUTS);
         let objects_dir = dir.join("objects");
         for d in [&dir, &objects_dir] {
             fs::DirBuilder::new().recursive(true).mode(0o700).create(d).map_err(|e| e.to_string())?;
@@ -471,7 +421,7 @@ impl OutputStore {
         .map_err(|e| e.to_string())?;
         ensure_retention_columns(&db)?;
         reconcile(&db, &objects_dir)?;
-        Ok(Self { inner: Mutex::new(Inner::Persistent { objects_dir, db }), mode, quota, clock, range_bytes_read: AtomicU64::new(0) })
+        Ok(Self { inner: Mutex::new(Inner::Persistent { objects_dir, db }), mode, quota, clock })
     }
     pub fn is_persistent(&self) -> bool {
         self.mode == Mode::Persistent
@@ -489,17 +439,7 @@ impl OutputStore {
     pub fn publish(&self, task_id: &str, attempt_id: &str, delegator: &str, bytes: &[u8], truncated: bool) -> Result<ObjectMeta, String> {
         self.publish_with(task_id, attempt_id, delegator, bytes, truncated, FailPoint::None)
     }
-    pub fn publish_typed(&self, task_id: &str, attempt_id: &str, delegator: &str, bytes: &[u8], truncated: bool, content_type: &str, expires_at: Option<&str>) -> Result<ObjectMeta, String> {
-        let exp_ms = match expires_at {
-            None => None,
-            Some(t) => Some(chrono::DateTime::parse_from_rfc3339(t).map_err(|_| "invalid_request: expiresAt must be RFC3339")?.timestamp_millis()),
-        };
-        self.publish_inner(task_id, attempt_id, delegator, bytes, truncated, FailPoint::None, content_type, exp_ms)
-    }
     pub fn publish_with(&self, task_id: &str, attempt_id: &str, delegator: &str, bytes: &[u8], truncated: bool, fail: FailPoint) -> Result<ObjectMeta, String> {
-        self.publish_inner(task_id, attempt_id, delegator, bytes, truncated, fail, DEFAULT_CONTENT_TYPE, None)
-    }
-    fn publish_inner(&self, task_id: &str, attempt_id: &str, delegator: &str, bytes: &[u8], truncated: bool, fail: FailPoint, content_type: &str, expires_override_ms: Option<i64>) -> Result<ObjectMeta, String> {
         for (v, name) in [(task_id, "taskId"), (attempt_id, "attemptId"), (delegator, "delegator")] {
             if v.is_empty() || v.len() > 512 {
                 return Err(format!("invalid_request: bad {name}"));
@@ -534,9 +474,9 @@ impl OutputStore {
             // Ordinary retained outputs: 86,400 s from completion, persistent
             // store only. Transient mode is process-lifetime (no deadline)
             // because persistence was never opted into there.
-            expires_at_ms: expires_override_ms.or_else(|| (self.mode == Mode::Persistent)
-                .then(|| created_ms + DEFAULT_TTL_SECS as i64 * 1000)),
-            content_type: if content_type.is_empty() { DEFAULT_CONTENT_TYPE.into() } else { content_type.into() },
+            expires_at_ms: (self.mode == Mode::Persistent)
+                .then(|| created_ms + DEFAULT_TTL_SECS as i64 * 1000),
+            content_type: DEFAULT_CONTENT_TYPE.into(),
         };
         match &mut *inner {
             Inner::Transient { objects, .. } => {
@@ -761,43 +701,6 @@ impl OutputStore {
             }
         }
     }
-    /// End the lifetime of every `task_lifetime` reference to `task_id`'s
-    /// objects: they expire immediately and can never be extended.
-    pub fn revoke_task_lifetime(&self, task_id: &str) -> Result<usize, String> {
-        let now_ms = self.now_ms();
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let object_ids: Vec<String> = match &*inner {
-            Inner::Transient { objects, .. } => objects.values().filter(|o| o.meta.task_id == task_id).map(|o| o.meta.object_id.clone()).collect(),
-            Inner::Persistent { db, .. } => {
-                let mut stmt = db.prepare("SELECT object_id FROM objects WHERE task_id=?1").map_err(|e| e.to_string())?;
-                let rows = stmt.query_map(params![task_id], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
-                let mut v = Vec::new();
-                for r in rows { v.push(r.map_err(|e| e.to_string())?); }
-                v
-            }
-        };
-        let mut n = 0;
-        match &mut *inner {
-            Inner::Transient { refs, .. } => {
-                for r in refs.values_mut() {
-                    if object_ids.contains(&r.object_id) && r.retention_kind == "task_lifetime" && ref_live(r, now_ms) {
-                        r.revoked = true;
-                        r.expires_at_ms = Some(now_ms);
-                        n += 1;
-                    }
-                }
-            }
-            Inner::Persistent { db, .. } => {
-                for oid in &object_ids {
-                    n += db.execute(
-                        "UPDATE refs SET revoked=1,expires_at_ms=?1 WHERE object_id=?2 AND retention_kind='task_lifetime' AND revoked=0",
-                        params![now_ms, oid],
-                    ).map_err(|e| e.to_string())?;
-                }
-            }
-        }
-        Ok(n)
-    }
     /// Acquire a workflow dependency hold on an exact object version.
     /// Idempotent per (workflow, step, object). A hold blocks cleanup while
     /// the downstream step is unfinished but grants no read access.
@@ -898,19 +801,6 @@ impl OutputStore {
             Inner::Persistent { db, .. } => db.execute("DELETE FROM leases WHERE lease_id=?1", params![lease_id]).map(|_| ()).map_err(|e| e.to_string()),
         }
     }
-    /// Read a reference while holding a read lease (RAII guard). Bytes are
-    /// copied under the lease, so a concurrent cleanup cannot reclaim them
-    /// mid-read; the guard's drop releases the lease.
-    pub fn begin_read(self: &std::sync::Arc<Self>, ref_id: &str, principal: &Principal) -> Result<(ReadGuard, ObjectMeta, Vec<u8>), String> {
-        let info = self.acquire_read_lease(ref_id, principal)?;
-        match self.read_by_reference(ref_id, principal) {
-            Ok((m, bytes)) => Ok((ReadGuard { store: self.clone(), info }, m, bytes)),
-            Err(e) => {
-                let _ = self.release_read_lease(&info.lease_id);
-                Err(e)
-            }
-        }
-    }
     /// Reclaim bytes whose protection has ended: no live reference, no
     /// dependency hold and no live read lease. Expired leases are pruned
     /// first. Pinned, unexpired and held data is never evicted; when the
@@ -998,23 +888,6 @@ impl OutputStore {
     pub fn inspect(&self, ref_id: &str, principal: &Principal) -> Result<(Reference, ObjectMeta), String> {
         self.resolve(ref_id, principal)
     }
-    /// Revoke a reference immediately; next inspect/page is forbidden (403).
-    pub fn revoke_reference(&self, ref_id: &str) -> Result<(), String> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match &mut *inner {
-            Inner::Transient { refs, .. } => {
-                let r = refs.get_mut(ref_id).ok_or("not_found: reference")?;
-                r.revoked = true;
-                Ok(())
-            }
-            Inner::Persistent { db, .. } => {
-                if db.execute("UPDATE refs SET revoked=1 WHERE ref_id=?1", params![ref_id]).map_err(|e| e.to_string())? == 0 {
-                    return Err("not_found: reference".into());
-                }
-                Ok(())
-            }
-        }
-    }
     /// Revoke all live references for one scope (e.g. a consumer task/worker
     /// on terminal). Returns count revoked.
     pub fn revoke_references_for_scope(&self, scope_kind: &str, scope_id: &str) -> Result<usize, String> {
@@ -1033,65 +906,6 @@ impl OutputStore {
             }
         }
     }
-    /// Set/clear object expiry (RFC3339). Also moves plain ttl_seconds refs
-    /// to the same deadline so page reads deny expired immediately. Pinned
-    /// and task_lifetime refs are unaffected (they carry no deadline).
-    pub fn set_object_expiry(&self, object_id: &str, expires_at: Option<&str>) -> Result<(), String> {
-        let exp_ms: Option<i64> = match expires_at {
-            None => None,
-            Some(t) => Some(chrono::DateTime::parse_from_rfc3339(t).map_err(|_| "invalid_request: expiresAt must be RFC3339")?.timestamp_millis()),
-        };
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match &mut *inner {
-            Inner::Transient { objects, refs, .. } => {
-                let o = objects.get_mut(object_id).ok_or("not_found: object")?;
-                o.meta.expires_at_ms = exp_ms;
-                for r in refs.values_mut() {
-                    if r.object_id == object_id && r.retention_kind == "ttl_seconds" && !r.pinned { r.expires_at_ms = exp_ms; }
-                }
-                Ok(())
-            }
-            Inner::Persistent { db, .. } => {
-                if db.execute("UPDATE objects SET expires_at_ms=?2 WHERE object_id=?1", params![object_id, exp_ms]).map_err(|e| e.to_string())? == 0 {
-                    return Err("not_found: object".into());
-                }
-                db.execute("UPDATE refs SET expires_at_ms=?2 WHERE object_id=?1 AND retention_kind='ttl_seconds' AND pinned=0", params![object_id, exp_ms]).map_err(|e| e.to_string())?;
-                Ok(())
-            }
-        }
-    }
-    pub fn read_by_reference(&self, ref_id: &str, principal: &Principal) -> Result<(ObjectMeta, Vec<u8>), String> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let r = get_ref(&inner, ref_id)?.ok_or("not_found: reference")?;
-        if !principal.allows_ref(&r.scope_kind, &r.scope_id) {
-            return Err("forbidden: reference scope".into());
-        }
-        check_ref_live(&r, self.now_ms())?;
-        let m = get_meta_inner(&inner, &r.object_id)?.ok_or("not_found: object")?;
-        Ok((m.clone(), read_object_bytes(&inner, &m)?))
-    }
-    /// Legacy clamped page read: offset past EOF clamps to an empty tail.
-    pub fn read_range(&self, ref_id: &str, principal: &Principal, offset: u64, max_len: usize) -> Result<(ObjectMeta, Vec<u8>), String> {
-        let page = self.read_page_clamped(ref_id, principal, offset, max_len)?;
-        Ok((page.meta, page.bytes))
-    }
-    fn read_page_clamped(&self, ref_id: &str, principal: &Principal, offset: u64, max_len: usize) -> Result<Page, String> {
-        let (r, m) = self.resolve(ref_id, principal)?;
-        let start = offset.min(m.byte_len);
-        let eff = max_len.min(MAX_PAGE);
-        let lease = self.acquire_read_lease(ref_id, principal)?;
-        let res = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            // re-check liveness under lock after lease acquisition
-            let rr = get_ref(&inner, ref_id)?.ok_or("not_found: reference")?;
-            check_ref_live(&rr, self.now_ms())?;
-            read_slice(&inner, &m, start, eff)
-        };
-        let bytes = match res { Ok(b) => b, Err(e) => { let _ = self.release_read_lease(&lease.lease_id); return Err(e); } };
-        self.range_bytes_read.fetch_add(bytes.len() as u64, Ordering::SeqCst);
-        let _ = self.release_read_lease(&lease.lease_id);
-        Ok(make_page(r, m, start, eff, bytes))
-    }
     /// Strict bounded page: zero limit and offset > byteLen are invalid_request;
     /// offset == byteLen is an empty EOF page. Re-checks scope/revoke/expiry
     /// per page and reads only the requested slice under a read lease.
@@ -1108,52 +922,8 @@ impl OutputStore {
             read_slice(&inner, &m, offset, eff)
         };
         let bytes = match res { Ok(b) => b, Err(e) => { let _ = self.release_read_lease(&lease.lease_id); return Err(e); } };
-        self.range_bytes_read.fetch_add(bytes.len() as u64, Ordering::SeqCst);
         let _ = self.release_read_lease(&lease.lease_id);
         Ok(make_page(r, m, offset, eff, bytes))
-    }
-    pub fn range_bytes_read(&self) -> u64 { self.range_bytes_read.load(Ordering::SeqCst) }
-    /// Live references for an object (owner/admin views, tests).
-    pub fn references_for_object(&self, object_id: &str) -> Result<Vec<Reference>, String> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match &*inner {
-            Inner::Transient { refs, .. } => Ok(refs.values().filter(|r| r.object_id == object_id).cloned().collect()),
-            Inner::Persistent { db, .. } => {
-                let mut stmt = db.prepare(&format!("{REF_SQL} WHERE object_id=?1")).map_err(|e| e.to_string())?;
-                let rows = stmt.query_map(params![object_id], ref_row).map_err(|e| e.to_string())?;
-                let mut v = Vec::new();
-                for r in rows { v.push(r.map_err(|e| e.to_string())?); }
-                Ok(v)
-            }
-        }
-    }
-    pub fn read_by_object(&self, object_id: &str, principal: &Principal) -> Result<(ObjectMeta, Vec<u8>), String> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let m = get_meta_inner(&inner, object_id)?.ok_or("not_found: object")?;
-        if !principal.allows_object(&m) {
-            return Err("forbidden: object access".into());
-        }
-        // Object-level reads follow the object's default deadline unless a
-        // live reference or dependency hold still protects the bytes. A
-        // hold alone blocks cleanup, never grants this read.
-        let now_ms = self.now_ms();
-        if let Some(e) = m.expires_at_ms {
-            if now_ms >= e && !object_protected(&inner, object_id, now_ms) {
-                return Err("expired: object retention has expired".into());
-            }
-        }
-        Ok((m.clone(), read_object_bytes(&inner, &m)?))
-    }
-    pub(crate) fn counts(&self) -> (usize, usize) {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match &*inner {
-            Inner::Transient { objects, refs, .. } => (objects.len(), refs.len()),
-            Inner::Persistent { db, .. } => {
-                let o: i64 = db.query_row("SELECT count(*) FROM objects", [], |r| r.get(0)).unwrap_or(0);
-                let r: i64 = db.query_row("SELECT count(*) FROM refs", [], |r| r.get(0)).unwrap_or(0);
-                (o as usize, r as usize)
-            }
-        }
     }
 }
 
@@ -1197,22 +967,6 @@ fn prune_expired_leases(inner: &mut Inner, now_ms: i64) -> Result<(), String> {
             Ok(())
         }
         Inner::Persistent { db, .. } => db.execute("DELETE FROM leases WHERE expires_at_ms<=?1", params![now_ms]).map(|_| ()).map_err(|e| e.to_string()),
-    }
-}
-fn object_protected(inner: &Inner, object_id: &str, now_ms: i64) -> bool {
-    match inner {
-        Inner::Transient { refs, holds, .. } => {
-            refs.values().any(|r| r.object_id == object_id && ref_live(r, now_ms))
-                || holds.values().any(|h| h.object_id == object_id)
-        }
-        Inner::Persistent { db, .. } => {
-            let live: i64 = db.query_row(
-                "SELECT count(*) FROM refs WHERE object_id=?1 AND revoked=0 AND (pinned=1 OR expires_at_ms IS NULL OR expires_at_ms>?2)",
-                params![object_id, now_ms], |r| r.get(0),
-            ).unwrap_or(0);
-            let holds: i64 = db.query_row("SELECT count(*) FROM dependency_holds WHERE object_id=?1", params![object_id], |r| r.get(0)).unwrap_or(0);
-            live > 0 || holds > 0
-        }
     }
 }
 fn make_page(r: Reference, m: ObjectMeta, offset: u64, limit: usize, bytes: Vec<u8>) -> Page {
@@ -1345,12 +1099,24 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn tmp(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("relay-out-{tag}-{}", uuid::Uuid::new_v4()));
+        let p = crate::testing::temp_dir().join(format!("relay-out-{tag}-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&p).unwrap();
         p
     }
     fn principal(kind: &str, id: &str) -> Principal {
         Principal::new(kind, id).unwrap()
+    }
+    fn read(store: &OutputStore, ref_id: &str, reader: &Principal) -> Result<Vec<u8>, String> {
+        store.read_page(ref_id, reader, 0, MAX_PAGE).map(|page| page.bytes)
+    }
+    fn rows(store: &OutputStore) -> (i64, i64) {
+        let inner = store.inner.lock().unwrap();
+        let Inner::Persistent { db, .. } = &*inner else { panic!("persistent expected") };
+        let counts = "SELECT (SELECT count(*) FROM objects),(SELECT count(*) FROM refs)";
+        db.query_row(counts, [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+    }
+    fn payloads(dir: &Path) -> usize {
+        fs::read_dir(dir.join("outputs/objects")).unwrap().count()
     }
 
     #[test]
@@ -1360,7 +1126,7 @@ mod tests {
         let m = store.publish("task1", "att1", "boss", b"report-body", false).unwrap();
         let again = store.publish("task1", "att1", "boss", b"report-body", false).unwrap();
         assert_eq!(again.object_id, m.object_id);
-        assert_eq!(store.counts(), (1, 0));
+        assert_eq!(rows(&store), (1, 0));
         let conflict = store.publish("task1", "att1", "boss", b"changed", false).unwrap_err();
         assert!(conflict.starts_with("conflict"), "{conflict}");
         let scopes = [("delegator", "alice"), ("task", "parent9"), ("worker", "w7")];
@@ -1370,16 +1136,16 @@ mod tests {
             assert_ne!(r.ref_id, m.object_id);
             refs.push(r);
         }
-        assert_eq!(store.counts(), (1, 3));
-        assert_eq!(fs::read_dir(dir.join("outputs/objects")).unwrap().count(), 1);
+        assert_eq!(rows(&store), (1, 3));
+        assert_eq!(payloads(&dir), 1);
         for (r, (k, id)) in refs.iter().zip(scopes) {
-            let (got, bytes) = store.read_by_reference(&r.ref_id, &principal(k, id)).unwrap();
-            assert_eq!(got.object_id, m.object_id);
-            assert_eq!(bytes, b"report-body");
+            let page = store.read_page(&r.ref_id, &principal(k, id), 0, MAX_PAGE).unwrap();
+            assert_eq!(page.meta.object_id, m.object_id);
+            assert_eq!(page.bytes, b"report-body");
         }
         let dup = store.create_reference(&m.object_id, "delegator", "alice", "owner").unwrap();
         assert_eq!(dup.ref_id, refs[0].ref_id);
-        assert_eq!(store.counts(), (1, 3));
+        assert_eq!(rows(&store), (1, 3));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1389,13 +1155,11 @@ mod tests {
         let store = OutputStore::open_with(&dir, Mode::Persistent, 1 << 20).unwrap();
         let m = store.publish("t", "a", "boss", b"secret", false).unwrap();
         let r = store.create_reference(&m.object_id, "delegator", "alice", "owner").unwrap();
-        assert!(store.read_by_reference(&r.ref_id, &principal("delegator", "bob")).unwrap_err().starts_with("forbidden"));
-        assert!(store.read_by_reference(&r.ref_id, &principal("task", "alice")).unwrap_err().starts_with("forbidden"));
-        assert!(store.read_by_object(&m.object_id, &principal("worker", "w")).unwrap_err().starts_with("forbidden"));
-        assert_eq!(store.read_by_object(&m.object_id, &Principal::owner()).unwrap().1, b"secret");
-        assert_eq!(store.read_by_object(&m.object_id, &principal("delegator", "boss")).unwrap().1, b"secret");
-        assert_eq!(store.read_by_reference(&r.ref_id, &Principal::owner()).unwrap().1, b"secret");
-        assert!(store.read_by_reference("nope", &Principal::owner()).unwrap_err().starts_with("not_found"));
+        assert!(read(&store, &r.ref_id, &principal("delegator", "bob")).unwrap_err().starts_with("forbidden"));
+        assert!(read(&store, &r.ref_id, &principal("task", "alice")).unwrap_err().starts_with("forbidden"));
+        assert!(read(&store, &m.object_id, &principal("delegator", "alice")).unwrap_err().starts_with("not_found"));
+        assert_eq!(read(&store, &r.ref_id, &Principal::owner()).unwrap(), b"secret");
+        assert!(read(&store, "nope", &Principal::owner()).unwrap_err().starts_with("not_found"));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1406,7 +1170,7 @@ mod tests {
         let m = store.publish("t", "a", "boss", b"ephemeral", true).unwrap();
         assert!(m.truncated);
         let r = store.create_reference(&m.object_id, "delegator", "alice", "owner").unwrap();
-        assert_eq!(store.read_by_reference(&r.ref_id, &principal("delegator", "alice")).unwrap().1, b"ephemeral");
+        assert_eq!(read(&store, &r.ref_id, &principal("delegator", "alice")).unwrap(), b"ephemeral");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "transient store must create no files");
         let _ = fs::remove_dir_all(dir);
     }
@@ -1416,8 +1180,8 @@ mod tests {
         let dir = tmp("quota");
         let store = OutputStore::open_with(&dir, Mode::Persistent, 5).unwrap();
         assert!(store.publish("t", "a", "boss", b"123456", false).unwrap_err().starts_with("quota_exceeded"));
-        assert_eq!(store.counts(), (0, 0));
-        assert_eq!(fs::read_dir(dir.join("outputs/objects")).unwrap().count(), 0);
+        assert_eq!(rows(&store), (0, 0));
+        assert_eq!(payloads(&dir), 0);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1428,17 +1192,17 @@ mod tests {
             let store = OutputStore::open_with(&dir, Mode::Persistent, 1 << 20).unwrap();
             for fail in [FailPoint::BeforeWrite, FailPoint::AfterFileBeforeCommit] {
                 assert!(store.publish_with("t", "a", "boss", b"body", false, fail).unwrap_err().starts_with("injected_failure"));
-                assert_eq!(store.counts(), (0, 0));
+                assert_eq!(rows(&store), (0, 0));
                 assert!(store.get_by_task_attempt("t", "a").unwrap().is_none());
             }
         }
         let store = OutputStore::open_with(&dir, Mode::Persistent, 1 << 20).unwrap();
-        assert_eq!(fs::read_dir(dir.join("outputs/objects")).unwrap().count(), 0);
+        assert_eq!(payloads(&dir), 0);
         let m = store.publish("t", "a", "boss", b"body", false).unwrap();
         let r = store.create_reference(&m.object_id, "worker", "w1", "owner").unwrap();
         drop(store);
         let store = OutputStore::open_with(&dir, Mode::Persistent, 1 << 20).unwrap();
-        assert_eq!(store.read_by_reference(&r.ref_id, &principal("worker", "w1")).unwrap().1, b"body");
+        assert_eq!(read(&store, &r.ref_id, &principal("worker", "w1")).unwrap(), b"body");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1453,8 +1217,9 @@ mod tests {
         let m = store.get_by_task_attempt("t", "a").unwrap().expect("commit landed");
         let retry = store.publish("t", "a", "boss", b"body", false).unwrap();
         assert_eq!(retry.object_id, m.object_id);
-        assert_eq!(store.counts(), (1, 0));
-        assert_eq!(store.read_by_object(&m.object_id, &Principal::owner()).unwrap().1, b"body");
+        assert_eq!(rows(&store), (1, 0));
+        let r = store.create_reference(&m.object_id, "worker", "w1", "owner").unwrap();
+        assert_eq!(read(&store, &r.ref_id, &principal("worker", "w1")).unwrap(), b"body");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1468,10 +1233,8 @@ mod tests {
         assert_eq!(fs::metadata(dir.join("outputs/objects")).unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(fs::metadata(dir.join(format!("outputs/objects/{}.bin", m.object_id))).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(fs::metadata(dir.join("outputs/outputs.sqlite3")).unwrap().permissions().mode() & 0o777, 0o600);
-        let (_, page) = store.read_range(&r.ref_id, &principal("delegator", "alice"), 3, 4).unwrap();
-        assert_eq!(page, b"3456");
-        let (_, tail) = store.read_range(&r.ref_id, &principal("delegator", "alice"), 8, 99).unwrap();
-        assert_eq!(tail, b"89");
+        assert_eq!(store.read_page(&r.ref_id, &principal("delegator", "alice"), 3, 4).unwrap().bytes, b"3456");
+        assert_eq!(store.read_page(&r.ref_id, &principal("delegator", "alice"), 8, 99).unwrap().bytes, b"89");
         let _ = fs::remove_dir_all(dir);
     }
     // ---- #872 retention / expiry / cleanup ----
@@ -1496,17 +1259,17 @@ mod tests {
         let pinned = store.create_reference_for(&m.object_id, "worker", "w1", Retention::Pinned, &Principal::owner()).unwrap();
         // 2h later: 1h ref denied immediately (before any cleanup), others live.
         at(&now, T0 + 2 * 3600_000);
-        assert!(store.read_by_reference(&short.ref_id, &principal("delegator", "alice")).unwrap_err().starts_with("expired"));
-        assert_eq!(store.read_by_reference(&day.ref_id, &principal("delegator", "bob")).unwrap().1, b"shared");
-        assert_eq!(store.read_by_reference(&pinned.ref_id, &principal("worker", "w1")).unwrap().1, b"shared");
+        assert!(read(&store, &short.ref_id, &principal("delegator", "alice")).unwrap_err().starts_with("expired"));
+        assert_eq!(read(&store, &day.ref_id, &principal("delegator", "bob")).unwrap(), b"shared");
+        assert_eq!(read(&store, &pinned.ref_id, &principal("worker", "w1")).unwrap(), b"shared");
         // cleanup keeps bytes: two live refs remain.
         let rep = store.cleanup().unwrap();
         assert_eq!(rep.objects_deleted, 0);
-        assert_eq!(store.counts(), (1, 3));
+        assert_eq!(rows(&store), (1, 3));
         // 25h later: day ref also expired, pin still denies neither read nor reclaim.
         at(&now, T0 + 25 * 3600_000);
-        assert!(store.read_by_reference(&day.ref_id, &principal("delegator", "bob")).unwrap_err().starts_with("expired"));
-        assert_eq!(store.read_by_reference(&pinned.ref_id, &principal("worker", "w1")).unwrap().1, b"shared");
+        assert!(read(&store, &day.ref_id, &principal("delegator", "bob")).unwrap_err().starts_with("expired"));
+        assert_eq!(read(&store, &pinned.ref_id, &principal("worker", "w1")).unwrap(), b"shared");
         assert_eq!(store.cleanup().unwrap().objects_deleted, 0);
         let _ = fs::remove_dir_all(dir);
     }
@@ -1520,17 +1283,17 @@ mod tests {
         let b = store.create_reference_for(&m.object_id, "delegator", "bob", Retention::TtlSeconds(3600), &Principal::owner()).unwrap();
         // Unlinking A must not erase B's permitted copy.
         store.remove_reference(&a.ref_id, &Principal::owner()).unwrap();
-        assert!(store.read_by_reference(&a.ref_id, &principal("delegator", "alice")).unwrap_err().starts_with("not_found"));
-        assert_eq!(store.read_by_reference(&b.ref_id, &principal("delegator", "bob")).unwrap().1, b"payload");
+        assert!(read(&store, &a.ref_id, &principal("delegator", "alice")).unwrap_err().starts_with("not_found"));
+        assert_eq!(read(&store, &b.ref_id, &principal("delegator", "bob")).unwrap(), b"payload");
         assert_eq!(store.cleanup().unwrap().objects_deleted, 0);
         // After B expires and cleanup runs, bytes are reclaimed.
         at(&now, T0 + 3600_000);
-        assert!(store.read_by_reference(&b.ref_id, &principal("delegator", "bob")).unwrap_err().starts_with("expired"));
+        assert!(read(&store, &b.ref_id, &principal("delegator", "bob")).unwrap_err().starts_with("expired"));
         let rep = store.cleanup().unwrap();
         assert_eq!(rep.objects_deleted, 1);
         assert_eq!(rep.bytes_reclaimed, 7);
-        assert_eq!(store.counts(), (0, 0));
-        assert_eq!(fs::read_dir(dir.join("outputs/objects")).unwrap().count(), 0);
+        assert_eq!(rows(&store), (0, 0));
+        assert_eq!(payloads(&dir), 0);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1553,12 +1316,12 @@ mod tests {
         at(&now, T0 + 7200_000);
         assert!(store.extend_reference(&r.ref_id, &Principal::owner(), 7200).unwrap_err().starts_with("expired"));
         assert!(store.pin_reference(&r.ref_id, &Principal::owner()).unwrap_err().starts_with("expired"));
-        assert!(store.read_by_reference(&r.ref_id, &Principal::owner()).unwrap_err().starts_with("expired"));
+        assert!(read(&store, &r.ref_id, &Principal::owner()).unwrap_err().starts_with("expired"));
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn unpin_gives_ttl_and_task_lifetime_revokes() {
+    fn unpin_gives_ttl_and_task_lifetime_has_no_deadline() {
         let dir = tmp("ret-unpin");
         let (store, now) = clocked(&dir, 1 << 20);
         let m = store.publish("t", "a", "boss", b"data", false).unwrap();
@@ -1567,12 +1330,10 @@ mod tests {
         assert_eq!(un.retention_kind, "ttl_seconds");
         assert_eq!(un.expires_at_ms, Some(T0 + 60_000));
         at(&now, T0 + 61_000);
-        assert!(store.read_by_reference(&p.ref_id, &principal("worker", "w1")).unwrap_err().starts_with("expired"));
+        assert!(read(&store, &p.ref_id, &principal("worker", "w1")).unwrap_err().starts_with("expired"));
         let lt = store.create_reference_for(&m.object_id, "task", "t", Retention::TaskLifetime, &Principal::owner()).unwrap();
         at(&now, T0 + 30 * 86_400_000);
-        assert_eq!(store.read_by_reference(&lt.ref_id, &principal("task", "t")).unwrap().1, b"data");
-        assert_eq!(store.revoke_task_lifetime("t").unwrap(), 1);
-        assert!(store.read_by_reference(&lt.ref_id, &principal("task", "t")).unwrap_err().starts_with("expired"));
+        assert_eq!(read(&store, &lt.ref_id, &principal("task", "t")).unwrap(), b"data");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1587,14 +1348,12 @@ mod tests {
         assert_eq!(h1.hold_id, h2.hold_id, "hold acquisition is idempotent");
         at(&now, T0 + 120_000);
         // The original reference is expired; the hold alone grants no read.
-        assert!(store.read_by_reference(&r.ref_id, &principal("delegator", "alice")).unwrap_err().starts_with("expired"));
+        assert!(read(&store, &r.ref_id, &principal("delegator", "alice")).unwrap_err().starts_with("expired"));
         // But bytes survive cleanup while the downstream step is unfinished.
         assert_eq!(store.cleanup().unwrap().objects_deleted, 0);
-        assert_eq!(store.read_by_object(&m.object_id, &Principal::owner()).unwrap().1, b"upstream");
+        assert_eq!(payloads(&dir), 1);
         // Releasing the step's holds lets cleanup reclaim.
         assert_eq!(store.release_dependency_holds_for_step("wf-1", "down").unwrap(), 1);
-        // Object-level read now follows the default deadline via the still-
-        // expired ref set: cleanup reclaims.
         assert_eq!(store.cleanup().unwrap().objects_deleted, 1);
         let _ = fs::remove_dir_all(dir);
     }
@@ -1608,17 +1367,15 @@ mod tests {
         // Begin the read just before the reference expires; the lease then
         // outlives the reference deadline, which is its purpose.
         at(&now, T0 + 3500_000);
-        let (guard, _meta, bytes) = store.begin_read(&r.ref_id, &principal("worker", "w1")).unwrap();
-        assert_eq!(bytes, b"leased");
-        assert_eq!(guard.object_id(), m.object_id);
+        let lease = store.acquire_read_lease(&r.ref_id, &principal("worker", "w1")).unwrap();
         // Expire the reference and run cleanup from another thread while the
-        // guard is held: bytes must survive.
+        // lease is held: bytes must survive.
         at(&now, T0 + 3700_000);
         let s2 = store.clone();
         let handle = std::thread::spawn(move || s2.cleanup().unwrap());
         let rep = handle.join().unwrap();
         assert_eq!(rep.objects_deleted, 0);
-        drop(guard);
+        store.release_read_lease(&lease.lease_id).unwrap();
         assert_eq!(store.cleanup().unwrap().objects_deleted, 1);
         let _ = fs::remove_dir_all(dir);
     }
@@ -1640,8 +1397,8 @@ mod tests {
         at(&now, T0 + 2 * 3600_000);
         let c = now.clone();
         let store = OutputStore::open_with_clock(&dir, Mode::Persistent, 1 << 20, Arc::new(move || c.load(Ordering::SeqCst))).unwrap();
-        assert!(store.read_by_reference(&ttl_id, &principal("delegator", "alice")).unwrap_err().starts_with("expired"));
-        assert_eq!(store.read_by_reference(&pin_id, &principal("worker", "w1")).unwrap().1, b"durable");
+        assert!(read(&store, &ttl_id, &principal("delegator", "alice")).unwrap_err().starts_with("expired"));
+        assert_eq!(read(&store, &pin_id, &principal("worker", "w1")).unwrap(), b"durable");
         // Hold persists across restart and blocks reclaim even after unpin+expiry.
         store.unpin_reference(&pin_id, &Principal::owner(), Some(60)).unwrap();
         at(&now, T0 + 2 * 3600_000 + 61_000);
@@ -1659,7 +1416,7 @@ mod tests {
         let p = store.create_reference_for(&m.object_id, "worker", "w1", Retention::Pinned, &Principal::owner()).unwrap();
         assert!(store.publish("t2", "a2", "boss", b"x", false).unwrap_err().starts_with("quota_exceeded"));
         assert_eq!(store.cleanup().unwrap().objects_deleted, 0, "pinned data is never evicted to make room");
-        assert_eq!(store.read_by_reference(&p.ref_id, &principal("worker", "w1")).unwrap().1, b"12345678");
+        assert_eq!(read(&store, &p.ref_id, &principal("worker", "w1")).unwrap(), b"12345678");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1671,8 +1428,9 @@ mod tests {
         let r1 = store.create_reference_for(&m1.object_id, "delegator", "alice", Retention::Pinned, &Principal::owner()).unwrap();
         let m2 = store.publish("t", "att2", "boss", b"version-two", false).unwrap();
         assert_ne!(m1.object_id, m2.object_id);
-        assert_eq!(store.read_by_reference(&r1.ref_id, &principal("delegator", "alice")).unwrap().1, b"version-one");
-        assert_eq!(store.read_by_object(&m2.object_id, &Principal::owner()).unwrap().1, b"version-two");
+        assert_eq!(read(&store, &r1.ref_id, &principal("delegator", "alice")).unwrap(), b"version-one");
+        let r2 = store.create_reference_for(&m2.object_id, "delegator", "alice", Retention::Pinned, &Principal::owner()).unwrap();
+        assert_eq!(read(&store, &r2.ref_id, &principal("delegator", "alice")).unwrap(), b"version-two");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1705,8 +1463,7 @@ mod tests {
         let now = Arc::new(AtomicI64::new(legacy_ms));
         let c = now.clone();
         let store = OutputStore::open_with_clock(&dir, Mode::Persistent, 1 << 20, Arc::new(move || c.load(Ordering::SeqCst))).unwrap();
-        let m = store.get_by_task_attempt("t", "a").unwrap().expect("object survives migration");
-        assert_eq!(store.read_by_object(&m.object_id, &Principal::owner()).unwrap().1, b"legacy-bytes");
+        store.get_by_task_attempt("t", "a").unwrap().expect("object survives migration");
         let refs: Vec<Reference> = {
             let inner = store.inner.lock().unwrap();
             match &*inner {
@@ -1721,6 +1478,7 @@ mod tests {
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].retention_kind, "ttl_seconds");
         assert!(refs[0].expires_at_ms.unwrap() > legacy_ms);
+        assert_eq!(read(&store, &refs[0].ref_id, &principal("delegator", "alice")).unwrap(), b"legacy-bytes");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1733,7 +1491,7 @@ mod tests {
         let r = store.create_reference(&m.object_id, "delegator", "alice", "owner").unwrap();
         assert_eq!(r.expires_at_ms, Some(T0 + 86_400_000));
         at(&now, T0 + 86_400_000);
-        assert!(store.read_by_reference(&r.ref_id, &principal("delegator", "alice")).unwrap_err().starts_with("expired"));
+        assert!(read(&store, &r.ref_id, &principal("delegator", "alice")).unwrap_err().starts_with("expired"));
         // Transient mode never silently persists: no deadline, no files.
         let tdir = tmp("ret-default-transient");
         let tstore = OutputStore::open_with(&tdir, Mode::Transient, 1 << 20).unwrap();
@@ -1751,7 +1509,7 @@ mod tests {
         let dir = tmp("pages");
         let store = OutputStore::open_with(&dir, Mode::Persistent, 1 << 20).unwrap();
         let body = "aé€😀b".repeat(10);
-        let m = store.publish_typed("t", "a", "boss", body.as_bytes(), false, "text/plain; charset=utf-8", None).unwrap();
+        let m = store.publish("t", "a", "boss", body.as_bytes(), false).unwrap();
         let r = store.create_reference(&m.object_id, "task", "parent9", "owner").unwrap();
         let who = principal("task", "parent9");
         let (rr, meta) = store.inspect(&r.ref_id, &who).unwrap();
@@ -1779,10 +1537,8 @@ mod tests {
         let who = principal("delegator", "alice");
         assert!(store.read_page(&r.ref_id, &who, 0, 0).unwrap_err().starts_with("invalid_request"));
         assert!(store.read_page(&r.ref_id, &who, m.byte_len + 1, 10).unwrap_err().starts_with("invalid_request"));
-        let before = store.range_bytes_read();
         let page = store.read_page(&r.ref_id, &who, 100, 16).unwrap();
         assert_eq!(page.bytes.len(), 16);
-        assert_eq!(store.range_bytes_read() - before, 16);
         let big = store.read_page(&r.ref_id, &who, 0, usize::MAX).unwrap();
         assert_eq!(big.limit, MAX_PAGE); assert_eq!(big.bytes.len(), 10_000);
         let _ = fs::remove_dir_all(dir);
@@ -1790,7 +1546,7 @@ mod tests {
     #[test]
     fn expiry_and_revocation_deny_next_page_and_newer_attempt_keeps_old_version() {
         let dir = tmp("expiry");
-        let store = OutputStore::open_with(&dir, Mode::Persistent, 1 << 20).unwrap();
+        let (store, now) = clocked(&dir, 1 << 20);
         let m1 = store.publish("t", "a1", "boss", b"old-version-bytes", false).unwrap();
         let r1 = store.create_reference(&m1.object_id, "task", "reader", "owner").unwrap();
         let who = principal("task", "reader");
@@ -1799,14 +1555,11 @@ mod tests {
         assert_ne!(m1.object_id, m2.object_id);
         let p2 = store.read_page(&r1.ref_id, &who, 3, 100).unwrap();
         assert_eq!(p2.meta.object_id, m1.object_id); assert_eq!(p2.bytes, b"-version-bytes");
-        store.set_object_expiry(&m1.object_id, Some("2000-01-01T00:00:00Z")).unwrap();
+        store.revoke_references_for_scope("task", "reader").unwrap();
+        assert!(store.read_page(&r1.ref_id, &who, 3, 10).unwrap_err().starts_with("forbidden"));
+        at(&now, T0 + 86_400_000);
         assert!(store.read_page(&r1.ref_id, &who, 3, 10).unwrap_err().starts_with("expired"));
         assert!(store.inspect(&r1.ref_id, &who).unwrap_err().starts_with("expired"));
-        store.set_object_expiry(&m1.object_id, None).unwrap();
-        // clearing expiry does not resurrect a ref whose deadline also cleared? ttl refs cleared too, so readable again; revocation then denies forbidden
-        assert!(store.read_page(&r1.ref_id, &who, 0, 3).is_ok());
-        store.revoke_reference(&r1.ref_id).unwrap();
-        assert!(store.read_page(&r1.ref_id, &who, 3, 10).unwrap_err().starts_with("forbidden"));
         assert!(store.inspect(&r1.ref_id, &principal("task", "other")).is_err());
         let _ = fs::remove_dir_all(dir);
     }
@@ -1836,9 +1589,8 @@ mod tests {
         let ambiguous = store.create_consumer_reference(&m.object_id, "ambiguous").unwrap();
         let owner = store.create_reference_for(&m.object_id, "worker", "owner-grant", Retention::TaskLifetime, &Principal::owner()).unwrap();
         store.reconcile_consumer_references(|id| Ok(["queued", "transferred", "ambiguous"].contains(&id))).unwrap();
-        let refs = store.references_for_object(&m.object_id).unwrap();
         for (r, revoked) in [(&orphan, true), (&queued, false), (&transferred, false), (&ambiguous, false), (&owner, false)] {
-            assert_eq!(refs.iter().find(|v| v.ref_id == r.ref_id).unwrap().revoked, revoked);
+            assert_eq!(store.inspect(&r.ref_id, &Principal::owner()).is_err(), revoked);
         }
         drop(store);
         let _ = fs::remove_dir_all(dir);

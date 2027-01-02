@@ -2,7 +2,6 @@ use rusqlite::params;
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -11,7 +10,7 @@ fn error(code: &str, message: &str) -> (u16, Value) {
     (400, json!({"error":code,"message":message}))
 }
 
-/// The registry role a participant works under, as `_team_role_for` in src/server.py resolves it.
+/// The registry role a participant works under.
 /// `None` means the registry holds no instructions for this role (`roleUnresolved`).
 pub(crate) fn role_for<'a>(
     agent: &'a Value,
@@ -188,21 +187,8 @@ fn persist(
     roster: &mut Vec<Value>,
     limits: &Value,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    std::fs::create_dir_all(state)?;
-    let path = state.join("teams.sqlite3");
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)?;
-    if !file.metadata()?.is_file() {
-        return Err("invalid database".into());
-    }
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    let mut db = crate::team_db::open_write(&path)?;
-    let tx = db.transaction()?;
+    let mut db = crate::team_db::open_write(crate::team_db::create_private(state)?)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(include_str!("team_schema.sql"))?;
     // Preparing these projections rejects legacy schemas before any records are written.
     tx.prepare("SELECT window_started FROM runs LIMIT 0")?;

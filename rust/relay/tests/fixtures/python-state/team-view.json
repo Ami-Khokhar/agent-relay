@@ -1,0 +1,420 @@
+{
+ "approved": true,
+ "artifacts": [
+  {
+   "actor": "lead",
+   "created": 1798835297.3968909,
+   "id": "2875d75557bc423bb29802da86ff9e36",
+   "kind": "review",
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "title": "Review proof",
+   "uri": "https://local.invalid/review"
+  }
+ ],
+ "assignments": [
+  {
+   "dependencies": [],
+   "dependency_revisions": {},
+   "id": "29206cf0e6b24a29bb118c4168bbb7cd",
+   "participant_id": "codex",
+   "purpose": "implementation",
+   "revision": 1,
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "text": "Build the page",
+   "updated": 1798835297.389502
+  },
+  {
+   "dependencies": [
+    "29206cf0e6b24a29bb118c4168bbb7cd"
+   ],
+   "dependency_revisions": {
+    "29206cf0e6b24a29bb118c4168bbb7cd": 1
+   },
+   "id": "6d981451ff204731b1fcec6da125de0b",
+   "participant_id": "scribe",
+   "purpose": "implementation",
+   "revision": 1,
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "text": "Describe the page",
+   "updated": 1798835297.390125
+  }
+ ],
+ "attempts": [
+  {
+   "assignment_id": "29206cf0e6b24a29bb118c4168bbb7cd",
+   "assignment_revision": 1,
+   "communication": "poll",
+   "created": 1798835297.3916101,
+   "degraded": false,
+   "id": "c9683edf32a34684a06c33abec1bc878",
+   "prompt": "prompt done",
+   "purpose": "implementation",
+   "request_id": "completed-request",
+   "result": {
+    "checkpoint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "output": "done"
+   },
+   "roleUnresolved": false,
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "status": "completed",
+   "task_id": "seed-child",
+   "updated": 1798835297.3925529
+  },
+  {
+   "assignment_id": "6d981451ff204731b1fcec6da125de0b",
+   "assignment_revision": 1,
+   "communication": "poll",
+   "created": 1798835297.393149,
+   "degraded": false,
+   "id": "54eee89b9ed1413e9ed8eb467754a8dd",
+   "prompt": "prompt interrupted",
+   "purpose": "implementation",
+   "request_id": "interrupted-request",
+   "result": {
+    "reason": "relay_restarted"
+   },
+   "roleUnresolved": false,
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "status": "interrupted",
+   "task_id": "seed-running",
+   "updated": 1798835297.3941581
+  }
+ ],
+ "closed": false,
+ "created": 1798835297.3886771,
+ "events": [
+  {
+   "actor": "lead",
+   "assignment_id": null,
+   "body": "Ship the review page",
+   "created": 1798835297.3889139,
+   "id": "08e694dc1f2141ee879f0deeaa9d180e",
+   "kind": "created",
+   "recipient": null,
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "seq": 1,
+   "thread_id": null
+  },
+  {
+   "actor": "lead",
+   "assignment_id": "29206cf0e6b24a29bb118c4168bbb7cd",
+   "body": "{\"text\": \"Build the page\", \"purpose\": \"implementation\", \"revision\": 1, \"dependencies\": []}",
+   "created": 1798835297.389629,
+   "id": "66e0b95e55dc4d8bb8e9cbf667ac09df",
+   "kind": "assignment",
+   "recipient": "codex",
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "seq": 2,
+   "thread_id": null
+  },
+  {
+   "actor": "lead",
+   "assignment_id": "6d981451ff204731b1fcec6da125de0b",
+   "body": "{\"text\": \"Describe the page\", \"purpose\": \"implementation\", \"revision\": 1, \"dependencies\": [\"29206cf0e6b24a29bb118c4168bbb7cd\"]}",
+   "created": 1798835297.390249,
+   "id": "6979834c9c1c4bb1af8fdf85b80598a7",
+   "kind": "assignment",
+   "recipient": "scribe",
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "seq": 3,
+   "thread_id": null
+  },
+  {
+   "actor": "lead",
+   "assignment_id": null,
+   "body": "{\"phase\": \"specification\", \"spec\": \"Approved specification\", \"approved\": true}",
+   "created": 1798835297.390769,
+   "id": "64180149e7fc4e9b841738f661848253",
+   "kind": "phase",
+   "recipient": null,
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "seq": 4,
+   "thread_id": null
+  },
+  {
+   "actor": "lead",
+   "assignment_id": null,
+   "body": "{\"phase\": \"build\", \"spec\": null, \"approved\": false}",
+   "created": 1798835297.391156,
+   "id": "efe293df9bb0477b9e69cd23fc3f8d2c",
+   "kind": "phase",
+   "recipient": null,
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "seq": 5,
+   "thread_id": null
+  },
+  {
+   "actor": "relay",
+   "assignment_id": null,
+   "body": "{\"attemptId\": \"c9683edf32a34684a06c33abec1bc878\", \"assignmentId\": \"29206cf0e6b24a29bb118c4168bbb7cd\", \"requestId\": \"completed-request\", \"status\": \"preparing\", \"taskId\": null}",
+   "created": 1798835297.391744,
+   "id": "95575d69105440f9a78f44a1945b3991",
+   "kind": "attempt",
+   "recipient": null,
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "seq": 6,
+   "thread_id": null
+  },
+  {
+   "actor": "relay",
+   "assignment_id": null,
+   "body": "{\"attemptId\": \"c9683edf32a34684a06c33abec1bc878\", \"assignmentId\": \"29206cf0e6b24a29bb118c4168bbb7cd\", \"requestId\": \"completed-request\", \"status\": \"running\", \"taskId\": \"seed-child\"}",
+   "created": 1798835297.392168,
+   "id": "09068412529049de9e9e76edbb97b97e",
+   "kind": "attempt",
+   "recipient": null,
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "seq": 7,
+   "thread_id": null
+  },
+  {
+   "actor": "relay",
+   "assignment_id": null,
+   "body": "{\"attemptId\": \"c9683edf32a34684a06c33abec1bc878\", \"assignmentId\": \"29206cf0e6b24a29bb118c4168bbb7cd\", \"requestId\": \"completed-request\", \"status\": \"completed\", \"taskId\": \"seed-child\"}",
+   "created": 1798835297.3926342,
+   "id": "05a5df6cdb15423a86d5f60dfde5ea5d",
+   "kind": "attempt",
+   "recipient": null,
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "seq": 8,
+   "thread_id": null
+  },
+  {
+   "actor": "relay",
+   "assignment_id": null,
+   "body": "{\"attemptId\": \"54eee89b9ed1413e9ed8eb467754a8dd\", \"assignmentId\": \"6d981451ff204731b1fcec6da125de0b\", \"requestId\": \"interrupted-request\", \"status\": \"preparing\", \"taskId\": null}",
+   "created": 1798835297.393301,
+   "id": "3bd3c5c2dc61420ea234977f94dd4e8c",
+   "kind": "attempt",
+   "recipient": null,
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "seq": 9,
+   "thread_id": null
+  },
+  {
+   "actor": "relay",
+   "assignment_id": null,
+   "body": "{\"attemptId\": \"54eee89b9ed1413e9ed8eb467754a8dd\", \"assignmentId\": \"6d981451ff204731b1fcec6da125de0b\", \"requestId\": \"interrupted-request\", \"status\": \"running\", \"taskId\": \"seed-running\"}",
+   "created": 1798835297.39379,
+   "id": "dee4eaba28f643ffbcd55910cfba9040",
+   "kind": "attempt",
+   "recipient": null,
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "seq": 10,
+   "thread_id": null
+  },
+  {
+   "actor": "relay",
+   "assignment_id": null,
+   "body": "{\"attemptId\": \"54eee89b9ed1413e9ed8eb467754a8dd\", \"assignmentId\": \"6d981451ff204731b1fcec6da125de0b\", \"requestId\": \"interrupted-request\", \"status\": \"interrupted\", \"taskId\": \"seed-running\"}",
+   "created": 1798835297.3942232,
+   "id": "567c1a28bac247a89dea2720003210c6",
+   "kind": "attempt",
+   "recipient": null,
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "seq": 11,
+   "thread_id": null
+  },
+  {
+   "actor": "lead",
+   "assignment_id": null,
+   "body": "Message one",
+   "created": 1798835297.394625,
+   "id": "54c015fe840449e684d79822113f456c",
+   "kind": "message",
+   "recipient": "codex",
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "seq": 12,
+   "thread_id": "54c015fe840449e684d79822113f456c"
+  },
+  {
+   "actor": "codex",
+   "assignment_id": null,
+   "body": "Message two",
+   "created": 1798835297.3951428,
+   "id": "666481db170e46c999d3b8c51b8958fa",
+   "kind": "message",
+   "recipient": "lead",
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "seq": 13,
+   "thread_id": "54c015fe840449e684d79822113f456c"
+  },
+  {
+   "actor": "lead",
+   "assignment_id": null,
+   "body": "Message three",
+   "created": 1798835297.395617,
+   "id": "8b306d281531447ba14e8c2aee082b3b",
+   "kind": "message",
+   "recipient": "codex",
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "seq": 14,
+   "thread_id": "54c015fe840449e684d79822113f456c"
+  },
+  {
+   "actor": "lead",
+   "assignment_id": null,
+   "body": "{\"summary\": \"Keep the evidence\", \"rationale\": \"Reviewed decision\", \"action\": \"proceed\", \"needs_lead\": false}",
+   "created": 1798835297.396062,
+   "id": "c39515bdfec44a4fb747dd77ea25dfb2",
+   "kind": "conclusion",
+   "recipient": null,
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "seq": 15,
+   "thread_id": "54c015fe840449e684d79822113f456c"
+  },
+  {
+   "actor": "lead",
+   "assignment_id": null,
+   "body": "Which colour does the page use?",
+   "created": 1798835297.396457,
+   "id": "57e10cb2477e4c42afe3b8db1603d525",
+   "kind": "user_question",
+   "recipient": null,
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "seq": 16,
+   "thread_id": null
+  },
+  {
+   "actor": "lead",
+   "assignment_id": null,
+   "body": "{\"id\": \"2875d75557bc423bb29802da86ff9e36\", \"run_id\": \"5594daaffd0e4b3e9ed4dcb516947614\", \"actor\": \"lead\", \"kind\": \"review\", \"title\": \"Review proof\", \"uri\": \"https://local.invalid/review\", \"created\": 1798835297.3968909}",
+   "created": 1798835297.396992,
+   "id": "1307093b3c9241eeb2e27e67df6ddc4c",
+   "kind": "artifact",
+   "recipient": null,
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "seq": 17,
+   "thread_id": null
+  }
+ ],
+ "id": "5594daaffd0e4b3e9ed4dcb516947614",
+ "inbox": {
+  "codex": [
+   {
+    "acknowledged": null,
+    "actor": "lead",
+    "assignment_id": "29206cf0e6b24a29bb118c4168bbb7cd",
+    "body": "{\"text\": \"Build the page\", \"purpose\": \"implementation\", \"revision\": 1, \"dependencies\": []}",
+    "created": 1798835297.389629,
+    "id": "66e0b95e55dc4d8bb8e9cbf667ac09df",
+    "kind": "assignment",
+    "recipient": "codex",
+    "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+    "seq": 2,
+    "thread_id": null
+   },
+   {
+    "acknowledged": null,
+    "actor": "lead",
+    "assignment_id": null,
+    "body": "Message one",
+    "created": 1798835297.394625,
+    "id": "54c015fe840449e684d79822113f456c",
+    "kind": "message",
+    "recipient": "codex",
+    "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+    "seq": 12,
+    "thread_id": "54c015fe840449e684d79822113f456c"
+   },
+   {
+    "acknowledged": null,
+    "actor": "lead",
+    "assignment_id": null,
+    "body": "Message three",
+    "created": 1798835297.395617,
+    "id": "8b306d281531447ba14e8c2aee082b3b",
+    "kind": "message",
+    "recipient": "codex",
+    "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+    "seq": 14,
+    "thread_id": "54c015fe840449e684d79822113f456c"
+   }
+  ],
+  "lead": [
+   {
+    "acknowledged": null,
+    "actor": "codex",
+    "assignment_id": null,
+    "body": "Message two",
+    "created": 1798835297.3951428,
+    "id": "666481db170e46c999d3b8c51b8958fa",
+    "kind": "message",
+    "recipient": "lead",
+    "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+    "seq": 13,
+    "thread_id": "54c015fe840449e684d79822113f456c"
+   }
+  ],
+  "scribe": [
+   {
+    "acknowledged": null,
+    "actor": "lead",
+    "assignment_id": "6d981451ff204731b1fcec6da125de0b",
+    "body": "{\"text\": \"Describe the page\", \"purpose\": \"implementation\", \"revision\": 1, \"dependencies\": [\"29206cf0e6b24a29bb118c4168bbb7cd\"]}",
+    "created": 1798835297.390249,
+    "id": "6979834c9c1c4bb1af8fdf85b80598a7",
+    "kind": "assignment",
+    "recipient": "scribe",
+    "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+    "seq": 3,
+    "thread_id": null
+   }
+  ]
+ },
+ "lead": "lead",
+ "limits": {
+  "auto_resume": true,
+  "max_concurrency": 4,
+  "max_elapsed_seconds": 3600,
+  "max_messages": 100
+ },
+ "objective": "Ship the review page",
+ "participants": [
+  {
+   "agentId": "count",
+   "harness": "command",
+   "id": "codex",
+   "model": "test-model",
+   "role": "worker",
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614"
+  },
+  {
+   "agentId": null,
+   "harness": null,
+   "id": "lead",
+   "model": null,
+   "role": "lead",
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614"
+  },
+  {
+   "agentId": "count",
+   "harness": null,
+   "id": "scribe",
+   "model": null,
+   "role": "worker",
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614"
+  }
+ ],
+ "phase": "build",
+ "provenance": [],
+ "questions": [
+  {
+   "actor": "lead",
+   "assignment_id": null,
+   "body": "Which colour does the page use?",
+   "created": 1798835297.396457,
+   "id": "57e10cb2477e4c42afe3b8db1603d525",
+   "kind": "user_question",
+   "pending": true,
+   "recipient": null,
+   "run_id": "5594daaffd0e4b3e9ed4dcb516947614",
+   "seq": 16,
+   "thread_id": null
+  }
+ ],
+ "spec": "Approved specification",
+ "summary": null,
+ "updated": 1798835297.396992,
+ "window_started": 1798835297.3886771
+}

@@ -15,7 +15,7 @@ pub struct Store {
 }
 impl Store {
     pub fn open(dir: &Path) -> Result<Self, String> {
-        let path = dir.join("remote-tasks.sqlite3");
+        let path = dir.join(crate::stores::REMOTE_TASKS);
         std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&path).map_err(|e| e.to_string())?;
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(|e| e.to_string())?;
         let sql: String = db.query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='submissions'", [], |r| r.get(0)).optional().map_err(|e| e.to_string())?.unwrap_or_default();
@@ -156,10 +156,17 @@ pub fn accept_peer_task(engine: &std::sync::Arc<crate::engine::Engine>, peer: &V
     (status, task)
 }
 
+pub fn shown_to(peer: &Value, (status, mut task): (u16, Value)) -> (u16, Value) {
+    if let Some(fields) = task.as_object_mut() {
+        fields.retain(|key, value| key != "projectId" || value.as_str().is_some_and(|project| crate::peers::Store::lists(peer, project)));
+    }
+    (status, task)
+}
+
 fn recorded_events(task_id: &str) -> Vec<Value> {
     let events = crate::events::store().and_then(|guard| guard.as_ref().map_or(Ok(vec![]), |s| s.for_task(task_id)));
     events.unwrap_or_else(|e| {
-        eprintln!("relay: events of task {task_id} not read: {e}");
+        log!("events of task {task_id} not read: {e}");
         vec![]
     })
 }

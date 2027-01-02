@@ -12,12 +12,11 @@ import tempfile
 import time
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 # Imported as modules so that running this file does not run their tests again.
-import native_update  # noqa: E402
-import release_rehearsal  # noqa: E402
-import release_updates  # noqa: E402
-from doorway_dispatch import BINARY  # noqa: E402
+import native_update
+import release_rehearsal
+import release_updates
+from helper import BINARY, Relay
 
 T0 = release_updates.T0
 
@@ -99,20 +98,10 @@ class UpdateFlow(unittest.TestCase):
     def test_a_pending_release_changes_no_mcp_pipe_or_json_output(self):
         fx = self.feed_fixture()
         (fx.feed / 'releases.json').write_text('[]')
-        registry = fx.root / 'agents.json'
-        registry.write_text(json.dumps({'agents': [{'id': 'echo', 'type': 'command', 'command': '/bin/echo'}]}))
-        port = native_update.free_port()
-        env = fx.env(AGENT_RELAY_TOKEN='fixture-owner-token', AGENT_RELAY_PORT=str(port),
-                     AGENT_RELAY_URL=f'http://127.0.0.1:{port}', AGENT_RELAY_AGENTS_FILE=str(registry),
-                     AGENT_RELAY_STATE_DIR=str(fx.root / 'service-state'))
-        daemon = subprocess.Popen([str(BINARY), 'serve'], env=env,
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-        def stop():
-            daemon.terminate()
-            daemon.wait(timeout=10)
-
-        self.addCleanup(stop)
+        relay = Relay({'id': 'echo', 'type': 'command', 'command': '/bin/echo'}, folder=fx.root,
+                      token='fixture-owner-token', env=fx.env())
+        self.addCleanup(relay.stop)
+        env = {**relay.env, 'AGENT_RELAY_URL': relay.base}
         requests = ''.join(json.dumps({'jsonrpc': '2.0', 'id': i, 'method': method, 'params': params}) + '\n'
                            for i, (method, params) in enumerate([
                                ('initialize', {'protocolVersion': '2025-06-18', 'capabilities': {}}),
@@ -135,11 +124,6 @@ class UpdateFlow(unittest.TestCase):
                     'status --json': piped('status', '--json'),
                     'status --json at a terminal': (stdout, terminal)}
 
-        deadline = time.monotonic() + 10
-        while subprocess.run([str(BINARY), 'sessions', 'list'], env=env,
-                             capture_output=True, timeout=30).returncode:
-            self.assertLess(time.monotonic(), deadline, 'relay did not start')
-            time.sleep(0.05)
         without = outputs()
         self.assertEqual(len(without['mcp'][0].splitlines()), 3)
 
@@ -161,7 +145,7 @@ class UpdateFlow(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name).resolve()
-        current = native_update.DEFAULT_BINARY.read_bytes()
+        current = BINARY.read_bytes()
         fixture = native_update.NativeFixture(self, root, current, current + b'\n# update flow candidate\n')
         self.addCleanup(fixture.cleanup)
         gate = root / 'gate.py'

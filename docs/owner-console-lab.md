@@ -3,8 +3,7 @@
 > **Synthetic loopback lab only.** Use fresh private directories and toy workspaces.
 > The lab uses `lab.sqlite3` and local `lab-profiles.json`. It refuses previous
 > pilot and broker state. Do not copy or rename existing databases or credentials.
-> This experiment has no Jev screening or native worker isolation. For the current
-> broker and its security controls see [Funnel Doorway](funnel-doorway.md).
+> This experiment has no worker isolation.
 
 This is a separately started, loopback-only review lab, not a shipped service.
 Do not run it against office data or personal data during the review. It
@@ -17,7 +16,7 @@ starting the console, and keep the profiles/workers fictional and isolated.
 In a private terminal:
 
 ```sh
-python3 -m src.owner_console \
+agent-relay console \
   --inbox-state /path/to/disposable-inbox \
   --local-state /path/to/disposable-runner \
   --team-db /path/to/disposable-team-state/teams.sqlite3
@@ -59,6 +58,6 @@ Hosted authentication, stable runner pairing/fencing, hosted revocation semantic
 not lab claims. No sending, rerunning, export, team mutations, or provider
 credit use is implemented by the console.
 
-The authenticated summary and Team Board show IDs for unanswered questions explicitly routed to the user by a team lead. With `--show-conversation-text`, they also show up to 2,000 characters of each question. Ask the lead about a question and answer through the existing team workflow; the console does not answer or approve it.
+The authenticated summary and Team Board show the ID of each question that waits for the owner, from a team, a worker or a chat ([D156](decisions.md)). With `--show-conversation-text`, they also show the question. Read it with `agent-relay status` and answer it with `agent-relay answer ID "your answer"`. The console does not answer or approve it.
 
 `GET /api/console/v1/trace/{runId}` returns one run's assignment metadata and up to 200 team events in sequence order. Each event keeps `id`, `seq`, `kind`, `actor`, `recipient`, `threadId`, `assignmentId`, `createdAt` and `source: team`. Assignment text, message bodies and worker output stay out of this read. Runtime journal events (`task.*` on `/v1/events`) are a separate contract and are not projected here. Run Trace loads that read, searches tasks and events, lists Activity, and opens the selected event's timestamp, actor, source and linked IDs. Arrow keys step through events. Latest returns to the newest event. Inspecting an earlier event hides later events. Live reconnect, decision resolution and message export remain later work.

@@ -114,7 +114,7 @@ pub fn request(base: &str, method: &str, path: &str, body: Option<&str>, timeout
     let address = base.trim_start_matches("http://").trim_end_matches('/');
     // The CLI's own timeout must cover connecting too, or an unreachable
     // non-loopback host hangs on the OS connect timeout. Try every resolved
-    // address, as the Python client does, so localhost may be ::1 or 127.0.0.1.
+    // address, so localhost may be ::1 or 127.0.0.1.
     let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "no address");
     let mut connected = None;
     for socket in address.to_socket_addrs()? {

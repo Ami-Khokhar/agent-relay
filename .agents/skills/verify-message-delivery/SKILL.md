@@ -1,6 +1,6 @@
 ---
 name: verify-message-delivery
-description: Check that an addressed relay message cannot be silently lost when changing artifact_store.py comment claims and leases, or teams.py deliveries and acknowledgements. Use when editing inbox, claim, lease, redelivery, delivery or acknowledge code.
+description: Check that an addressed relay message cannot be silently lost when changing the claims and leases of artifact comments, or the deliveries and acknowledgements of teams. Use when editing inbox, claim, lease, redelivery, delivery or acknowledge code.
 ---
 
 # Verify addressed messages are never lost
@@ -43,16 +43,18 @@ SHA-256 checksums are pinned in `scripts/install-tools.sh`, which downloads them
 ## What the model is
 
 `model/MessageDelivery.tla` has one record per addressed copy: the pair
-`<<message, handle>>` is one `to` entry in `artifact_store.py` and one
-`deliveries(event_id, recipient)` row in `teams.py`.
+`<<message, handle>>` is one `to` entry of an artifact comment, or one
+`deliveries(event_id, recipient)` row of a team. `artifactd` keeps the comments in
+`rust/src/store.rs`. The relay claims them for the unified inbox in
+`rust/relay/src/artifact_delivery.rs`, and keeps the team rows itself.
 
 | Model | Code it stands for |
 |---|---|
-| `Init` with `RecordDelivery` | `TeamStore._event` inserts the `deliveries` row with the event (`src/teams.py:178-185`). Without the row the event exists but no inbox join returns it: `missing`. |
-| `Read(h)` | `artifact_store.inbox` claims a pending comment with `until = now + seconds` (`src/artifact_store.py:688-750`); `TeamStore.list_inbox` returns unacknowledged delivery rows (`src/teams.py:851-861`). The unified inbox claims either kind with `claim_delivery` (`src/artifact_store.py:897-912`, `src/teams.py:888-899`), which treats an expired lease as free. |
-| `Ack(h)` | `finish_delivery` with `ack`, which needs a live claim and its receipt (`src/artifact_store.py:915-941`, `src/teams.py:901-918`). `TeamStore.acknowledge_delivery` (`src/teams.py:863-871`) needs no claim. The model leaves that out: an ack only ends an obligation, so it cannot break `NoLost`. |
-| `Advance` with `Expiry` | `claim_live` and the prune loop in `inbox` (`src/artifact_store.py:560-564, 719-721`), and the live-claim filter in `with_delivery` (`567-596`). An expired claim is treated as dead, so the next read redelivers. |
-| `Finish(m)` | `set_status(..., "resolved")` (`src/artifact_store.py:641-657`). A resolved comment owes no delivery. `close_run` (`src/teams.py:816-828`) is not a `Finish`: the delivery rows stay, and `list_inbox` and `acknowledge_delivery` still serve them. The behaviors without a `Finish`, which TLC also checks, cover closed runs. |
+| `Init` with `RecordDelivery` | The event and its `deliveries` row are written in one transaction, in `team_messages.rs`, `team_assign.rs`, `team_board.rs` and, for a notice of the relay, `team_recovery.rs`. Without the row the event exists but no inbox join returns it: `missing`. |
+| `Read(h)` | `inbox` in `store.rs` claims a pending comment with `until = moment + seconds`. The team inbox in `team_messages.rs` returns rows that are not acknowledged. The unified inbox claims comments with `claim` in `artifact_delivery.rs` and team rows with `claim_at` in `delivery.rs`. Each treats an expired lease as free. If a batch fails, `release_leases_that_outlive_the_rollback` releases the comments it took, which only makes them `pending` sooner. |
+| `Ack(h)` | `finish` in `artifact_delivery.rs` and in `delivery.rs`, which need a live claim and its receipt. `acknowledge` in `team_messages.rs` needs no claim. The model leaves that out: an ack only ends an obligation, so it cannot break `NoLost`. |
+| `Advance` with `Expiry` | `claim_live` and the `retain` in `inbox` of `store.rs`, `live` in `artifact_delivery.rs`, and `lease_until` in the `UPDATE` of `claim_at`. An expired claim is treated as dead, so the next read redelivers. |
+| `Finish(m)` | `set_status` with `resolved` in `store.rs`. A resolved comment owes no delivery. Closing a team is not a `Finish`: the delivery rows stay, and the inbox still serves them. The behaviors without a `Finish`, which TLC also checks, cover closed teams. |
 
 `NoLost` fails in exactly two ways: a copy is `missing` (no delivery record), or it
 is `claimed` past its `until` while still blocking a read (a stale lease that never
@@ -60,26 +62,22 @@ expires).
 
 ## Coverage record
 
-Last confirmed against `origin/main` at commit
-`933cd0d56bdc6864860da56100c4f1de4a722916` (short `933cd0d`, 2026-12-26).
+Last confirmed on 2 January 2027. This shows what changed since then:
 
 ```sh
-git diff 933cd0d56bdc6864860da56100c4f1de4a722916 -- src/artifact_store.py src/teams.py
+git log -p --since='2027-01-02 12:00 +0530' -- rust/src/store.rs rust/relay/src/{artifact_delivery,delivery,team_messages}.rs
 ```
 
 Covered functions:
 
-- `src/artifact_store.py`: `lease_seconds` and `heartbeat` (466-482), `claim_live`
-  (560-564), `with_delivery` (567-596), `reply` (614-638), `set_status` (641-657),
-  `release` (660-673), `inbox` (688-750), `claim_delivery` (897-912),
-  `finish_delivery` (915-941).
-- `src/teams.py`: `_event` (178-185), `post_message` (755-783), `list_inbox`
-  (851-861), `acknowledge_delivery` (863-871), `claim_delivery` (888-899),
-  `finish_delivery` (901-918), `conclude` (785-797), `close_run` (816-828).
+- `rust/src/store.rs`: `lease_seconds`, `heartbeat`, `claim_live`, `delivery_view`, `reply`, `set_status`, `release`, `inbox`
+- `rust/relay/src/artifact_delivery.rs`: `live`, `items`, `claim`, `finish`
+- `rust/relay/src/delivery.rs`: `team_items`, `claim_at`, `finish`, `claim_items_in_tx`, `release_leases_that_outlive_the_rollback`
+- `rust/relay/src/team_messages.rs`: `acknowledge`, `route_as`
 
-If the diff is empty, the model still describes the code. If it is not, read each
-changed function against the table above. Move the sync commit forward only after
-you confirm the model still describes the new code.
+`python3 scripts/verify.py fast` fails when a listed function is gone. If nothing changed since the
+date, the model still describes the code. If something did, read each changed function against the
+table above. Move the date forward only after you confirm that the model describes the new code.
 
 ## Tell a real bug from a modeling error
 
@@ -92,15 +90,15 @@ finding replays in the code; a modeling error does not.
 - **A step the code cannot take.** If the path needs a claim on a copy that has no
   `to` entry and no `deliveries` row, or an ack that the code never performs, the
   model is wrong. Fix the model, not `NoLost`.
-- **A step the code can take.** `Read` is a worker's `inbox`/`list_inbox`, `Advance`
-  is wall-clock time past a lease, `Ack` is `acknowledge_delivery`, `Finish` is
+- **A step the code can take.** `Read` is a worker that reads its inbox, `Advance`
+  is wall-clock time past a lease, `Ack` is `finish` or `acknowledge`, `Finish` is
   resolve/close. If the path uses only those, it is a real lost-message finding.
   Report the function and line in code terms. Do not weaken the property, and do not
   change product code unless the user asks.
 
 A pass covers the model in the scope below. It does not replace replaying the trace
-against a real inbox. `test_a_claim_is_leased_and_redelivered_after_it_expires` in
-`test/test_artifacts.py` covers lease expiry and redelivery for one handle and one
+against a real inbox. `claim_lease_expires_and_redelivers` in
+`rust/src/store.rs` covers lease expiry and redelivery for one handle and one
 lease. The model adds a second recipient and every order of read, ack, resolve and
 time inside the bound.
 

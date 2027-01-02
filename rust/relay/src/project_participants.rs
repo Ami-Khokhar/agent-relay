@@ -30,7 +30,7 @@ fn table_exists(db: &Connection, name: &str) -> bool {
     db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [name], |r| r.get(0)).unwrap_or(false)
 }
 fn open_read(state: &Path) -> Option<Connection> { crate::projects::open_database(state, false).ok().flatten() }
-fn open_write(state: &Path) -> Result<Connection, (u16, Value)> {
+pub(crate) fn open_write(state: &Path) -> Result<Connection, (u16, Value)> {
     let db = crate::projects::open_database(state, true)?.ok_or_else(|| err(500, "project_store_unavailable"))?;
     db.execute_batch(DDL).map_err(|_| err(500, "project_store_unavailable"))?;
     Ok(db)
@@ -179,7 +179,13 @@ fn member_project(state: &Path, token: &str, project_id: &str) -> (u16, Value) {
     let Some((scoped_project, _)) = token_scope(&db, token) else { return err(403, "forbidden"); };
     if scoped_project != project_id || !project_exists(state, project_id) { return err(403, "forbidden"); }
     let (code, body) = crate::projects::route("GET", &format!("/v1/projects/{project_id}"), &json!({}), true, state);
-    if code == 200 { (200, body) } else { err(403, "forbidden") }
+    if code == 200 { (200, json!({"project": without_folders(&body)})) } else { err(403, "forbidden") }
+}
+
+fn without_folders(body: &Value) -> Value {
+    let mut project = body["project"].clone();
+    if let Some(fields) = project.as_object_mut() { fields.remove("folders"); }
+    project
 }
 
 fn member_list(state: &Path, token: &str) -> (u16, Value) {
@@ -187,7 +193,7 @@ fn member_list(state: &Path, token: &str) -> (u16, Value) {
     let Some((project, participant_id)) = token_scope(&db, token) else { return err(403, "forbidden"); };
     let (code, body) = crate::projects::route("GET", &format!("/v1/projects/{project}"), &json!({}), true, state);
     if code != 200 { return err(403, "forbidden"); }
-    (200, json!({"projects":[body["project"]],"participantId":participant_id}))
+    (200, json!({"projects":[without_folders(&body)],"participantId":participant_id}))
 }
 
 fn member_inbox(state: &Path, token: &str, project_id: &str) -> (u16, Value) {

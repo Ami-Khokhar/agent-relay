@@ -119,7 +119,7 @@ pub(crate) fn read_task_output(
 }
 /// Sends a request that waits, once more at the relay's limit when it refuses the wait as too
 /// long. `wait` is left at the wait that was last sent.
-fn waiting(
+pub(crate) fn waiting(
     wait: &mut u64,
     send: impl Fn(u64) -> Result<Value, client::RequestError>,
 ) -> Result<Value, client::RequestError> {
@@ -159,9 +159,6 @@ fn result(v: Value, task_id: Option<String>) -> Value {
         }));
     }
     json!({"content":content,"structuredContent":v})
-}
-fn error(e: String) -> Value {
-    json!({"content":[{"type":"text","text":e}],"isError":true})
 }
 pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Value, (i32, String)> {
     let props = schema["inputSchema"]["properties"].as_object().unwrap();
@@ -387,7 +384,7 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
         _ => client::task_request(method, &path, None, 0),
     };
     match response {
-        Err(e) => Ok(error(e.to_string())),
+        Err(e) => Ok(e.tool_result()),
         Ok(mut v) => {
             if name == "delegate"
                 && wait > 0
@@ -479,7 +476,7 @@ mod tests {
     fn save_output_uses_exclusive_unique_temp_and_preserves_sibling() {
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("task-save-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("task-save-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let dest = dir.join("report.txt");
         let sibling = dir.join(".report.txt.tmp");
@@ -502,7 +499,7 @@ mod tests {
 
     #[test]
     fn save_output_cleans_temp_when_atomic_replace_fails() {
-        let dir = std::env::temp_dir().join(format!("task-save-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("task-save-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let dest = dir.join("blocked");
         std::fs::create_dir(&dest).unwrap();
@@ -536,79 +533,83 @@ pub struct TasksCli {
 enum TasksAction {
     /// Preview a task without launching it
     Preview {
-        #[arg(long)]
+        #[arg(long, help = "Who does the work: an ID from the registry")]
         agent: String,
-        #[arg(long)]
+        #[arg(long, help = "What to do, as text")]
         input: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Read what to do from this file")]
         input_file: Option<std::path::PathBuf>,
-        #[arg(long)]
+        #[arg(long, help = "Read what to do from standard input")]
         stdin: bool,
-        #[arg(long)]
+        #[arg(long, help = "Folder to work in, inside the agent's allowed folders")]
         cwd: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Let the agent read files but not change them")]
         read_only: bool,
-        #[arg(long)]
+        #[arg(long, help = "Print the answer as JSON on one line")]
         json: bool,
     },
     /// Submit a task; --wait-ms 0 returns immediate nonblocking status
     Submit {
-        #[arg(long)]
+        #[arg(long, help = "Who does the work: an ID from the registry")]
         agent: String,
-        #[arg(long)]
+        #[arg(long, help = "What to do, as text")]
         input: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Read what to do from this file")]
         input_file: Option<std::path::PathBuf>,
-        #[arg(long)]
+        #[arg(long, help = "Read what to do from standard input")]
         stdin: bool,
-        #[arg(long)]
+        #[arg(long, help = "Folder to work in, inside the agent's allowed folders")]
         cwd: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Let the agent read files but not change them")]
         read_only: bool,
-        #[arg(long)]
+        #[arg(long, help = "Group the task under this session")]
         session_id: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Your own ID for this request; sending it again returns the same task")]
         request_id: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Stop the task after this many milliseconds")]
         timeout_ms: Option<u64>,
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, help = "Wait up to this many milliseconds for the task to end; 0 answers at once")]
         wait_ms: u64,
-        #[arg(long)]
+        #[arg(long, help = "Also write the full output to this file")]
         save_output: Option<std::path::PathBuf>,
-        #[arg(long)]
+        #[arg(long, help = "Print the answer as JSON on one line")]
         json: bool,
     },
     /// Check task status; --wait-ms 0 returns immediate nonblocking status
     Status {
+        #[arg(help = "ID of the task")]
         task_id: String,
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, help = "Wait up to this many milliseconds for the task to end; 0 answers at once")]
         wait_ms: u64,
-        #[arg(long)]
+        #[arg(long, help = "Leave the output out of the answer")]
         no_output: bool,
-        #[arg(long)]
+        #[arg(long, help = "Also write the full output to this file")]
         save_output: Option<std::path::PathBuf>,
-        #[arg(long)]
+        #[arg(long, help = "Print the answer as JSON on one line")]
         json: bool,
     },
     /// Bounded wait for task completion and optional output save
     Wait {
+        #[arg(help = "ID of the task")]
         task_id: String,
-        #[arg(long, default_value_t = 30000)]
+        #[arg(long, default_value_t = 30000, help = "Wait up to this many milliseconds for the task to end; 0 answers at once")]
         wait_ms: u64,
-        #[arg(long)]
+        #[arg(long, help = "Leave the output out of the answer")]
         no_output: bool,
-        #[arg(long)]
+        #[arg(long, help = "Also write the full output to this file")]
         save_output: Option<std::path::PathBuf>,
-        #[arg(long)]
+        #[arg(long, help = "Print the answer as JSON on one line")]
         json: bool,
     },
     /// Save a completed task's full output to a file and report truncation
     SaveOutput {
+        #[arg(help = "ID of the task")]
         task_id: String,
+        #[arg(help = "File to write")]
         output_path: std::path::PathBuf,
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, help = "Wait up to this many milliseconds for the task to end; 0 answers at once")]
         wait_ms: u64,
-        #[arg(long)]
+        #[arg(long, help = "Print the answer as JSON on one line")]
         json: bool,
     },
 }

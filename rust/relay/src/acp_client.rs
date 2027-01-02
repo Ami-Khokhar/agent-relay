@@ -374,7 +374,7 @@ mod tests {
     impl TempDir {
         fn new(label: &str) -> Self {
             let n = NEXT_DIR.fetch_add(1, Ordering::SeqCst);
-            let path = std::env::temp_dir().join(format!("relay-acp-{}-{}-{label}", std::process::id(), n));
+            let path = crate::testing::temp_dir().join(format!("relay-acp-{}-{}-{label}", std::process::id(), n));
             fs::create_dir_all(&path).unwrap();
             Self(path)
         }

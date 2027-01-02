@@ -1,5 +1,4 @@
-//! `agent-relay mcp` starts the daemon on demand, under the conditions `_maybe_start_relay` in
-//! `src/mcp_server.py` does. No other command does.
+//! `agent-relay mcp` starts the daemon on demand when no service is installed. No other command does.
 use crate::client::env_first;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
@@ -11,8 +10,8 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 static MCP: AtomicBool = AtomicBool::new(false);
-// Two daemons are kept apart by the port: the second fails to bind and exits.
 static STARTING: Mutex<()> = Mutex::new(());
+const SERVICE_LIMIT: Duration = Duration::from_secs(15);
 
 pub fn enable() {
     MCP.store(true, Ordering::Relaxed);
@@ -22,7 +21,7 @@ fn wanted() -> bool {
     let switch = env_first(&["AGENT_RELAY_AUTOSTART", "A2A_RELAY_AUTOSTART"])
         .unwrap_or_default()
         .to_lowercase();
-    // A team participant also has a parent task, and Python starts the relay for it.
+    // A team participant also has a parent task, and the relay starts for it.
     let worker = std::env::var_os("AGENT_RELAY_WORKER_TOKEN").is_some()
         || (std::env::var_os("AGENT_RELAY_TEAM_TOKEN").is_none()
             && std::env::var_os("AGENT_RELAY_PARENT_TASK_ID").is_some());
@@ -35,9 +34,21 @@ fn healthy(base: &Url) -> bool {
     crate::client::health(base, Duration::from_millis(500)).is_some()
 }
 
-fn spawn(base: &Url, log_path: &Path) -> std::io::Result<Child> {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let state = log_path.parent().unwrap_or(&home);
+fn wait_for_service(base: &Url, service: &str) -> Result<bool, String> {
+    let deadline = Instant::now() + SERVICE_LIMIT;
+    while Instant::now() < deadline {
+        if healthy(base) {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(format!(
+        "the relay service {service} is installed, but nothing answers at {}; `agent-relay diagnose` shows the reason. No other relay was started, because it would keep a second history.",
+        base.origin().ascii_serialization()
+    ))
+}
+
+fn spawn(base: &Url, home: &Path, state: &Path, log_path: &Path) -> std::io::Result<Child> {
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -53,7 +64,7 @@ fn spawn(base: &Url, log_path: &Path) -> std::io::Result<Child> {
         // `serve` is the owner's command and refuses a participant's variables.
         .env_remove("AGENT_RELAY_TEAM_TOKEN")
         .env_remove("AGENT_RELAY_PARENT_TASK_ID")
-        .current_dir(&home)
+        .current_dir(home)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
@@ -106,6 +117,10 @@ pub fn maybe_start(base: &Url) -> Result<bool, String> {
     if !wanted() {
         return Ok(false);
     }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    if let Some(service) = crate::service_definition::defined_relay(&home) {
+        return wait_for_service(base, &service.label);
+    }
     let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
     if healthy(base) {
         return Ok(true);
@@ -113,9 +128,9 @@ pub fn maybe_start(base: &Url) -> Result<bool, String> {
     // Without a registry the daemon would only fail in its log.
     crate::service::load_registry()
         .map_err(|e| format!("the relay is not running and was not started: {e}"))?;
-    let log = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-        .join(".local/state/agent-relay-native/relay.log");
-    let Ok(mut child) = spawn(base, &log) else {
+    let state = crate::stores::folder()?;
+    let log = state.join(crate::service_definition::RELAY_LOG);
+    let Ok(mut child) = spawn(base, &home, &state, &log) else {
         return Ok(false);
     };
     let answered = answers(base, &mut child);

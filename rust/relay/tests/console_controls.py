@@ -6,12 +6,12 @@ from pathlib import Path
 import pty
 import re
 import select
-import socket
 import subprocess
 import tempfile
 import time
 import unittest
-from doorway_dispatch import BINARY, door
+
+from helper import BINARY, Doorway, doorway_tool, free_port
 
 
 class ConsoleControls(unittest.TestCase):
@@ -19,32 +19,18 @@ class ConsoleControls(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             inbox, local = root / 'inbox', root / 'local'
-            inbox.mkdir(mode=0o700)
-            local.mkdir(mode=0o700)
-            for state in (inbox, local):
-                with door.connect(state / 'lab.sqlite3'):
-                    pass
-                (state / 'lab.sqlite3').chmod(0o600)
-            path = inbox / 'inbox-profiles.json'
-            path.write_text('["safe","other"]')
-            path.chmod(0o600)
-            profiles = {'safe': {'agentId': 'echo', 'cwd': tmp, 'input': 'private'}}
-            with door.connect(local / 'lab.sqlite3') as db:
-                token = door.issue(db, 'local', ['safe'], profiles)
-                principal = door.authenticate(db, 'Bearer ' + token, int(time.time()))
-                job = door.dispatch_tool(db, principal, profiles, 'submit_job',
-                                         {'profile': 'safe', 'requestId': 'one'}, int(time.time()))['jobId']
-            with socket.socket() as sock:
-                sock.bind(('127.0.0.1', 0))
-                port = sock.getsockname()[1]
-            env = os.environ.copy()
-            for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID'):
-                env.pop(key, None)
+            cloud = Doorway(inbox, advertised=['safe', 'other'])
+            doorway = Doorway(local, {'safe': {'agentId': 'echo', 'cwd': tmp, 'input': 'private'}})
+            cloud.create_database()
+            cloud.run('init-runner-key')
+            job = doorway.add_job(doorway.add_key('key-add', 'local', 'safe')[1], 'safe', 'one')
+            port = free_port()
             command = [str(BINARY), 'console', '--inbox-state', str(inbox), '--local-state', str(local),
                        '--port', str(port), '--allow-key-management', '--allow-job-denial']
             master, slave = pty.openpty()
-            proc = subprocess.Popen(command, env=env, stdout=slave, stderr=slave)
+            proc = subprocess.Popen(command, stdout=slave, stderr=slave)
             os.close(slave)
+            connector = cloud.serve('serve-inbox')
             try:
                 output = b''
                 deadline = time.monotonic() + 5
@@ -81,35 +67,28 @@ class ConsoleControls(unittest.TestCase):
                 self.assertTrue(summary['capabilities']['keysWrite'])
                 self.assertTrue(summary['capabilities']['jobDeny'])
                 self.assertNotIn(created['key'], json.dumps(summary))
-                with door.connect(inbox / 'lab.sqlite3') as db:
-                    old = door.authenticate(db, 'Bearer ' + created['key'], int(time.time()))
+                accepted = {'profiles': ['safe']}
+                self.assertEqual(doorway_tool(connector, created['key'], 'list_profiles'), accepted)
                 self.assertEqual(request('/keys/replace', {'name': 'new', 'revision': '0' * 64, 'ttlSeconds': 300}, auth)[0], 409)
                 self.assertEqual(request('/keys/replace', {'name': 'new', 'revision': created['revision'], 'ttlSeconds': 299}, auth)[0], 400)
-                with door.connect(inbox / 'lab.sqlite3') as db:
-                    self.assertEqual(door.authenticate(db, 'Bearer ' + created['key'], int(time.time())), old)
-                with door.connect(inbox / 'lab.sqlite3') as db:
-                    db.execute("CREATE TRIGGER block_replace BEFORE INSERT ON keys WHEN NEW.name='new' BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+                self.assertEqual(doorway_tool(connector, created['key'], 'list_profiles'), accepted)
+                cloud.read("CREATE TRIGGER block_replace BEFORE INSERT ON keys WHEN NEW.name='new' BEGIN SELECT RAISE(ABORT, 'fixture'); END")
                 self.assertEqual(request('/keys/replace', {'name': 'new', 'revision': created['revision'], 'ttlSeconds': 300}, auth)[0], 503)
-                with door.connect(inbox / 'lab.sqlite3') as db:
-                    self.assertEqual(door.authenticate(db, 'Bearer ' + created['key'], int(time.time())), old)
-                    db.execute('DROP TRIGGER block_replace')
+                self.assertEqual(doorway_tool(connector, created['key'], 'list_profiles'), accepted)
+                cloud.read('DROP TRIGGER block_replace')
                 status, _, replaced = request('/keys/replace', {'name': 'new', 'revision': created['revision'], 'ttlSeconds': 300}, auth)
                 self.assertEqual(status, 200)
                 self.assertNotEqual(replaced['key'], created['key'])
-                with door.connect(inbox / 'lab.sqlite3') as db:
-                    with self.assertRaises(door.Refusal):
-                        door.authenticate(db, 'Bearer ' + created['key'], int(time.time()))
-                    door.authenticate(db, 'Bearer ' + replaced['key'], int(time.time()))
+                self.assertEqual(doorway_tool(connector, created['key'], 'list_profiles'), 401)
+                self.assertEqual(doorway_tool(connector, replaced['key'], 'list_profiles'), accepted)
                 self.assertEqual(request('/keys/revoke', {'name': 'new', 'revision': created['revision']}, auth)[0], 409)
                 self.assertEqual(request('/keys/revoke', {'name': 'new', 'revision': replaced['revision']}, auth)[0], 200)
-                with door.connect(inbox / 'lab.sqlite3') as db:
-                    with self.assertRaises(door.Refusal):
-                        door.authenticate(db, 'Bearer ' + replaced['key'], int(time.time()))
+                self.assertEqual(doorway_tool(connector, replaced['key'], 'list_profiles'), 401)
                 self.assertEqual(request('/jobs/deny', {'id': job}, auth)[0], 200)
                 self.assertEqual(request('/jobs/deny', {'id': job}, auth)[0], 409)
-                with door.connect(local / 'lab.sqlite3') as db:
-                    self.assertEqual(db.execute('SELECT status FROM jobs WHERE id=?', (job,)).fetchone()[0], 'denied')
+                self.assertEqual(doorway.status(job), 'denied')
             finally:
+                connector.stop()
                 proc.terminate()
                 proc.wait(timeout=5)
                 os.close(master)

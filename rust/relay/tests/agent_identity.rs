@@ -1,3 +1,5 @@
+mod ending;
+
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -18,9 +20,7 @@ struct Server {
 }
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.dir);
+        ending::end(&mut self.child, &self.dir);
     }
 }
 
@@ -98,6 +98,7 @@ fn start() -> Server {
     let log_file = fs::OpenOptions::new().create(true).write(true).truncate(true).open(&log).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_agent-relay"))
         .arg("serve")
+        .env("HOME", &dir)
         .env("AGENT_RELAY_AGENTS_FILE", &agents)
         .env("AGENT_RELAY_STATE_DIR", dir.join("state"))
         .env("AGENT_RELAY_TOKEN", TOKEN)

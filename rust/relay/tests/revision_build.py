@@ -5,7 +5,8 @@ import subprocess
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[3]
+from helper import ROOT
+
 SOURCE = ROOT / 'rust/relay/build.rs'
 SHARED = ROOT / 'rust/build_revision.rs'
 ARTIFACT = ROOT / 'rust/build.rs'
@@ -22,8 +23,9 @@ class RevisionBuild(unittest.TestCase):
             (crate / 'build.rs').write_bytes(SOURCE.read_bytes())
             (root / 'rust/build_revision.rs').write_bytes(SHARED.read_bytes())
             skill = root / 'skills/agent-relay/SKILL.md'
-            console = root / 'src/console/console.js'
-            for embedded in (skill, console):
+            console = crate / 'src/web/console/console.js'
+            example = root / 'config/agents.example.json'
+            for embedded in (skill, console, example):
                 embedded.parent.mkdir(parents=True, exist_ok=True)
                 embedded.write_text('original\n')
             source = crate / 'src/main.rs'
@@ -41,8 +43,8 @@ class RevisionBuild(unittest.TestCase):
             exe = root / '.git/probe'
             subprocess.run(['rustc', str(SOURCE), '-o', str(exe)], check=True)
 
-            def probe(manifest=crate):
-                env = dict(os.environ, CARGO_MANIFEST_DIR=str(manifest),
+            def probe(manifest=crate, profile='release'):
+                env = dict(os.environ, CARGO_MANIFEST_DIR=str(manifest), PROFILE=profile,
                            AGENT_RELAY_BUILD_COMMIT='f' * 40)
                 output = subprocess.check_output([str(exe)], env=env, text=True)
                 prefix = 'cargo:rustc-env=AGENT_RELAY_BUILD_COMMIT='
@@ -56,23 +58,25 @@ class RevisionBuild(unittest.TestCase):
                            if line.startswith('cargo:rerun-if-changed=')}
                 if manifest == crate:
                     self.assertIn(str(skill.parent), watched)
-                    self.assertIn(str(console.parent if console.parent.exists() else console.parent.parent), watched)
+                    self.assertIn(str(crate / 'src'), watched)
+                    self.assertIn(str(example if example.exists() else root), watched)
                 return values[-1]
 
             first = git('rev-parse', 'HEAD')
-            self.assertEqual(probe(), first)
-            console.unlink()
-            console.parent.rmdir()
+            self.assertEqual((probe(), probe(profile='debug')), (first, first))
+            example.unlink()
+            example.parent.rmdir()
             self.assertEqual(probe(), '')
-            console.parent.mkdir()
-            git('checkout', '--', str(console.relative_to(root)))
-            for embedded in (skill, console):
+            example.parent.mkdir()
+            git('checkout', '--', str(example.relative_to(root)))
+            for embedded in (skill, console, example):
                 embedded.write_text('dirty\n')
-                self.assertEqual(probe(), '')
+                self.assertEqual((probe(), probe(profile='debug')), ('', 'd' * 40))
                 git('checkout', '--', str(embedded.relative_to(root)))
-                untracked_input = embedded.parent / 'added.txt'
+            for folder in (skill.parent, console.parent):
+                untracked_input = folder / 'added.txt'
                 untracked_input.write_text('new\n')
-                self.assertEqual(probe(), '')
+                self.assertEqual((probe(), probe(profile='debug')), ('', 'd' * 40))
                 untracked_input.unlink()
             source.write_text('dirty\n')
             self.assertEqual(probe(), '')
@@ -140,10 +144,10 @@ class RevisionBuild(unittest.TestCase):
             (root / 'rust/build_revision.rs').write_bytes(SHARED.read_bytes())
             (crate / 'src/main.rs').write_text(
                 'const SKILL: &str = include_str!("../../../skills/agent-relay/SKILL.md");\n'
-                'const UI: &str = include_str!("../../../src/console/console.js");\n'
+                'const UI: &str = include_str!("web/console/console.js");\n'
                 'fn main() { println!("{}:{}:{}", env!("AGENT_RELAY_BUILD_COMMIT"), SKILL.trim(), UI.trim()); }\n')
             skill = root / 'skills/agent-relay/SKILL.md'
-            console = root / 'src/console/console.js'
+            console = crate / 'src/web/console/console.js'
             for path in (skill, console):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text('original\n')
@@ -164,7 +168,7 @@ class RevisionBuild(unittest.TestCase):
             self.assertEqual(build(), commit + ':original:original')
             for path in (skill, console):
                 path.write_text('changed\n')
-                self.assertTrue(build().startswith(':'), path)
+                self.assertEqual(build().split(':')[0], 'd' * 40, path)
                 git('checkout', '--', str(path.relative_to(root)))
                 self.assertEqual(build(), commit + ':original:original')
 

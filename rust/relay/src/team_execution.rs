@@ -38,7 +38,7 @@ pub fn record_spawn(
     attempt: &str,
     pid: u32,
 ) -> Result<(), String> {
-    let db = crate::team_db::open_write(state.join("teams.sqlite3"))
+    let db = crate::team_db::open_write(state.join(crate::stores::TEAMS))
         .map_err(|e| format!("open teams database: {e}"))?;
     ensure_schema(&db)?;
     if pid <= 1 || i32::try_from(pid).is_err() {
@@ -65,7 +65,7 @@ pub fn record_spawn(
 /// The recorded spawn evidence for an attempt, if any. Missing database or
 /// missing table read as no evidence.
 pub fn process_record(state: &Path, attempt: &str) -> Option<Value> {
-    let db = crate::team_db::open_read(state.join("teams.sqlite3")).ok()?;
+    let db = crate::team_db::open_read(state.join(crate::stores::TEAMS)).ok()?;
     let exists: bool = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_execution_processes')",
@@ -179,7 +179,7 @@ mod tests {
     };
 
     fn state_dir() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("team-exec-{}", uuid::Uuid::new_v4()));
+        let dir = crate::testing::temp_dir().join(format!("team-exec-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         dir
     }

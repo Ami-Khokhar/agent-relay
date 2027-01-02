@@ -1,7 +1,6 @@
 use serde_json::{json, Value};
 use std::{
     io::Read,
-    net::IpAddr,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
@@ -29,15 +28,7 @@ pub(crate) fn in_flight() -> usize {
 }
 
 pub fn probe_session(agent: &Value, sid: &str, href: &str, ws: &str) -> Option<Value> {
-    let url = url::Url::parse(agent.get("url")?.as_str()?).ok()?;
-    let host = url.host_str().unwrap_or("").trim_matches(&['[', ']'][..]);
-    if url.scheme() != "http"
-        || !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return None;
-    }
+    let url = crate::client::loopback_url(agent.get("url")?.as_str()?)?;
     if IN_FLIGHT.fetch_add(1, Ordering::SeqCst) >= 32 {
         IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
         return None;
@@ -69,30 +60,24 @@ pub fn run(agent: &Value, task: &Value, cancel: &AtomicBool) -> Value {
     if cancel.load(Ordering::Relaxed) {
         return failure("cancelled", "Task cancelled");
     }
-    let Some(raw_url) = agent.get("url").and_then(Value::as_str) else {
-        return failure("failed", "Invalid adapter URL");
+    let Some(url) = agent.get("url").and_then(Value::as_str).and_then(crate::client::loopback_url) else {
+        return failure("failed", "Adapter URL must be an http address on this computer");
     };
-    let Ok(url) = url::Url::parse(raw_url) else {
-        return failure("failed", "Invalid adapter URL");
-    };
-    let host = url.host_str().unwrap_or("").trim_matches(&['[', ']'][..]);
-    if url.scheme() != "http"
-        || !host
-            .parse::<IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false)
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return failure("failed", "Adapter URL must use a literal loopback address");
-    }
-    let timeout = Duration::from_millis(
-        task.get("timeoutMs")
-            .and_then(Value::as_u64)
-            .unwrap_or(30000)
-            .max(1),
-    );
+    let timeout_ms = task
+        .get("timeoutMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(30000)
+        .max(1);
+    let timeout = Duration::from_millis(timeout_ms);
     let deadline = Instant::now() + timeout;
+    let timed_out = move || failure("timed_out", &crate::adapter::overrun(timeout_ms, &[]));
+    let broken = move |error: &str| {
+        if Instant::now() >= deadline {
+            timed_out()
+        } else {
+            failure("failed", error)
+        }
+    };
     let url = url.to_string();
     let mut document = json!({"protocolVersion":"relay.adapter/v1", "task": {"id":task.get("id"),"sessionId":task.get("sessionId"),"input":task.get("input"),"timeoutMs":task.get("timeoutMs")}});
     if let Some(role) = task
@@ -126,7 +111,7 @@ pub fn run(agent: &Value, task: &Value, cancel: &AtomicBool) -> Value {
         {
             Ok(r) | Err(ureq::Error::Status(_, r)) => r,
             Err(_) => {
-                let _ = tx.send(failure("failed", "HTTP adapter request failed"));
+                let _ = tx.send(broken("HTTP adapter request failed"));
                 return;
             }
         };
@@ -150,7 +135,7 @@ pub fn run(agent: &Value, task: &Value, cancel: &AtomicBool) -> Value {
             .read_to_end(&mut bytes)
             .is_err()
         {
-            let _ = tx.send(failure("failed", "HTTP adapter response read failed"));
+            let _ = tx.send(broken("HTTP adapter response read failed"));
             return;
         }
         let truncated = bytes.len() > LIMIT;
@@ -223,7 +208,7 @@ pub fn run(agent: &Value, task: &Value, cancel: &AtomicBool) -> Value {
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return failure("timed_out", "Agent exceeded task deadline");
+            return timed_out();
         }
         match rx.recv_timeout(remaining.min(Duration::from_millis(25))) {
             Ok(v) => return v,
@@ -337,15 +322,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_loopback() {
-        assert_eq!(
-            run(
-                &json!({"url":"http://localhost/"}),
-                &json!({}),
-                &AtomicBool::new(false)
-            )["status"],
-            "failed"
-        );
+    fn calls_no_address_outside_this_computer_and_no_https_address() {
+        for url in ["http://192.0.2.1/", "https://127.0.0.1/", "http://localhost.example/"] {
+            let result = run(&json!({"url": url}), &json!({}), &AtomicBool::new(false));
+            assert_eq!(result["error"], "Adapter URL must be an http address on this computer", "{url}");
+        }
     }
     #[test]
     fn cancelled_before_request() {

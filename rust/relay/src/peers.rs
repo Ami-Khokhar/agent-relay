@@ -103,7 +103,7 @@ pub struct Store {
 }
 impl Store {
     pub fn open(dir: &Path) -> Result<Self, String> {
-        let path = dir.join("peers.sqlite3");
+        let path = dir.join(crate::stores::PEERS);
         OpenOptions::new().create(true).truncate(false).custom_flags(libc::O_NOFOLLOW).write(true).mode(0o600).open(&path).map_err(|e| e.to_string())?;
         let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(|e| e.to_string())?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS offers (nonce TEXT PRIMARY KEY, expires_at REAL NOT NULL); CREATE TABLE IF NOT EXISTS peers (device_id TEXT PRIMARY KEY, url TEXT NOT NULL, secret TEXT NOT NULL, permissions TEXT NOT NULL, projects TEXT NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0, remote_confirmed INTEGER NOT NULL DEFAULT 0, revoked_at REAL, paired_at REAL);").map_err(|e| e.to_string())?;
@@ -243,11 +243,10 @@ impl Store {
     }
     pub fn allows(peer: &Value, permission: &str, project: Option<&str>) -> bool {
         let permitted = peer["permissions"].as_array().is_some_and(|rows| rows.iter().any(|v| v.as_str() == Some(permission)));
-        let scoped = match project {
-            None => true,
-            Some(project) => peer["projects"].as_array().is_some_and(|rows| rows.iter().any(|v| v.as_str() == Some(project))),
-        };
-        permitted && scoped
+        permitted && project.is_none_or(|project| Self::lists(peer, project))
+    }
+    pub fn lists(peer: &Value, project: &str) -> bool {
+        peer["projects"].as_array().is_some_and(|rows| rows.iter().any(|v| v.as_str() == Some(project)))
     }
 }
 
@@ -402,9 +401,9 @@ pub fn route_peer(method: &str, path: &str, body: &Value, auth_header: Option<&s
             } else if path == "/v1/peer/deliver" && method == "POST" {
                 crate::peer_delivery::deliver(&peer, body)
             } else if path == "/v1/peer/tasks" && method == "POST" {
-                crate::remote_tasks::accept_peer_task(engine, &peer, body)
+                crate::remote_tasks::shown_to(&peer, crate::remote_tasks::accept_peer_task(engine, &peer, body))
             } else if path == "/v1/peer/cancel" && method == "POST" {
-                crate::remote_tasks::accept_cancel(engine, &peer, body)
+                crate::remote_tasks::shown_to(&peer, crate::remote_tasks::accept_cancel(engine, &peer, body))
             } else if path == "/v1/peer/events" && method == "POST" {
                 let project = body.get("projectId").and_then(Value::as_str);
                 if !Store::allows(&peer, "events.read", project) {
@@ -433,7 +432,7 @@ mod tests {
     use super::*;
     #[test]
     fn revoked_or_unconfirmed_peer_cannot_authenticate() {
-        let dir = std::env::temp_dir().join(format!("relay-peers-{}", std::process::id()));
+        let dir = crate::testing::temp_dir().join(format!("relay-peers-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         ensure_device(&dir).unwrap();
@@ -458,7 +457,7 @@ mod tests {
     }
     #[test]
     fn offer_is_consumed_and_confirmed_peer_cannot_be_replaced() {
-        let dir = std::env::temp_dir().join(format!("relay-peers-offer-{}", std::process::id()));
+        let dir = crate::testing::temp_dir().join(format!("relay-peers-offer-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         ensure_device(&dir).unwrap();

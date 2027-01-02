@@ -114,7 +114,7 @@ pub fn query(filters: &BTreeMap<String, String>) -> Result<Value, String> {
             *n >= 1 && *n <= 200 && raw.len() <= 3 && raw.bytes().all(|b| b.is_ascii_digit())
         })
         .ok_or("limit must be between 1 and 200")?;
-    // Python's default JSON serializer inserts spaces after separators.
+    // Cursors that were handed out carry a hash of this text, with its spaces after separators.
     let f: BTreeMap<_, _> = filters
         .iter()
         .filter(|(k, _)| *k != "cursor" && *k != "limit")
@@ -153,7 +153,7 @@ pub fn query(filters: &BTreeMap<String, String>) -> Result<Value, String> {
     let root = std::env::var_os("AGENT_RELAY_STATE_DIR")
         .or_else(|| std::env::var_os("A2A_RELAY_STATE_DIR"));
     if let Some(root) = root {
-        let path = std::path::PathBuf::from(root).join("teams.sqlite3");
+        let path = std::path::PathBuf::from(root).join(crate::stores::TEAMS);
         if std::fs::symlink_metadata(&path)
             .map(|m| m.is_file() && !m.file_type().is_symlink())
             .unwrap_or(false)
@@ -239,7 +239,7 @@ pub fn query(filters: &BTreeMap<String, String>) -> Result<Value, String> {
                 } else {
                     ",NULL,NULL"
                 };
-                let mut st=db.prepare(&format!("SELECT id,run_id,thread_id,actor,recipient,kind,body,created,assignment_id{extra} FROM events ORDER BY seq")).map_err(|e|e.to_string())?;
+                let mut st=db.prepare(&format!("SELECT id,run_id,thread_id,actor,recipient,kind,body,created,assignment_id{extra} FROM events WHERE run_id<>'' ORDER BY seq")).map_err(|e|e.to_string())?;
                 let rows = st
                     .query_map([], |r| {
                         Ok((

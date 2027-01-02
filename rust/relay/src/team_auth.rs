@@ -18,7 +18,7 @@ impl TeamAuth {
     }
 
     pub fn mint(&mut self, id: &str, body: &Value, state: &Path) -> (u16, Value) {
-        let db = match crate::team_db::open_read(state.join("teams.sqlite3")) {
+        let db = match crate::team_db::open_read(state.join(crate::stores::TEAMS)) {
             Ok(db) => db,
             Err(_) => {
                 return (
@@ -85,7 +85,7 @@ impl TeamAuth {
     }
 
     pub fn view(&self, id: &str, participant: &str, state: &Path) -> (u16, Value) {
-        let db = match crate::team_db::open_read(state.join("teams.sqlite3")) {
+        let db = match crate::team_db::open_read(state.join(crate::stores::TEAMS)) {
             Ok(db) => db,
             Err(_) => return (404, json!({"error":"run_not_found"})),
         };
@@ -128,10 +128,13 @@ pub fn filter_view(team: &mut Value, participant: &str) {
     }
     if let Some(events) = obj.get_mut("events").and_then(Value::as_array_mut) {
         events.retain(|e| {
-            (e["recipient"].is_null() || e["recipient"] == participant || e["actor"] == participant)
-                && (e["actor"] == participant
-                    || e["actor"] == "lead"
-                    || e["recipient"] == participant)
+            e["kind"] == "user_answer"
+                || (e["recipient"].is_null()
+                    || e["recipient"] == participant
+                    || e["actor"] == participant)
+                    && (e["actor"] == participant
+                        || e["actor"] == "lead"
+                        || e["recipient"] == participant)
         });
     }
     if let Some(inbox) = obj.get_mut("inbox").and_then(Value::as_object_mut) {

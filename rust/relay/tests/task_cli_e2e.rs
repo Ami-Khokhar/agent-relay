@@ -1,6 +1,8 @@
 //! #855 integration proof: wrapper-free `agent-relay tasks` native CLI flow
 //! (preview, submit with --wait-ms 0, immediate status with --wait-ms 0,
 //! bounded wait with --save-output, and explicit truncation reporting).
+mod ending;
+
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -28,9 +30,7 @@ fn try_healthz(port: u16) -> bool {
 struct Server { child: Child, dir: PathBuf, port: u16 }
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.dir);
+        ending::end(&mut self.child, &self.dir);
     }
 }
 
@@ -39,8 +39,9 @@ fn start_server(root: &Path, registry: &Path) -> Server {
     fs::create_dir_all(root.join("state")).unwrap();
     let log = root.join("server.log");
     let log_file = fs::OpenOptions::new().create(true).write(true).truncate(true).open(&log).unwrap();
-    let mut child = Command::new(BIN)
+    let child = Command::new(BIN)
         .arg("serve")
+        .env("HOME", root)
         .env("AGENT_RELAY_AGENTS_FILE", registry)
         .env("AGENT_RELAY_STATE_DIR", root.join("state"))
         .env("AGENT_RELAY_TOKEN", TOKEN)
@@ -65,6 +66,7 @@ fn start_server(root: &Path, registry: &Path) -> Server {
 fn run_cli(port: u16, args: &[&str]) -> std::process::Output {
     Command::new(BIN)
         .args(args)
+        .env("HOME", std::env::temp_dir())
         .env("AGENT_RELAY_URL", format!("http://127.0.0.1:{port}"))
         .env("AGENT_RELAY_TOKEN", TOKEN)
         .output()

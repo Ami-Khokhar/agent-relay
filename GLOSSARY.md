@@ -12,9 +12,13 @@ _Avoid_: broker, hub, orchestrator, server
 The person who runs the relay on their machine and holds final authority over its teams.
 _Avoid_: admin, operator, user, root
 
+**Project**:
+What people and agents work on together. Work joins it by the folder it runs in, and all worktrees of one repository are one project.
+_Avoid_: repository, folder, workspace, team run
+
 **Team run**:
 One durable record of a team working toward an objective, including its roster, assignments, communication, and outcome.
-_Avoid_: team, project, workspace, session
+_Avoid_: team, workspace, session
 
 **Lead**:
 The participant with authority to assign work, approve work requests, change scope, and close a team run.
@@ -87,6 +91,14 @@ _Avoid_: review task, sandboxed task, safe task
 **Board**:
 The read-only view of a team run's recorded state.
 _Avoid_: dashboard, console, UI, panel
+
+**Decision**:
+A question to the owner and, once given, the owner's answer in the exact words. Only the first answer counts.
+_Avoid_: approval, user question, needs-answer item
+
+**Status**:
+The one answer to what needs the owner, what is stuck, what runs, what is done and what was decided, taken only from what Relay recorded.
+_Avoid_: snapshot, overview, dashboard
 
 **Session**:
 One live interaction with a harness, owned by that harness and not proof of shared memory with an earlier one.

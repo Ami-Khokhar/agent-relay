@@ -1,10 +1,12 @@
+mod ending;
+
 use serde_json::{json, Value};
 use std::{fs, io::{Read, Write}, net::TcpListener, os::unix::fs::PermissionsExt, path::{Path, PathBuf}, process::{Child, Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 const TOKEN: &str = "diagnose-test-token-862";
 const BIN: &str = env!("CARGO_BIN_EXE_agent-relay");
 struct Server { child: Child, dir: PathBuf, port: u16 }
 impl Drop for Server {
-    fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); let _ = fs::remove_dir_all(&self.dir); }
+    fn drop(&mut self) { ending::end(&mut self.child, &self.dir); }
 }
 fn try_http(port: u16, method: &str, path: &str, token: Option<&str>, body: &str) -> Option<(u16, String)> {
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
@@ -44,7 +46,7 @@ fn start(dir: &Path, registry_text: &str) -> Server {
         .env("AGENT_RELAY_TOKEN", TOKEN).env("AGENT_RELAY_TOKEN_FILE", dir.join("token"))
         .env("AGENT_RELAY_PORT", port.to_string()).env("AGENT_RELAY_HOST", "127.0.0.1")
         .env("AGENT_RELAY_PREFERENCES_FILE", dir.join("preferences.json"))
-        .env("AGENT_RELAY_READINESS_TTL_MS", "300000").env("XDG_STATE_HOME", dir.join("xdg"))
+        .env("AGENT_RELAY_READINESS_TTL_MS", "300000").env("XDG_STATE_HOME", dir.join("xdg")).env("HOME", &dir)
         .env_remove("AGENT_RELAY_WORKER_TOKEN").env_remove("AGENT_RELAY_TEAM_TOKEN").env_remove("AGENT_RELAY_PARENT_TASK_ID")
         .stdout(Stdio::from(log_file.try_clone().unwrap())).stderr(Stdio::from(log_file)).spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -128,6 +130,11 @@ fn diagnostics_report_separates_caller_daemon_and_worker() {
     assert_eq!(plain["layers"]["caller"]["reason"], "ok");
     assert_eq!(plain["layers"]["daemon"]["healthy"], true);
 
+    let locked = rusqlite::Connection::open(dir.join("state/intake-queue.sqlite3")).unwrap();
+    locked.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE").unwrap();
+    assert_diag(&cli_json(&dir, BIN, &url, Some(TOKEN), &["--json"]), "ok", false, true);
+    drop(locked);
+
     let echo_args = ["--agent", "echo", "--json"];
     let echo = cli_json(&dir, BIN, &url, Some(TOKEN), &echo_args);
     assert_diag(&echo, "ok", false, true);
@@ -154,8 +161,10 @@ fn diagnostics_report_separates_caller_daemon_and_worker() {
     let schema = tools.iter().find(|t| t["name"] == "get_relay_status").unwrap()["inputSchema"]["properties"].clone();
     assert!(schema["agentId"].is_object() && schema["require"].is_object() && schema["check"].is_object(), "{schema}");
     let default = &by_id[&10]["result"];
-    assert_eq!(default["content"][0]["text"], "{\"active\":0,\"durableQueued\":0,\"intakeAmbiguous\":0,\"queued\":0}");
-    assert_eq!(default["content"][0]["text"].as_str().unwrap().len(), 61);
+    let none = json!({"count":0,"items":[]});
+    let expected = json!({"active":0,"durableQueued":0,"intakeAmbiguous":0,"queued":0,"needsYou":none,"stuck":none,"running":none,"done":none,"decided":none});
+    assert_eq!(default["structuredContent"], expected);
+    assert_eq!(default["content"][0]["text"], expected.to_string());
     let mut mcp_echo = by_id[&11]["result"]["structuredContent"].clone();
     let mut cli_echo = echo.clone();
     scrub_readiness(&mut mcp_echo);
@@ -219,8 +228,7 @@ fn diagnostics_report_separates_caller_daemon_and_worker() {
     let root = dir.join("checkout");
     fs::create_dir_all(root.join("bin")).unwrap();
     fs::create_dir_all(root.join("rust/relay")).unwrap();
-    fs::write(root.join("rust/relay/Cargo.toml"), "").unwrap();
-    fs::write(root.join("pyproject.toml"), "[project]\nname = \"agent-relay\"\nversion = \"9.9.9\"\n").unwrap();
+    fs::write(root.join("rust/relay/Cargo.toml"), "[package]\nversion = \"9.9.9\"\n").unwrap();
     let copied = root.join("bin/agent-relay");
     fs::copy(BIN, &copied).unwrap();
     let stale = cli_json(&dir, copied.to_str().unwrap(), &url, Some(TOKEN), &["--agent", "echo", "--json"]);

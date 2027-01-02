@@ -1,0 +1,4 @@
+target-version = "py39"
+
+[lint]
+select = ["F401", "F811", "F821", "F823"]

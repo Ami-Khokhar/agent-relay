@@ -1,5 +1,4 @@
 //! Storage for agent-artifacts: state directory, JSON records, HTML versions.
-//! Layout and JSON shapes match `src/artifact_store.py` for a shared directory.
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -38,7 +37,7 @@ fn port_env(default: i64, names: &[&str]) -> u16 {
 // fail at startup, not kill an already-running server on its first request.
 pub fn port() -> u16 {
     static VALUE: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
-    *VALUE.get_or_init(|| port_env(43126, &["AGENT_ARTIFACTS_PORT"]))
+    *VALUE.get_or_init(|| port_env(crate::development_build::port(43126).into(), &["AGENT_ARTIFACTS_PORT"]))
 }
 pub fn content_port() -> u16 {
     static VALUE: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
@@ -134,7 +133,8 @@ pub fn norm_handle(value: &str) -> Result<String, String> {
     let handle = if text.starts_with('@') { text } else { format!("@{}", text) };
     let body = &handle[1..];
     let ok = !body.is_empty() && body.len() <= 40
-        && body.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && body.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && body.ends_with(|c: char| c.is_ascii_alphanumeric())
         && body.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
     if ok { Ok(handle) } else { Err(format!("invalid handle: {:?} (use @name with a-z, 0-9, dot, dash)", value)) }
 }
@@ -182,6 +182,7 @@ pub fn mentions(text: &str) -> Vec<String> {
 pub struct Version {
     pub n: u64, pub created: String, pub bytes: u64, pub sha256: String,
     #[serde(default)] pub note: Option<String>, #[serde(default)] pub by: Option<String>,
+    #[serde(default)] pub session: Option<String>,
 }
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Session {
@@ -302,12 +303,22 @@ pub fn load_artifact(slug: &str) -> Option<Artifact> {
             return None;
         }
     };
-    let artifact: Artifact = serde_json::from_value(value).ok()?;
+    let before_sessions = value.get("sessions").is_none();
+    let mut artifact: Artifact = serde_json::from_value(value).ok()?;
+    if before_sessions { artifact.sessions.extend(origin_session(&artifact)); }
     (artifact.slug == slug).then_some(artifact)
+}
+fn origin_session(artifact: &Artifact) -> Option<Session> {
+    let text = |key: &str| artifact.origin.as_ref()?.get(key)?.as_str().map(str::to_string);
+    let at = text("at").unwrap_or_else(|| artifact.created.clone());
+    Some(Session { id: text("session")?, handle: text("handle")?, cwd: text("cwd"), role: "origin".into(), attached_at: at.clone(), last_seen: at })
 }
 pub(crate) fn save_artifact(artifact: &mut Artifact) -> std::io::Result<()> {
     artifact.updated = now_iso();
-    let value = serde_json::to_value(&*artifact).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    save_presence(artifact)
+}
+pub(crate) fn save_presence(artifact: &Artifact) -> std::io::Result<()> {
+    let value = serde_json::to_value(artifact).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     write_json(&artifact_path(&artifact.slug), &value)
 }
 pub fn all_artifacts() -> Vec<Artifact> {
@@ -604,7 +615,7 @@ pub fn inbox(slug: &str, query: InboxQuery) -> Result<Value, String> {
             let renew_every = (seconds / 3).max(1);
             if renewed.map(|at| now.saturating_sub(at) >= renew_every).unwrap_or(true) {
                 heartbeat(&mut artifact, &handle, query.session.as_deref(), query.lease)?;
-                save_artifact(&mut artifact).map_err(|e| e.to_string())?;
+                save_presence(&artifact).map_err(|e| e.to_string())?;
                 renewed = Some(now);
             }
             session_id = find_session(&artifact, &handle, query.session.as_deref()).map(|s| s.id.clone());
@@ -765,7 +776,6 @@ pub fn publish(input: PublishInput) -> Result<Value, String> {
     let number = artifact.current_version() + 1;
     if let Some(title) = input.title.clone().filter(|t| !t.is_empty()) { artifact.title = title; }
     let sha256 = Sha256::digest(data).iter().map(|b| format!("{:02x}", b)).collect::<String>();
-    artifact.versions.push(Version { n: number, created: now_iso(), bytes: data.len() as u64, sha256: sha256.clone(), note: input.note.clone(), by: handle.clone() });
     let mut session_id = None;
     if let Some(handle) = handle.as_deref() {
         let record = attach(&mut artifact, handle, input.session.as_deref(), input.cwd.as_deref(), "origin")?;
@@ -774,6 +784,10 @@ pub fn publish(input: PublishInput) -> Result<Value, String> {
             artifact.origin = Some(json!({ "handle": record.handle, "session": record.id, "cwd": input.cwd, "at": now_iso() }));
         }
     }
+    artifact.versions.push(Version {
+        n: number, created: now_iso(), bytes: data.len() as u64, sha256: sha256.clone(),
+        note: input.note.clone(), by: handle, session: session_id.clone(),
+    });
     let path = version_file(&artifact.slug, number);
     if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
     fs::write(&path, data).map_err(|e| e.to_string())?;
@@ -958,8 +972,7 @@ mod tests {
         assert!(bodyless.starts_with("<p>x</p>"), "no body close means append");
         assert!(bodyless.contains("overlay.js"));
 
-        // Re-publishing a page fetched with ?review=1 must not add a second
-        // overlay (parity with the Python reference).
+        // Re-publishing a page fetched with ?review=1 must not add a second overlay.
         let once = content_page(html, "demo", 1, true);
         let twice = inject_overlay(&once, "demo", 1);
         assert_eq!(twice.matches("overlay.js").count(), 1);
@@ -1025,7 +1038,7 @@ mod tests {
     }
 
     #[test]
-    fn sessions_keep_the_python_json_shape_on_disk() {
+    fn sessions_keep_their_json_shape_on_disk() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let dir = scratch_dir();
         std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);
@@ -1054,6 +1067,16 @@ mod tests {
         assert_eq!(mentions("@bob.com!"), vec!["@bob.com"]);
         assert_eq!(mentions("@owner @OWNER"), Vec::<String>::new());
         assert!(mentions("mail a@bob and @@carol").is_empty());
+    }
+
+    #[test]
+    fn a_handle_is_a_name_that_a_mention_can_reach() {
+        for (given, handle) in [(" Alice ", "@alice"), ("@pi.coder-2", "@pi.coder-2"), ("", "@owner")] {
+            assert_eq!(norm_handle(given).unwrap(), handle);
+        }
+        for unreachable in ["@codex.", "@codex-", "codex_", "@.codex", "@", "@two words"] {
+            assert!(norm_handle(unreachable).unwrap_err().contains("invalid handle"), "{unreachable}");
+        }
     }
 
     #[test]

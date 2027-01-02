@@ -2,7 +2,7 @@
 //! lock, including while invoking the injected operations.
 //!
 //! Operations must validate their inputs and persist journal transitions before
-//! returning success. In particular, `preflight` proves the prepared checkout,
+//! returning success. In particular, `preflight` proves the prepared package,
 //! release, owned quiescent drain, running revision, and service boundary.
 use serde_json::{json, Value};
 
@@ -21,7 +21,7 @@ pub(crate) trait Operations {
     fn prove_references(&mut self, record: &Value) -> Result<(), String>;
     /// Prove a quiescent owned drain, or that no hold exists after restart.
     fn prove_recovery_drain(&mut self, record: &Value) -> Result<(), String>;
-    /// Restore the journaled revision, refusing unsafe checkout changes.
+    /// Restore the journaled revision, refusing unsafe package changes.
     fn restore_source(&mut self, record: &Value) -> Result<bool, String>;
     /// Authenticated probe. An unreachable service returns false.
     fn running_revision(&mut self, revision: &str) -> Result<bool, String>;
@@ -34,7 +34,7 @@ pub(crate) trait Operations {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Activated,
-    RolledBack,
+    RolledBack(String),
 }
 
 fn field<'a>(record: &'a Value, name: &str) -> Result<&'a str, String> {
@@ -120,7 +120,7 @@ pub(crate) fn activate<O: Operations>(ops: &mut O, id: &str) -> Result<Outcome, 
         if phase == "activated" || phase == "rolled_back" {
             return Err(format!("activation is durable as {phase}, but cleanup failed ({failure}); recovery required; retry recovery to finish cleanup without undoing the durable update"));
         }
-        let evidence = json!({"reason":failure});
+        let evidence = json!({"reason":&failure});
         if phase != "recovery_required" {
             ops.prove_recovery_drain(&current).map_err(|e| format!("activation failed ({failure}); automatic rollback failed ({e})"))?;
         }
@@ -136,7 +136,7 @@ pub(crate) fn activate<O: Operations>(ops: &mut O, id: &str) -> Result<Outcome, 
             )
         })?;
         ops.clear(id)?;
-        return Ok(Outcome::RolledBack);
+        return Ok(Outcome::RolledBack(failure));
     }
     ops.clear(id)?;
     Ok(Outcome::Activated)
@@ -265,7 +265,7 @@ mod tests {
             "activated",
         ] {
             let mut f = Fake::new(Some(fail));
-            assert_eq!(activate(&mut f, "tx"), Ok(Outcome::RolledBack), "{fail}");
+            assert_eq!(activate(&mut f, "tx"), Ok(Outcome::RolledBack(format!("failed {fail}"))));
             let recovery = f
                 .calls
                 .iter()

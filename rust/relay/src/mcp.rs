@@ -40,7 +40,7 @@ fn spec(name: &str) -> Option<(&'static str, Vec<&'static str>, Vec<&'static str
             vec!["workflowId", "waitMs"],
             vec!["workflowId"],
         ),
-        "get_relay_status" => ("status", vec!["agentId", "require", "check"], vec![]),
+        "get_relay_status" => ("status", vec!["project", "since", "agentId", "require", "check"], vec![]),
         "propose_policy_change" => (
             "proposals",
             vec!["workspace", "sessionId", "taskId", "changes", "reason"],
@@ -81,7 +81,7 @@ fn tool(name: &str) -> Value {
             key.into(),
             match key {
                 "changes" => json!({"type":"object","minProperties":1,"additionalProperties":false,"properties":{"profile":{"enum":["conservative","medium","aggressive"]},"mode":{"enum":["explicit","balanced","proactive"]},"notificationMode":{"enum":["automatic","silent","completion","failure","attention","all"]},"concurrency":{"type":"integer","minimum":1,"maximum":100},"maxTasks":{"type":"integer","minimum":1,"maximum":1000},"maxDepth":{"type":"integer","minimum":0,"maximum":20},"timeoutMs":{"type":"integer","minimum":1,"maximum":86400000},"retries":{"type":"integer","minimum":0,"maximum":100},"reviewers":{"type":"integer","minimum":0,"maximum":100},"routing":{"type":"object","additionalProperties":false,"properties":{"light":{"type":["string","null"],"minLength":1,"maxLength":256},"scoped":{"type":["string","null"],"minLength":1,"maxLength":256},"review":{"type":["string","null"],"minLength":1,"maxLength":256}}},"guidance":{"type":"string","maxLength":10000}}}),
-                "spec" => json!({"type":"object","additionalProperties":false,"required":["steps"],"properties":{"name":{"type":"string","minLength":1,"maxLength":128},"sessionId":{"type":"string","minLength":1,"maxLength":128},"requestId":{"type":"string","minLength":1,"maxLength":128},"steps":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["id","agentId","input"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_.~-]+$"},"agentId":{"type":"string","minLength":1,"maxLength":128},"input":{"type":"string","minLength":1},"needs":{"type":"array","items":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_.~-]+$"}},"needsPolicy":{"enum":["any","all"]},"foreach":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":1024}},"retries":{"type":"integer","minimum":0,"maximum":5},"failIfOutputMatches":{"type":"string","minLength":1},"repeat":{"type":"object","additionalProperties":false,"required":["max","untilOutputMatches"],"properties":{"max":{"type":"integer","minimum":1,"maximum":10},"untilOutputMatches":{"type":"string","minLength":1}}},"timeoutMs":{"type":"integer","minimum":1}}}}}}),
+                "spec" => json!({"type":"object","additionalProperties":false,"required":["steps"],"properties":{"name":{"type":"string","minLength":1,"maxLength":128},"sessionId":{"type":"string","minLength":1,"maxLength":128},"requestId":{"type":"string","minLength":1,"maxLength":128},"steps":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["id","agentId","input"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_.~-]+$"},"agentId":{"type":"string","minLength":1,"maxLength":128},"input":{"type":"string","minLength":1},"needs":{"type":"array","items":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_.~-]+$"}},"needsPolicy":{"enum":["any","all"]},"foreach":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":1024}},"retries":{"type":"integer","minimum":0,"maximum":5},"failIfOutputMatches":{"type":"string","minLength":1},"repeat":{"type":"object","additionalProperties":false,"required":["max","untilOutputMatches"],"properties":{"max":{"type":"integer","minimum":1,"maximum":10},"untilOutputMatches":{"type":"string","minLength":1}}},"timeoutMs":{"type":"integer","minimum":1},"cwd":{"type":"string","minLength":1},"options":{"type":"object","additionalProperties":{"type":"string"}},"readOnly":{"type":"boolean"}}}}}}),
                 "waitMs" | "maxWaitMs" => json!({"type":"integer","minimum":1}),
                 "view" => json!({"type":"string","enum":["summary"]}),
                 "status" if name == "list_workflows" => json!({"type":"string","enum":["queued","running","completed","failed","cancelled"]}),
@@ -92,6 +92,8 @@ fn tool(name: &str) -> Value {
                 "recipient" => json!({"type":"string","minLength":1,"description":"Recipient identity, for example codex."}),
                 "receipt" => json!({"type":"string","minLength":1,"description":"Receipt from the current claim; use the new receipt after redelivery."}),
                 "unreadOnly" => json!({"type":"boolean"}),
+                "project" => json!({"type":"string","minLength":1,"description":"Project ID or exact name"}),
+                "since" => json!({"type":"string","pattern":"^[0-9]+[mhd]$","description":"How far back stuck and done reach, such as 12h; default 72h"}),
                 "agentId" if name == "get_relay_status" => json!({"type":"string","minLength":1,"maxLength":128}),
                 "require" if name == "get_relay_status" => json!({"type":"string","enum":["readOnly","resume","steer","teamMessaging"]}),
                 "check" if name == "get_relay_status" => json!({"type":"boolean"}),
@@ -107,7 +109,7 @@ fn tool(name: &str) -> Value {
         "resume_workflow" => "Resume a workflow from its journal, optionally waiting for completion.",
         "propose_policy_change" => "Propose a delegation policy change for owner review.",
         "list_policy_changes" => "List global delegation policy change history.",
-        "get_relay_status" => "Read a local overview of relay availability and activity.",
+        "get_relay_status" => "Show what needs the owner, what is stuck, what runs, what is done and what the owner decided, with its project. agentId, require and check diagnose a worker instead.",
         "get_task_history" => "Read owner task history, optionally filtered and paginated.",
         "get_conversation_history" => "Read owner conversation history, optionally filtered and paginated.",
         "get_usage_summary" => "Read an owner usage summary for matching tasks.",
@@ -119,6 +121,15 @@ fn tool(name: &str) -> Value {
     };
     json!({"name":name,"description":description,"inputSchema":{"type":"object","additionalProperties":false,"properties":props,"required":required}})
 }
+fn instructions(owner: bool, participant: bool) -> &'static str {
+    if participant {
+        "You work in a team that Agent Relay runs. Read your assignment with get_team, and look in get_team_inbox between steps. Acknowledge each message with ack_team_delivery, and answer with post_team_message."
+    } else if owner {
+        "Agent Relay is a shared environment where people and agents work together on projects. Call get_relay_status first: it shows what needs the owner, what is stuck, what runs, what is done and what the owner decided. To hand over work, call list_agents and then delegate, and read the result with get_task; do not start agent CLIs in a shell."
+    } else {
+        "Agent Relay started you to do one task. Hand over a part of it with list_agents and delegate, and read the result with get_task; your limits are in get_delegation_policy. When only the owner can decide something, run agent-relay ask \"Question?\" in a shell, and agent-relay status to see what was decided."
+    }
+}
 #[cfg(test)]
 fn handle(r: &Value, owner: bool) -> Result<Value, (i32, String)> {
     handle_context(r, owner, false)
@@ -127,7 +138,7 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
     let invalid = |s: &str| (-32602, s.to_string());
     match r["method"].as_str().unwrap_or("") {
         "initialize" => Ok(
-            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":true,"listChanged":false}},"serverInfo":crate::skills::server_info()}),
+            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":true,"listChanged":false}},"serverInfo":crate::skills::server_info(),"instructions":instructions(owner, participant)}),
         ),
         "ping" => Ok(json!({})),
         "tools/list" => {
@@ -291,9 +302,11 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
                     return Err(invalid(&format!("Invalid {k}")));
                 }
             }
-            if endpoint == "status" && !args.is_empty() {
-                // Any diagnostic argument switches to the shared diagnose
-                // report; {} keeps the plain /v1/status response unchanged.
+            let diagnoses = args.keys().any(|k| ["agentId", "require", "check"].contains(&k.as_str()));
+            if endpoint == "status" && diagnoses {
+                if args.contains_key("project") || args.contains_key("since") {
+                    return Err(invalid("project and since do not combine with agentId, require or check"));
+                }
                 let value = crate::diagnostics::diagnose(
                     args.get("agentId").and_then(Value::as_str),
                     args.get("require").and_then(Value::as_str),
@@ -337,7 +350,7 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
                 if inbox || proposal { Some(&body) } else { None },
             ) {
                 Ok(v) => v,
-                Err(e) => return Ok(json!({"content":[{"type":"text","text":e}],"isError":true})),
+                Err(e) => return Ok(e.tool_result()),
             };
             Ok(
                 json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value}),
@@ -411,7 +424,7 @@ fn workflow_call(
     );
     let mut value = match result {
         Ok(v) => v,
-        Err(e) => return Ok(json!({"content":[{"type":"text","text":e}],"isError":true})),
+        Err(e) => return Ok(e.tool_result()),
     };
     let wait = args
         .get(
@@ -460,21 +473,16 @@ fn workflow_call(
                         }
                         break;
                     }
-                    return Ok(json!({"content":[{"type":"text","text":e}],"isError":true}));
+                    return Ok(e.tool_result());
                 }
             }
         }
-        if let Some(o) = value.as_object_mut() {
-            if matches!(
-                o.get("status").and_then(Value::as_str),
-                Some("queued" | "running")
-            ) {
-                o.insert("waitExpired".into(), json!(true));
-            }
-            if ms > limit {
-                o.insert("waitMs".into(), json!(limit));
-                o.insert("waitClamped".into(), json!(true));
-            }
+        if matches!(value["status"].as_str(), Some("queued" | "running")) {
+            crate::workflows::expire(&mut value, limit.min(start.elapsed().as_millis() as u64));
+        }
+        if let Some(o) = value.as_object_mut().filter(|_| ms > limit) {
+            o.insert("waitMs".into(), json!(limit));
+            o.insert("waitClamped".into(), json!(true));
         }
     }
     Ok(json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value}))
@@ -524,7 +532,7 @@ fn respond(
     } else {
         let listed = handle_context(&json!({"method":"tools/list"}), owner, participant).unwrap();
         let tools = listed["tools"].as_array().unwrap();
-        match crate::skills::handle(r, tools) {
+        match crate::skills::handle(r, tools, instructions(owner, participant)) {
             Some(result) => result,
             None => handle_context(r, owner, participant).map(|mut value| {
                 if modern_enabled && crate::skills::modern(r) {
@@ -564,15 +572,13 @@ fn respond(
 fn modern_enabled() -> bool {
     std::env::var("AGENT_RELAY_MCP_SKILLS").unwrap_or_else(|_| "1".into()) == "1"
 }
-/// Python starts a thread for every request, without a limit; further calls here wait their turn.
+/// Further calls wait their turn.
 const WORKERS: usize = 32;
-/// How long calls may still take to answer once stdin has ended. Python waits for all of them,
-/// however long their waits are.
+/// How long calls may still take to answer once stdin has ended.
 const EOF_GRACE: Duration = Duration::from_secs(10);
-/// Python reads a line of any length.
 const MAX_LINE: usize = 1024 * 1024;
-/// The calls a client may still cancel, by request id, and whether it has. As in Python only
-/// modern requests are listed: a cancelled legacy call is still answered.
+/// The calls a client may still cancel, by request id, and whether it has. Only modern requests
+/// are listed: a cancelled legacy call is still answered.
 type Cancellable = Arc<Mutex<HashMap<String, bool>>>;
 
 pub fn run(owner: bool, participant: bool) -> Result<(), String> {

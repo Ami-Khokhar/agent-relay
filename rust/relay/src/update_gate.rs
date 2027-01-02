@@ -59,12 +59,12 @@ fn load(state: &Path) -> Result<Option<Value>, String> {
         Err(_) => return Err("cannot inspect update directory".into()),
         Ok(_) => (),
     }
-    let state = crate::release_checkout::private_dir(state)?;
+    let state = crate::release_status::private_dir(state)?;
     if fs::metadata(&state).map_err(|_| "invalid state")?.mode() & 0o077 != 0 {
         return Err("unsafe state directory".into());
     }
     let update = state.join("update");
-    crate::release_checkout::private_dir(&update)?;
+    crate::release_status::private_dir(&update)?;
     if fs::metadata(&update)
         .map_err(|_| "invalid update directory")?
         .mode()
@@ -131,7 +131,7 @@ mod tests {
         // The artifact store shares this state dir (agent-relay/artifacts,
         // 0755). With no update/ directory there is no barrier to protect,
         // so admission must not fail closed on the parent mode alone.
-        let root = std::env::temp_dir().join(format!("relay-gate-public-{}", uuid::Uuid::new_v4()));
+        let root = crate::testing::temp_dir().join(format!("relay-gate-public-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
         let artifacts = root.join("artifacts");
@@ -146,7 +146,7 @@ mod tests {
     }
     #[test]
     fn durable_live_and_inconsistent_states_fail_closed() {
-        let root = std::env::temp_dir().join(format!("relay-gate-{}", uuid::Uuid::new_v4()));
+        let root = crate::testing::temp_dir().join(format!("relay-gate-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(load(&root).unwrap().is_none());

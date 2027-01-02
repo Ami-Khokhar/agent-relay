@@ -5,9 +5,11 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 const PREFIX: &str = "relay://tasks/";
 const WAIT_MS: u64 = 10_000;
+const RETRY: Duration = Duration::from_secs(1);
 pub(crate) const MAX_WATCHES: usize = 16;
 
 pub struct Watch {
@@ -240,10 +242,29 @@ fn watch_task(conn: Arc<Connection>, task_id: String, uri: String, watch: Arc<Wa
                 break;
             }
             Ok(_) => continue,
-            Err(_) => break,
+            Err(e) => match e.code.as_deref() {
+                Some("unknown_task") => {
+                    deliver = true;
+                    break;
+                }
+                Some("forbidden" | "unauthorized") => break,
+                None if !e.transport => break,
+                _ => wait_for_relay(&conn, &watch),
+            },
         }
     }
     finish(&conn, &task_id, &uri, &watch, deliver);
+}
+
+fn wait_for_relay(conn: &Connection, watch: &Watch) {
+    let Ok(base) = crate::client::base_url() else { return };
+    loop {
+        thread::sleep(RETRY);
+        let unwanted = watch.stop.load(Ordering::SeqCst) || conn.closed();
+        if unwanted || crate::client::health(&base, RETRY).is_some() {
+            return;
+        }
+    }
 }
 
 fn finish(conn: &Arc<Connection>, task_id: &str, uri: &str, watch: &Arc<Watch>, deliver: bool) {

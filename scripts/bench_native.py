@@ -275,6 +275,11 @@ def main():
         concluded = sum(1 for item in peek["items"] if item["status"] == "concluded")
         print("inbox_peek_sample", {"items": len(peek["items"]), "concluded": concluded, "open": 50 - concluded})
         fmt("team_get_after_history", timed(lambda: d.request("GET", f"/v1/teams/{run_id}"), n=11, warmup=2))
+        def claim_batch():
+            status, body = d.request("POST", "/v1/inbox/claim", {"recipient": "codex", "limit": 50, "lease": 300})
+            if status != 200 or len(body["items"]) != 50:
+                raise RuntimeError((status, len(body.get("items", []))))
+        fmt("inbox_claim", timed(claim_batch, n=10, warmup=1))
         fmt("mcp_tools_list", mcp_tools_list(d))
         fmt("history_tasks", timed(lambda: d.request("GET", "/v1/history/tasks?limit=50"), n=15, warmup=3))
         fmt("history_usage", timed(lambda: d.request("GET", "/v1/history/usage"), n=15, warmup=3))

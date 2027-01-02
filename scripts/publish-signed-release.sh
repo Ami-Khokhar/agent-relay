@@ -10,8 +10,8 @@ usage() {
 
 archive= manifest= version= commit= platform= sequence= key_file= key_id= output_dir=
 trust_file=
-data_schema=1
-reads=1
+data_schema=
+reads=
 severity=routine
 category=maintenance
 affected_versions=
@@ -47,6 +47,8 @@ caller_dir=$(pwd -P)
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 archive=$(realpath "$archive")
 manifest=$(realpath "$manifest")
+data_schema=${data_schema:-$(sed -n 's/^pub(crate) const DATA_SCHEMA: u32 = \([0-9]*\);$/\1/p' "$repo/rust/relay/src/release_schema.rs")}
+reads=${reads:-$data_schema}
 if [ -n "$trust_file" ]; then trust_file=$(realpath "$trust_file"); fi
 key_real=$(realpath "$key_file")
 case "$key_real" in

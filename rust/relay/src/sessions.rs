@@ -12,7 +12,7 @@ fn path() -> PathBuf {
             .or_else(|| std::env::var_os("A2A_RELAY_STATE_DIR"))
             .unwrap_or_else(|| ".".into()),
     )
-    .join("named-sessions.json")
+    .join(crate::stores::NAMED_SESSIONS)
 }
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -21,7 +21,7 @@ pub fn valid_id(id: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || c == b'.')
 }
-/// A named session's ID as src/named_sessions.py accepts it: unlike `valid_id`, without dots.
+/// A named session's ID: unlike `valid_id`, without dots.
 fn valid_named_id(id: &str) -> bool {
     valid_id(id) && !id.contains('.')
 }
@@ -123,7 +123,7 @@ pub fn route(
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut data = load();
     if path == "/v1/sessions" && method == "GET" {
-        // Python lists in creation order; this map is keyed by id.
+        // The list is in creation order, and this map is keyed by id.
         let mut records: Vec<_> = data.iter().filter(|(_,v)| query.get("name").map(|n| v["name"].as_str().unwrap_or("").to_lowercase() == n.to_lowercase()).unwrap_or(true)).collect();
         records.sort_by_key(|(_, v)| v["createdAt"].as_str());
         return (

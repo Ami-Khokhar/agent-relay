@@ -106,7 +106,7 @@ pub fn export(id: &str, state: &Path) -> (u16, Value) {
             json!({"error":"invalid_id","message":"invalid team run id"}),
         );
     }
-    let path = state.join("teams.sqlite3");
+    let path = state.join(crate::stores::TEAMS);
     if !path.exists() {
         return (
             404,
