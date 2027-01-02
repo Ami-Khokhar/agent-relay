@@ -72,7 +72,7 @@ fn unavailable(_: rusqlite::Error) -> Refusal {
 }
 
 fn not_found() -> Refusal {
-    refuse(404, "question_not_found", "There is no question with this ID. agent-relay status shows the open ones.")
+    refuse(404, "question_not_found", "There is no question to the owner with this ID. agent-relay status shows the open ones.")
 }
 
 pub(crate) fn read(db: &Connection, filter: &str, params: impl Params) -> rusqlite::Result<Vec<Decision>> {
@@ -140,7 +140,7 @@ impl Decision {
 }
 
 pub(crate) fn moved_to(tool: &str) -> Refusal {
-    refuse(410, &format!("reconnect_mcp_to_use_{tool}"), format!("Questions to the owner moved to /v1/decisions. Reconnect the agent-relay MCP server and use its tool {tool}."))
+    refuse(410, &format!("reconnect_mcp_to_use_{tool}"), format!("Questions to the owner moved to /v1/decisions. Register agent-relay mcp, or reconnect it, and use its tool {tool}."))
 }
 
 fn known_fields(body: &Value, known: &[&str]) -> Result<(), Refusal> {

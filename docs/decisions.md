@@ -1154,7 +1154,7 @@ What happens around an open question:
 - Moving a folder keeps it in the project in which it was asked, like other work (D150).
 - A restart keeps it, and a wait of the owner goes on, while the credential of a worker ends with its task.
 
-**Consequence:** Agents run as the owner's user, so one that reads the owner's token or opens a terminal of its own can still pass for the owner. A wrong answer is corrected with a new question. The same words from the same task are a repeat, also after the answer, so a worker that was cut off gets the answer and the owner is asked once. From anybody else, and from a later task, they are a new question, because an old answer never counts for a new question.
+**Consequence:** Agents run as the owner's user, so one that reads the owner's token or opens a terminal of its own can still pass for the owner. So does a worker in Codex without the `env_vars` line of the printed registration, because Codex then hides from Relay that it is one. An update does not add that line to `~/.codex/config.toml`. A wrong answer is corrected with a new question. The same words from the same task are a repeat, also after the answer, so a worker that was cut off gets the answer and the owner is asked once. From anybody else, and from a later task, they are a new question, because an old answer never counts for a new question.
 
 ## Relay is one program, written in Rust
 

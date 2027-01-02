@@ -23,7 +23,7 @@ pub fn tools(owner: bool) -> Vec<Value> {
     ask["inputSchema"]["properties"]["teamId"] = json!({"type":"string","description":"If you ask as its lead"});
     let settle = json!({
         "name": "settle_decision",
-        "description": "Record what the owner answered in your chat to any open question. Never your own view, a guess or a summary. It is final and shown as your report.",
+        "description": "Record what the owner answered in your chat to any question under needsYou. Never your own view, a guess or a summary. It is final and shown as your report.",
         "inputSchema": {"type":"object","required":["id","answer"],"additionalProperties":false,"properties":{
             "id": {"type":"string"},
             "answer": {"type":"string","description":"The owner's exact words, not shortened"},

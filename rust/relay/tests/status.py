@@ -134,7 +134,7 @@ class StatusTest(unittest.TestCase):
                          {'active': 1, 'queued': 0, 'durableQueued': 0, 'intakeAmbiguous': 0})
         question, failed = answer['needsYou']['items'][0], answer['stuck']['items'][0]
         self.assertEqual((question['title'], question['project']['name']), ('Which port should the demo use?', 'shop'))
-        self.assertEqual(question['next'], 'agent-relay answer %s "..."' % question['id'])
+        self.assertEqual(question['next'], 'agent-relay answer %s "...", or tell your agent (settle_decision)' % question['id'])
         self.assertEqual((failed['agent'], failed['why'], failed['project']['name']), ('codex', 'failed', 'blog'))
 
         called = self.mcp(('tools/call', {'name': 'get_relay_status', 'arguments': {}}))[0]['result']

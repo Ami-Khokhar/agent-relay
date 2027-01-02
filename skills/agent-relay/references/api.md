@@ -176,8 +176,9 @@ Body:
 Local `command` and `stdio` workers receive `AGENT_RELAY_WORKER_TOKEN` and
 `AGENT_RELAY_URL` while their task is running. The credential is bound to that live
 parent and revoked when the task finishes or is cancelled. Worker MCP exposes
-`list_agents`, `delegate`, `get_task`, `list_tasks`, `wait_task`, `cancel_task`,
-`get_usage`, `get_delegation_policy`, and `request_decision`. Worker task reads and
+`list_agents`, `preview_task`, `delegate`, `get_task`, `list_tasks`, `wait_task`,
+`cancel_task`, `inspect_output`, `read_output_page`, `get_usage`,
+`get_delegation_policy`, and `request_decision`. Worker task reads and
 cancellation address direct children only. `delegate` attaches the current parent
 automatically. A submitted `parentTaskId` cannot override it. Policy and usage use the
 current worker task scope. It can ask the owner and read the [decisions](#decisions) of its

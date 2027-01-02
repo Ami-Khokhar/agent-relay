@@ -123,7 +123,7 @@ fn tool(name: &str) -> Value {
 }
 fn instructions(owner: bool, participant: bool) -> &'static str {
     if participant {
-        "You work in a team that Agent Relay runs. Read your assignment with get_team, and look in get_team_inbox between steps. Acknowledge each message with ack_team_delivery, and answer with post_team_message. When only the owner can decide something, ask your lead with post_team_message, recipientId lead and requestKind question."
+        "You work in a team that Agent Relay runs. Read your assignment with get_team, and look in get_team_inbox between steps. Acknowledge each message with ack_team_delivery, and answer with post_team_message. When only the owner can decide something, ask your lead with post_team_message, recipientId lead, requestKind question and your assignmentId."
     } else if owner {
         "Agent Relay is a shared environment where people and agents work together on projects. Call get_relay_status first: it shows what needs the owner, what is stuck, what runs, what is done and what the owner decided. To hand over work, call list_agents and then delegate, and read the result with get_task; do not start agent CLIs in a shell. When only the owner can decide something, ask with request_decision, with teamId when you lead a team, and when the owner answers a question in your chat, pass its id from get_relay_status and the exact words to settle_decision."
     } else {
