@@ -208,7 +208,7 @@ fn cancelled_lineage(engine: &crate::tasks::engine::Engine, task_id: &str) -> bo
 pub fn attempt(engine: &Arc<crate::tasks::engine::Engine>, state: &Path, agents: &[Value], task_id: &str, hint: Option<&str>, manual: bool, expected_sid: Option<&str>) -> (u16, Value) {
     let outcome = match engine.outcome_for_task(task_id) {
         Ok(Some(o)) => o,
-        Ok(None) => return if manual { err(404, "unknown_task") } else { synthetic("", task_id, "", "unknown_task") },
+        Ok(None) => return if manual { crate::tasks::engine::unknown_task(task_id, true) } else { synthetic("", task_id, "", "unknown_task") },
         Err(_) => return (500, json!({"error": "internal_error"})),
     };
     let trigger = outcome["eventId"].as_str().unwrap_or("").to_owned();
@@ -253,7 +253,7 @@ pub fn attempt(engine: &Arc<crate::tasks::engine::Engine>, state: &Path, agents:
         };
     }
     let Some(agent) = agents.iter().find(|a| a["id"].as_str() == Some(aid.as_str())).cloned() else {
-        return if manual { err(404, "unknown_agent") } else { pending(state, base, None, "unsupported") };
+        return if manual { crate::sessions::unknown_agent(&aid, agents) } else { pending(state, base, None, "unsupported") };
     };
     if !crate::sessions::capability::stdio_supported(&agent) {
         return pending(state, base, None, "unsupported");
@@ -412,7 +412,7 @@ fn steer_suppress(engine: &crate::tasks::engine::Engine, event: &str) -> (Option
 #[rustfmt::skip]
 pub fn steer_attempt(engine: &crate::tasks::engine::Engine, state: &Path, agents: &[Value], sid: &str, aid: &str, event: &str, message: &str, urgency: &str) -> (u16, Value) {
     let Some(agent) = agents.iter().find(|a| a["id"].as_str() == Some(aid)).cloned() else {
-        return err(404, "unknown_agent");
+        return crate::sessions::unknown_agent(aid, agents);
     };
     let existing = match load(state) {
         Ok(m) => m
@@ -501,7 +501,7 @@ pub fn route(engine: &Arc<crate::tasks::engine::Engine>, method: &str, path: &st
         return err(400, "invalid_session_id");
     }
     if !crate::sessions::exists(sid) {
-        return err(404, "unknown_session");
+        return crate::sessions::unknown(sid);
     }
     let rest = &parts[4..];
     if rest.len() == 1 && rest[0] == "resume-consent" {
@@ -515,7 +515,7 @@ pub fn route(engine: &Arc<crate::tasks::engine::Engine>, method: &str, path: &st
         }
         let (aid, enabled) = (body["agentId"].as_str().unwrap(), body["enabled"].as_bool().unwrap());
         let Some(a) = agents.iter().find(|a| a["id"].as_str() == Some(aid)) else {
-            return err(404, "unknown_agent");
+            return crate::sessions::unknown_agent(aid, agents);
         };
         if enabled && !crate::sessions::capability::stdio_supported(a) {
             return err(409, "unsupported_agent");
@@ -568,7 +568,7 @@ pub fn route(engine: &Arc<crate::tasks::engine::Engine>, method: &str, path: &st
         }
         let (aid, enabled) = (body["agentId"].as_str().unwrap(), body["enabled"].as_bool().unwrap());
         let Some(a) = agents.iter().find(|a| a["id"].as_str() == Some(aid)) else {
-            return err(404, "unknown_agent");
+            return crate::sessions::unknown_agent(aid, agents);
         };
         if enabled && !crate::sessions::capability::stdio_supported(a) {
             return err(409, "unsupported_agent");

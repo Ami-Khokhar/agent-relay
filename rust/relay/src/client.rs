@@ -134,7 +134,12 @@ pub(crate) fn token() -> Result<String, String> {
         })?;
     let m = f.metadata().map_err(|_| "relay token unavailable")?;
     if !m.is_file() || !private_token(m.uid(), unsafe { libc::geteuid() }, m.mode(), m.len()) {
-        return Err("unsafe relay token file".into());
+        let cure = if m.is_file() && m.uid() == unsafe { libc::geteuid() } && m.len() <= 8192 {
+            format!("others can read it. Run `chmod 600 {}`", path.display())
+        } else {
+            "it must be a file of yours, of at most 8 KiB".into()
+        };
+        return Err(format!("unsafe relay token file {}: {cure}", path.display()));
     }
     let mut s = String::new();
     f.read_to_string(&mut s)
@@ -435,7 +440,10 @@ fn check_owner_path(path: &str) -> Result<(), RequestError> {
 fn owner_token() -> Result<String, RequestError> {
     let missing = |path| std::fs::symlink_metadata(path).is_err();
     if token_from_environment().is_none() && token_path().is_some_and(missing) {
-        start_relay(&base_url()?)?;
+        let base = base_url()?;
+        if !start_relay(&base)? && health(&base, Duration::from_secs(2)).is_none() {
+            return Err(unreachable(not_running(&base)));
+        }
     }
     Ok(token()?)
 }
@@ -443,6 +451,19 @@ fn owner_token() -> Result<String, RequestError> {
 /// `true` once a relay answers. An error names what kept one from being started.
 fn start_relay(base: &Url) -> Result<bool, RequestError> {
     crate::autostart::maybe_start(base).map_err(unreachable)
+}
+
+pub(crate) fn not_running(base: &Url) -> String {
+    let address = base.origin().ascii_serialization();
+    if crate::decisions::cli::in_a_worker() {
+        return format!("Relay is not running at {address}. Only its owner can start it, so say this in your result.");
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let start = match crate::install::service_definition::defined_relay(&home) {
+        Some(_) => "agent-relay install",
+        None => "agent-relay serve",
+    };
+    format!("Relay is not running at {address}.\nStart it with `{start}`, or see why with `agent-relay diagnose`.")
 }
 
 fn unreachable(message: String) -> RequestError {
@@ -520,15 +541,10 @@ fn send_request(
                         && !s.contains(&credential)
                 })
                 .map(str::to_owned);
-            // Only publish a known, actionable message. Arbitrary relay bodies can contain secrets.
             let advice = match relay_code.as_deref() {
                 Some("invalid_wait") => " - retry with a shorter wait and check /healthz limits.maxWaitMs where available",
                 Some("agent_not_launchable") => " - the command or folder of this worker is missing, so no task was created. get_relay_status with its agentId, or `agent-relay diagnose --agent ID`, shows which",
                 _ => "",
-            };
-            let message = match &relay_code {
-                Some(c) => format!("relay returned HTTP {code}: {c}{advice}"),
-                None => format!("relay returned HTTP {code}"),
             };
             let text = |key: &str| {
                 payload
@@ -536,6 +552,11 @@ fn send_request(
                     .and_then(|v| v.get(key))
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty() && !s.contains(&credential))
+            };
+            let message = match (&relay_code, text("message")) {
+                (Some(c), Some(said)) => format!("{}{advice} (HTTP {code}: {c})", said.replace(char::is_control, " ")),
+                (Some(c), None) => format!("relay returned HTTP {code}: {c}{advice}"),
+                (None, _) => format!("relay returned HTTP {code}"),
             };
             let error = text("error").unwrap_or("relay_request_failed");
             let reply = serde_json::json!({
@@ -551,7 +572,7 @@ fn send_request(
             });
         }
         Err(e) if e.kind() == ureq::ErrorKind::ConnectionFailed => {
-            return Err(unreachable("relay request failed".into()))
+            return Err(unreachable(not_running(base)))
         }
         Err(_) => {
             return Err(RequestError {

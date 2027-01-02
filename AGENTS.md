@@ -19,7 +19,7 @@ to do.
 | Teams, worktrees, wake, board | `rust/relay/src/teams/`, `rust/relay/src/web/board/` | `service`, `team_limits` |
 | Messages: inbox, delivery, events | `rust/relay/src/messages/` | `delivery_peers`, `failed_claim_cases`, `events` |
 | Workflows | `rust/relay/src/workflows/` | `workflow_runs` |
-| Commands and MCP tools | `rust/relay/src/main.rs`, `rust/relay/src/client.rs`, `rust/relay/src/mcp/` | `registry_and_commands`, `mcp_tools`, `access` |
+| Commands and MCP tools | `rust/relay/src/main.rs`, `rust/relay/src/client.rs`, `rust/relay/src/mcp/` | `registry_and_commands`, `mcp_tools`, `access`, `failures` |
 | Sessions of a harness | `rust/relay/src/sessions/` | `service` |
 | Install, rollback, uninstall | `rust/relay/src/install/` | `service_install`. CI runs `real_install` on a throwaway machine |
 | Releases and updates | `rust/relay/src/releases/` | `native_update`, `release_updates`, `update_flow` |

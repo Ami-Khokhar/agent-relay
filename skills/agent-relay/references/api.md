@@ -294,7 +294,8 @@ A session may use `GET /v1/status`, `GET /v1/teams`, `GET /v1/teams/:id` and
 
 Returns the current task. Terminal tasks additionally include `startedAt`, `finishedAt`,
 and usually `output` / `error` / `outputTruncated`. A terminal task that was evicted to make
-room returns `404 unknown_task`, and its `requestId` is released.
+room returns `404 unknown_task`. Its `requestId` stays taken for seven days: the same request
+again returns the earlier task without its output.
 
 Add `?waitMs=<ms>` to long-poll: the server holds the request until the task is terminal or
 the wait elapses (maximum `A2A_RELAY_MAX_WAIT_MS`). A value that is not an integer from 1 to
@@ -540,6 +541,9 @@ Workflows: `queued`, `running`, `completed`, `failed`, `cancelled`. Workflow ste
 `pending`, `running`, `completed`, `failed`, `skipped`, `cancelled`.
 
 ## Error responses
+
+`message` says in a sentence what failed and what to do next, where Relay knows it. Programs
+compare `error` and the status, never `message`.
 
 | Status | `error` | Meaning |
 | --- | --- | --- |

@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from helper import BINARY, PYTHON, TOKEN, Relay, free_port, send_json, start_http_server, stop_http_server
+from update_flow import run_on_terminal
+
+CHILD = '''import json, os, urllib.error, urllib.request
+request = urllib.request.Request(os.environ["AGENT_RELAY_URL"] + "/v1/tasks", json.dumps({"agentId": "ecko", "input": "x"}).encode(),
+    {"Authorization": "Bearer " + os.environ["AGENT_RELAY_WORKER_TOKEN"], "Content-Type": "application/json"})
+try:
+    urllib.request.urlopen(request)
+except urllib.error.HTTPError as refused:
+    print(refused.read().decode())'''
+
+
+class Failures(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name).resolve()
+        self.port = free_port()
+        self.address = f'http://127.0.0.1:{self.port}'
+        self.registry = self.home / '.config/agent-relay/agents.json'
+        self.token = self.registry.with_name('token')
+        self.env = {**{name: value for name, value in os.environ.items() if not name.startswith(('AGENT_', 'A2A_', 'XDG_'))},
+                    'HOME': str(self.home), 'AGENT_RELAY_PORT': str(self.port), 'AGENT_RELAY_STATE_DIR': str(self.home / 'state')}
+
+    def relay(self):
+        relay = Relay([{'id': 'echo', 'command': PYTHON, 'args': ['-c', 'print("done")'], 'cwd': str(self.home)},
+                       {'id': 'lead', 'command': PYTHON, 'args': ['-c', CHILD], 'cwd': str(self.home), 'delegateTo': ['echo']}])
+        self.addCleanup(relay.close)
+        return relay
+
+    def run_(self, *args, env=None, **options):
+        return subprocess.run([str(BINARY), *args], env=env or self.env, capture_output=True, text=True, timeout=20,
+                              **{'stdin': subprocess.DEVNULL, **options})
+
+    def refused(self, *args, env=None):
+        done = self.run_(*args, env=env)
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        return done.stderr
+
+    def tool(self, name, arguments=None, **env):
+        request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': name, 'arguments': arguments or {}}}
+        done = self.run_('mcp', env={**self.env, **env}, stdin=None, input=json.dumps(request) + '\n')
+        return json.loads(done.stdout)['result']['structuredContent']
+
+    def test_a_refused_command_prints_the_sentence_of_relay_and_keeps_the_code_word(self):
+        relay = self.relay()
+        done = relay.run_task(agentId='echo', input='x', requestId='taken')
+        for args, sentence, code in (
+                (('tasks', 'submit', '--agent', 'ecko', '--input', 'x'), 'No agent has the ID "ecko". Use one of these: echo, lead.', '404: unknown_agent'),
+                (('tasks', 'submit', '--agent', 'echo', '--input', 'x', '--cwd', '/etc'), 'cwd is not inside an allowed root for agent echo', '400: cwd_not_allowed'),
+                (('tasks', 'submit', '--agent', 'echo', '--input', 'y', '--request-id', 'taken'), 'send new work with a new requestId', '409: request_id_conflict'),
+                (('tasks', 'status', 'gone'), 'Relay holds no task with the ID "gone".', '404: unknown_task'),
+                (('status', '--since', '5x'), 'such as 45m, 12h or 3d', '400: invalid_since'),
+                (('status', '--project', 'sho'), 'There is no project "sho".', '404: project_not_found'),
+                (('sessions', 'rename', 'gone', 'new'), 'There is no session with the ID "gone".', '404: unknown_session')):
+            with self.subTest(args=args):
+                said = self.refused(*args, env=relay.env)
+                self.assertIn(sentence, said)
+                self.assertIn(f'(HTTP {code})', said)
+        self.assertEqual(done['status'], 'completed')
+        status, answer = relay.request('POST', '/v1/tasks', {'agentId': 'ecko', 'input': 'x'})
+        self.assertEqual((status, answer['error']), (404, 'unknown_agent'))
+        self.assertEqual(self.tool('delegate', {'agentId': 'ecko', 'input': 'x'}, **relay.env)['message'], answer['message'])
+
+    def test_a_worker_learns_only_the_agents_that_it_may_use(self):
+        refusal = json.loads(self.relay().run_task(agentId='lead', input='x')['output'])
+        self.assertEqual(refusal, {'error': 'unknown_agent', 'message': 'No agent has the ID "ecko". Use one of these: echo.'})
+
+    def test_an_answer_with_the_credential_is_not_printed(self):
+        server, port = start_http_server(lambda request: send_json(request, 400, {'error': 'invalid_request', 'message': 'not ' + TOKEN}))
+        self.addCleanup(stop_http_server, server)
+        said = self.refused('sessions', 'list', env={**self.env, 'AGENT_RELAY_URL': f'http://127.0.0.1:{port}', 'AGENT_RELAY_TOKEN': TOKEN})
+        self.assertNotIn(TOKEN, said)
+        self.assertIn('HTTP 400: invalid_request', said)
+
+    def test_every_command_says_that_relay_is_stopped_and_how_to_start_it(self):
+        commands = (('tasks', 'submit', '--agent', 'echo', '--input', 'x'), ('tasks', 'status', 'x'), ('inbox', 'peek', '--as', 'owner'),
+                    ('history', 'tasks'), ('usage',), ('sessions', 'list'), ('sessions', 'create', 'x'), ('status',))
+        for token in ({}, {'AGENT_RELAY_TOKEN': TOKEN}):
+            for args in commands:
+                with self.subTest(args=args, token=bool(token)):
+                    said = self.refused(*args, env={**self.env, **token})
+                    self.assertIn(f'Relay is not running at {self.address}.\nStart it with `agent-relay serve`', said)
+                    self.assertIn('agent-relay diagnose', said)
+        for name in ('get_relay_status', 'list_agents', 'list_sessions'):
+            answer = self.tool(name, AGENT_RELAY_AUTOSTART='0', AGENT_RELAY_TOKEN=TOKEN)
+            self.assertEqual(answer['error'], 'relay_unreachable')
+            self.assertIn(f'Relay is not running at {self.address}.', answer['message'])
+        worker = self.refused('tasks', 'status', 'x', env={**self.env, 'AGENT_RELAY_WORKER_TOKEN': 'worker', 'AGENT_RELAY_PARENT_TASK_ID': 'x'})
+        self.assertIn('Only its owner can start it', worker)
+        self.assertNotIn('serve', worker)
+        self.assertFalse((self.home / 'state').exists())
+
+    def test_a_stopped_service_is_started_by_install_and_not_by_serve(self):
+        name = 'Library/LaunchAgents/com.agent-relay.native.plist' if sys.platform == 'darwin' else '.config/systemd/user/agent-relay-native.service'
+        (self.home / name).parent.mkdir(parents=True)
+        (self.home / name).write_text('synthetic')
+        for args in (('status',), ('open',), ('usage',)):
+            said = self.refused(*args, env={**self.env, 'AGENT_RELAY_TOKEN': TOKEN})
+            self.assertIn('Start it with `agent-relay install`', said)
+            self.assertNotIn('serve', said)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -506,6 +506,17 @@ fn mint_consumer_references(this: &Engine, preview: &[Value], task_id: &str) -> 
     }
     Ok(out)
 }
+pub(crate) fn request_id_conflict() -> (u16, Value) {
+    let message = "This requestId belongs to an earlier request with other values. Repeat that request unchanged, or send new work with a new requestId.";
+    (409, json!({"error":"request_id_conflict","message":message}))
+}
+pub(crate) fn unknown_task(id: &str, for_owner: bool) -> (u16, Value) {
+    let history = match for_owner {
+        true => format!(" A restart removes results. `agent-relay history tasks --task-id {id}` shows what Relay recorded about it."),
+        false => String::new(),
+    };
+    (404, json!({"error":"unknown_task","message":format!("Relay holds no task with the ID {id:?}.{history}")}))
+}
 fn revoke_consumer_references(this: &Engine, task_id: &str) {
     let _ = this.output_store().revoke_references_for_scope("worker", task_id);
 }
@@ -527,9 +538,10 @@ fn preview_task(this: &Engine, body: &Value, worker_id: &Option<String>) -> RefE
             return (400, json!({"error":"unknown_field","message":format!("Unknown request field: {k}")}));
         }
     }
-    let Some(agent_id) = body["agentId"].as_str() else { return (404, json!({"error":"unknown_agent"})); };
     let agents = this.agents();
-    let Some(agent) = agents.iter().find(|a| a["id"] == agent_id).cloned() else { return (404, json!({"error":"unknown_agent"})); };
+    let Some(agent) = agents.iter().find(|a| a["id"].is_string() && a["id"] == body["agentId"]).cloned() else {
+        return this.unknown_agent(&body["agentId"], worker_id.as_deref());
+    };
     let input = body["input"].as_str().unwrap_or("");
     let role = agent.get("_role").cloned();
     let principals = caller_principals(worker_id);
@@ -600,7 +612,7 @@ fn preview_task(this: &Engine, body: &Value, worker_id: &Option<String>) -> RefE
     };
     let mut out = json!({
         "canRun": can_run,
-        "agentId": agent_id,
+        "agentId": agent["id"],
         "adapter": kind,
         "identity": effective["identity"].clone(),
         "effective": {"adapter": effective["adapter"].clone(), "identity": effective["identity"].clone(), "limits": effective["limits"].clone(), "policy": effective["policy"].clone(), "readOnly": effective["policy"]["readOnly"].clone(), "launchability": effective["launchability"].clone()},
@@ -1208,6 +1220,30 @@ impl Engine {
     pub(crate) fn agents(&self) -> Arc<Vec<Value>> {
         self.agents.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
+    fn usable_agents(&self, worker_id: Option<&str>) -> Result<Vec<Value>, (u16, Value)> {
+        let registered = self.agents();
+        let Some(id) = worker_id else {
+            return Ok(registered.to_vec());
+        };
+        let s = self.state.lock().unwrap();
+        let Some(parent) = s.tasks.get(id) else {
+            return Err((401, json!({"error":"unauthorized"})));
+        };
+        let policy = submission_policy(
+            parent.workspace.as_deref(),
+            parent.session_scope.as_deref(),
+            Some((id, parent)),
+        )?;
+        if delegation_limit_refusal(&s.tasks, parent, policy.as_ref()).is_some() {
+            return Ok(Vec::new());
+        }
+        let refused = |a: &Value| delegation_refusal(&s.tasks, &registered, id, a["id"].as_str().unwrap_or(""));
+        Ok(registered.iter().filter(|a| refused(a).is_none()).cloned().collect())
+    }
+    fn unknown_agent(&self, wanted: &Value, worker_id: Option<&str>) -> (u16, Value) {
+        let usable = self.usable_agents(worker_id).unwrap_or_default();
+        (404, crate::agents::listing::unknown_agent(wanted, &usable))
+    }
     pub(crate) fn set_agents(&self, agents: Vec<Value>) {
         *self.agents.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(agents);
         self.readiness.clear();
@@ -1669,7 +1705,7 @@ impl Engine {
             let task = match task_id {
                 Some(id) => match s.tasks.get(id) {
                     Some(t) => Some(t),
-                    None => return (404, json!({"error":"unknown_task"})),
+                    None => return unknown_task(id, worker_id.is_none()),
                 },
                 None => None,
             };
@@ -1735,37 +1771,16 @@ impl Engine {
         }
         if method == "GET" && path == "/v1/agents" {
             let tags: Vec<&str> = query.get("tag").map_or(Vec::new(), |t| t.split('\n').collect());
-            let registered = self.agents();
-            let mut agents: Vec<&Value> = registered
-                .iter()
-                .filter(|a| {
-                    tags.iter().all(|tag| {
-                        a["tags"].as_array().is_some_and(|t| t.iter().any(|v| v == tag))
-                    })
+            let usable = match self.usable_agents(worker_id.as_deref()) {
+                Ok(usable) => usable,
+                Err(refusal) => return refusal,
+            };
+            let agents = usable.iter().filter(|a| {
+                tags.iter().all(|tag| {
+                    a["tags"].as_array().is_some_and(|t| t.iter().any(|v| v == tag))
                 })
-                .collect();
-            if let Some(id) = worker_id.as_deref() {
-                let s = self.state.lock().unwrap();
-                let Some(parent) = s.tasks.get(id) else {
-                    return (401, json!({"error":"unauthorized"}));
-                };
-                let policy = match submission_policy(
-                    parent.workspace.as_deref(),
-                    parent.session_scope.as_deref(),
-                    Some((id, parent)),
-                ) {
-                    Ok(policy) => policy,
-                    Err(refusal) => return refusal,
-                };
-                if delegation_limit_refusal(&s.tasks, parent, policy.as_ref()).is_some() {
-                    agents.clear();
-                }
-                agents.retain(|a| {
-                    let agent = a["id"].as_str().unwrap_or("");
-                    delegation_refusal(&s.tasks, &registered, id, agent).is_none()
-                });
-            }
-            let agents: Vec<Value> = agents.into_iter().map(listing).collect();
+            });
+            let agents: Vec<Value> = agents.map(listing).collect();
             return (
                 200,
                 json!({"agents":agents,"revision":crate::revision::report()}),
@@ -1784,7 +1799,7 @@ impl Engine {
                 }
                 let agent = self.agents().iter().find(|a| a["id"].as_str() == Some(id)).cloned();
                 let Some(agent) = agent else {
-                    return (404, json!({"error":"unknown_agent"}));
+                    return self.unknown_agent(&json!(id), worker_id.as_deref());
                 };
                 let (readiness, check) = self.check_readiness(&agent);
                 return (200, json!({"agentId":id,"readiness":readiness,"check":check}));
@@ -1797,7 +1812,7 @@ impl Engine {
             }
             let agent = self.agents().iter().find(|a| a["id"].as_str() == Some(rest)).cloned();
             let Some(agent) = agent else {
-                return (404, json!({"error":"unknown_agent"}));
+                return self.unknown_agent(&json!(rest), worker_id.as_deref());
             };
             let effective = crate::agents::listing::effective(&agent);
             let mut entry = listing(&agent);
@@ -1867,12 +1882,12 @@ impl Engine {
                 }
             }
             let Some(agent) = body["agentId"].as_str() else {
-                return (404, json!({"error":"unknown_agent"}));
+                return self.unknown_agent(&body["agentId"], worker_id.as_deref());
             };
             // One snapshot: a reload must not change the entry halfway through these checks.
             let agents = self.agents();
             let Some(entry) = agents.iter().find(|a| a["id"] == agent) else {
-                return (404, json!({"error":"unknown_agent"}));
+                return self.unknown_agent(&body["agentId"], worker_id.as_deref());
             };
             if body["input"].as_str().filter(|s| !s.is_empty()).is_none() {
                 return (400, json!({"error":"input_required"}));
@@ -2105,7 +2120,7 @@ impl Engine {
                         && t.data.get("parentTaskId") == request.get("parentTaskId")
                 }) {
                     if t.request != request {
-                        return (409, json!({"error":"request_id_conflict"}));
+                        return request_id_conflict();
                     }
                     return (200, visible(&t.data, false));
                 }
@@ -2235,7 +2250,7 @@ impl Engine {
                         let shape = self.intake.current_entry(&enq.task_id).ok().flatten().map(|e| e.visible()).or_else(|| self.intake.get_dedupe_by_task(&enq.task_id).ok().flatten().map(|e| e.visible())).unwrap_or_else(|| visible(&data, false));
                         (if enq.replay { 200 } else { 202 }, shape)
                     }
-                    Err(crate::tasks::intake_queue::EnqueueError::Conflict) => { revoke_consumer_references(self, &id); (409, json!({"error":"request_id_conflict"})) }
+                    Err(crate::tasks::intake_queue::EnqueueError::Conflict) => { revoke_consumer_references(self, &id); request_id_conflict() }
                     Err(crate::tasks::intake_queue::EnqueueError::Full) => { revoke_consumer_references(self, &id); (429, json!({"error":"intake_queue_full"})) }
                     Err(crate::tasks::intake_queue::EnqueueError::StorageFull(m)) => { revoke_consumer_references(self, &id); (507, json!({"error":"intake_storage_full","message":m})) }
                     Err(crate::tasks::intake_queue::EnqueueError::Other(m)) => { revoke_consumer_references(self, &id); (500, json!({"error":"intake_unavailable","message":m})) }
@@ -2259,7 +2274,7 @@ impl Engine {
                             return (200, visible(&data, false));
                         }
                         Ok(_) => {}
-                        Err(crate::tasks::intake_queue::EnqueueError::Conflict) => { revoke_consumer_references(self, &id); return (409, json!({"error":"request_id_conflict"})); }
+                        Err(crate::tasks::intake_queue::EnqueueError::Conflict) => { revoke_consumer_references(self, &id); return request_id_conflict(); }
                         Err(crate::tasks::intake_queue::EnqueueError::StorageFull(m)) => { revoke_consumer_references(self, &id); return (507, json!({"error":"intake_storage_full","message":m})); }
                         Err(crate::tasks::intake_queue::EnqueueError::Other(m)) => { revoke_consumer_references(self, &id); return (500, json!({"error":"intake_unavailable","message":m})); }
                         Err(crate::tasks::intake_queue::EnqueueError::Full) => { revoke_consumer_references(self, &id); return (429, json!({"error":"intake_queue_full"})); }
@@ -2308,7 +2323,7 @@ impl Engine {
                 return s
                     .tasks
                     .get(&id)
-                    .map_or((404, json!({"error":"unknown_task"})), |t| {
+                    .map_or_else(|| unknown_task(&id, worker_id.is_none()), |t| {
                         (200, waited(visible(&t.data, false), Some(ms)))
                     });
             }
@@ -2382,7 +2397,7 @@ impl Engine {
                             };
                         }
                     }
-                    Ok(None) => return (404, json!({"error":"unknown_task"})),
+                    Ok(None) => return unknown_task(id, worker_id.is_none()),
                     Err(m) => return (500, json!({"error":"intake_unavailable","message":m})),
                 }
             }
@@ -2441,7 +2456,7 @@ impl Engine {
                         Err(m) => return (500, json!({"error":"intake_unavailable","message":m})),
                     },
                 };
-                let Some(found) = found else { return (404, json!({"error":"unknown_task"})) };
+                let Some(found) = found else { return unknown_task(id, worker_id.is_none()) };
                 let v = waited(found, query.get("waitMs").and_then(|v| v.parse().ok()));
                 return (200, if include_output { v } else { strip_output(v) });
             }

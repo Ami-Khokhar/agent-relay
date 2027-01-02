@@ -131,7 +131,7 @@ class CommandsAndTools(unittest.TestCase):
             if request.command == 'POST':
                 send_json(request, 202, {'id': 'task-1', 'status': 'queued'})
             else:
-                send_json(request, 400, {'error': 'invalid_wait', 'message': 'secret\nunsafe'})
+                send_json(request, 400, {'error': 'invalid_wait', 'message': 'wait\nless'})
 
         server, port = start_http_server(refuse_to_wait)
         self.addCleanup(stop_http_server, server)
@@ -141,7 +141,7 @@ class CommandsAndTools(unittest.TestCase):
         self.assertEqual(result['id'], 'task-1')
         self.assertTrue(result['waitFailed'])
         self.assertEqual(result['waitError']['error'], 'invalid_wait')
-        self.assertNotIn('secret', result['waitError']['message'])
+        self.assertIn('wait less - retry with a shorter wait', result['waitError']['message'])
 
     def test_mcp_worker_scope(self):
         rendezvous = str(self.relay.folder / 'credential.json')

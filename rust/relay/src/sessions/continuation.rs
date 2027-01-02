@@ -47,7 +47,7 @@ fn validate_workspace(agent: &Value, ws: &str) -> Result<String, (u16, Value)> {
     }
 }
 fn agent_for(agents: &[Value], aid: &str) -> Result<Value, (u16, Value)> {
-    agents.iter().find(|a| a["id"].as_str() == Some(aid)).cloned().ok_or_else(|| err(404, "unknown_agent"))
+    agents.iter().find(|a| a["id"].as_str() == Some(aid)).cloned().ok_or_else(|| crate::sessions::unknown_agent(aid, agents))
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Outcome { state: &'static str, reason: &'static str, can_resume: bool, can_steer: bool }
@@ -110,7 +110,7 @@ fn list(method: &str, query: &BTreeMap<String, String>, tasks: &[Value], agents:
 fn resolve(method: &str, sid: &str, body: &Value, tasks: &[Value], agents: &[Value], state: &Path) -> (u16, Value) {
     if method != "POST" { return err(405, "method_not_allowed"); }
     if !crate::sessions::valid_id(sid) { return err(400, "invalid_session_id"); }
-    if !crate::sessions::exists(sid) { return err(404, "unknown_session"); }
+    if !crate::sessions::exists(sid) { return crate::sessions::unknown(sid); }
     let valid = body.as_object().is_some_and(|o| o.len() == 3 && o.keys().all(|k| ["agentId", "workspace", "target"].contains(&k.as_str())))
         && body["agentId"].as_str().is_some_and(crate::sessions::valid_id) && body["workspace"].as_str().is_some()
         && body["target"].as_str().is_some_and(|t| !t.is_empty() && t.len() <= 256);

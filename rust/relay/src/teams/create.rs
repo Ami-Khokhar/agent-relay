@@ -109,7 +109,9 @@ pub fn create(body: &Value, registry: &[Value], state: &Path) -> (u16, Value) {
             .iter()
             .find(|a| a.get("id").and_then(Value::as_str) == Some(agent_id))
         else {
-            return (400, json!({"error":"unknown_agent","agentId":agent_id}));
+            let mut refusal = crate::agents::listing::unknown_agent(&json!(agent_id), registry);
+            refusal["agentId"] = json!(agent_id);
+            return (400, refusal);
         };
         if id == "lead" || !seen.insert(id) {
             return (

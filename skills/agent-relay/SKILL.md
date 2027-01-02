@@ -704,9 +704,10 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
 
 | Symptom | Cause / fix |
 | --- | --- |
-| Relay exits with `Configuration error: ...` | Invalid registry; the message names the agent. |
-| Relay exits with `Address already in use` | Another relay is running; set `A2A_RELAY_PORT`. |
-| `404 unknown_agent` | `agentId` not in the registry, or reload after editing. |
+| Relay exits with `Configuration error: ...` | Invalid registry; the message names the file and the agent. |
+| Relay exits with `a relay already runs at ...` or `another program uses ...` | The port is taken. Use the relay that runs, or set `AGENT_RELAY_PORT`. |
+| `Relay is not running at ...` | Nothing answers there. The message names the command that starts Relay. |
+| `404 unknown_agent` | `agentId` not in the registry, or reload after editing; the message lists the agents that you can use. |
 | `400 cwd_not_allowed` | Per-task `cwd` is outside the agent's `allowedRoots`/`cwd`; add the root. |
 | `400 invalid_wait` | `waitMs` is not an integer from 1 to `A2A_RELAY_MAX_WAIT_MS`; the message names the range. The MCP `wait_task` and `delegate` clamp instead. |
 | `400 unknown_field` | A request field is misspelled or unsupported; the message names it. |

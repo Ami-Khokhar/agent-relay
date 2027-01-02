@@ -21,6 +21,10 @@ fn err(status: u16, code: &str) -> (u16, Value) {
     (status, json!({"error": code}))
 }
 
+pub(crate) fn not_found(id: &str) -> (u16, Value) {
+    (404, json!({"error": "project_not_found", "message": format!("There is no project {id:?}. `GET /v1/projects` lists the projects with their IDs.")}))
+}
+
 pub(crate) fn now() -> Result<f64, (u16, Value)> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -246,7 +250,7 @@ fn list(state: &Path) -> (u16, Value) {
 
 pub(crate) fn read(id: &str, state: &Path) -> (u16, Value) {
     if !valid_id(id) {
-        return err(404, "project_not_found");
+        return not_found(id);
     }
     let registered = match open_database(state, false) {
         Ok(Some(db)) if table_exists(&db, "projects") => match load_all(&db, OWNER) {
@@ -259,7 +263,7 @@ pub(crate) fn read(id: &str, state: &Path) -> (u16, Value) {
     let all = with_legacy(registered, state);
     match all.iter().find(|p| p.id == id) {
         Some(project) => (200, json!({"project": view(project, &all)})),
-        None => err(404, "project_not_found"),
+        None => not_found(id),
     }
 }
 
@@ -357,7 +361,7 @@ fn create(body: &Value, state: &Path) -> (u16, Value) {
 
 fn update(id: &str, body: &Value, state: &Path) -> (u16, Value) {
     if !valid_id(id) {
-        return err(404, "project_not_found");
+        return not_found(id);
     }
     let Some(obj) = body.as_object() else {
         return err(400, "invalid_request");
@@ -385,7 +389,7 @@ fn update(id: &str, body: &Value, state: &Path) -> (u16, Value) {
     };
     let exists = state.join(crate::stores::TEAMS).exists();
     if !exists {
-        return err(404, "project_not_found");
+        return not_found(id);
     }
     let db = match open_database(state, true) {
         Ok(Some(db)) => db,
@@ -412,7 +416,7 @@ fn update(id: &str, body: &Value, state: &Path) -> (u16, Value) {
             .optional()
             .map_err(|_| err(500, "internal_error"))?;
         let Some(current) = current else {
-            return Err(err(404, "project_not_found"));
+            return Err(not_found(id));
         };
         let new_parent = match parent {
             None => current.parent_id.clone(),
@@ -450,7 +454,7 @@ fn update(id: &str, body: &Value, state: &Path) -> (u16, Value) {
             )
             .map_err(|_| err(500, "project_store_unavailable"))?;
         if changed != 1 {
-            return Err(err(404, "project_not_found"));
+            return Err(not_found(id));
         }
         if let Some(folder) = &folder {
             crate::projects::folders::assign(&db, folder, id)?;

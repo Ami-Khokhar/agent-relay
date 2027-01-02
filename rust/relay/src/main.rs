@@ -347,7 +347,7 @@ fn ask_relay(method: &str, path: &str) -> Result<Value, String> {
     let answer = client::owner_request(method, path, None, std::time::Duration::from_secs(10));
     if let (Err(_), Ok(url)) = (&answer, client::base_url()) {
         if client::health(&url, std::time::Duration::from_secs(2)).is_none() {
-            eprintln!("Relay is not running at {}.\nStart it with `agent-relay serve`, or see why with `agent-relay diagnose`.", url.as_str().trim_end_matches('/'));
+            eprintln!("{}", client::not_running(&url));
             std::process::exit(1)
         }
     }

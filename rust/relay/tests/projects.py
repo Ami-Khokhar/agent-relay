@@ -276,7 +276,7 @@ class ProjectFoldersTest(unittest.TestCase):
         for unknown in ('missing', '', 7, None):
             status, refused = self.a.request('POST', '/v1/tasks', {
                 'agentId': 'claude', 'input': 'x', 'projectId': unknown})
-            self.assertEqual((status, refused), (404, {'error': 'project_not_found'}))
+            self.assertEqual((status, refused['error']), (404, 'project_not_found'))
         other = self.a.request('POST', '/v1/projects', {'name': 'Other'})[1]['project']['id']
         again = {'agentId': 'claude', 'input': 'x', 'cwd': str(self.shop), 'requestId': 'r'}
         for restart in (False, True):

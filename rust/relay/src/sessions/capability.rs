@@ -188,7 +188,7 @@ pub fn route(
     }
     let rest = &parts[4..];
     if !crate::sessions::exists(sid) {
-        return (404, json!({"error": "unknown_session"}));
+        return crate::sessions::unknown(sid);
     }
     let agent = |aid: &str| agents.iter().find(|a| a["id"].as_str() == Some(aid));
     if rest.len() == 1 && rest[0] == "capability" {
@@ -298,7 +298,7 @@ pub fn route(
             None => return (400, json!({"error": "invalid_workspace"})),
         };
         let Some(a) = agent(aid) else {
-            return (404, json!({"error": "unknown_agent"}));
+            return crate::sessions::unknown_agent(aid, agents);
         };
         let (is_supported, reg_steer) = flags(a);
         if !is_supported {

@@ -101,6 +101,12 @@ fn render(id: &str, v: &Value, tasks: &[Value]) -> Value {
         );
     json!({"sessionId":id,"name":v["name"],"activeTasks":active,"createdAt":v["createdAt"],"lastActivityAt":latest})
 }
+pub(crate) fn unknown(session_id: &str) -> (u16, Value) {
+    (404, json!({"error":"unknown_session","message":format!("There is no session with the ID {session_id:?}. `agent-relay sessions list` shows the sessions.")}))
+}
+pub(crate) fn unknown_agent(agent_id: &str, agents: &[Value]) -> (u16, Value) {
+    (404, crate::agents::listing::unknown_agent(&json!(agent_id), agents))
+}
 pub fn exists(session_id: &str) -> bool {
     valid_id(session_id) && load().contains_key(session_id)
 }
@@ -174,7 +180,7 @@ pub fn route(
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let status = if rename.is_some() {
         if !data.contains_key(&id) {
-            return (404, json!({"error":"unknown_session"}));
+            return unknown(&id);
         }
         200
     } else {

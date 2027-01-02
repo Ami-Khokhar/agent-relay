@@ -53,7 +53,7 @@ fn token_scope(db: &Connection, token: &str) -> Option<(String, String)> {
 }
 
 fn add_participant(state: &Path, project_id: &str, body: &Value) -> (u16, Value) {
-    if !project_exists(state, project_id) { return err(404, "project_not_found"); }
+    if !project_exists(state, project_id) { return crate::projects::not_found(project_id); }
     let Some(obj) = body.as_object() else { return err(400, "invalid_request"); };
     if obj.keys().any(|k| !["participantId", "kind"].contains(&k.as_str())) { return err(400, "invalid_request"); }
     let Some(participant_id) = obj.get("participantId").and_then(Value::as_str).filter(|s| valid_identity(s)) else {
@@ -72,7 +72,7 @@ fn add_participant(state: &Path, project_id: &str, body: &Value) -> (u16, Value)
 }
 
 fn list_participants(state: &Path, project_id: &str) -> (u16, Value) {
-    if !project_exists(state, project_id) { return err(404, "project_not_found"); }
+    if !project_exists(state, project_id) { return crate::projects::not_found(project_id); }
     let Some(db) = open_read(state) else { return (200, json!({"participants": []})); };
     if !table_exists(&db, "project_participants") { return (200, json!({"participants": []})); }
     let result = (|| -> Result<Vec<Value>, rusqlite::Error> {
@@ -84,7 +84,7 @@ fn list_participants(state: &Path, project_id: &str) -> (u16, Value) {
 }
 
 fn remove_participant(state: &Path, project_id: &str, participant_id: &str) -> (u16, Value) {
-    if !project_exists(state, project_id) { return err(404, "project_not_found"); }
+    if !project_exists(state, project_id) { return crate::projects::not_found(project_id); }
     if !valid_identity(participant_id) { return err(404, "participant_not_found"); }
     let db = match open_write(state) { Ok(db) => db, Err(e) => return e };
     in_tx(&db, || {
@@ -96,7 +96,7 @@ fn remove_participant(state: &Path, project_id: &str, participant_id: &str) -> (
 }
 
 fn add_link(state: &Path, project_id: &str, body: &Value) -> (u16, Value) {
-    if !project_exists(state, project_id) { return err(404, "project_not_found"); }
+    if !project_exists(state, project_id) { return crate::projects::not_found(project_id); }
     let Some(obj) = body.as_object() else { return err(400, "invalid_request"); };
     if obj.len() != 2 || obj.keys().any(|k| !["kind", "refId"].contains(&k.as_str())) { return err(400, "invalid_request"); }
     let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
@@ -117,7 +117,7 @@ fn add_link(state: &Path, project_id: &str, body: &Value) -> (u16, Value) {
 }
 
 fn list_links(state: &Path, project_id: &str) -> (u16, Value) {
-    if !project_exists(state, project_id) { return err(404, "project_not_found"); }
+    if !project_exists(state, project_id) { return crate::projects::not_found(project_id); }
     let Some(db) = open_read(state) else { return (200, json!({"links": []})); };
     if !table_exists(&db, "project_links") { return (200, json!({"links": []})); }
     let result = (|| -> Result<Vec<Value>, rusqlite::Error> {
@@ -129,7 +129,7 @@ fn list_links(state: &Path, project_id: &str) -> (u16, Value) {
 }
 
 fn remove_link(state: &Path, project_id: &str, kind: &str, ref_id: &str) -> (u16, Value) {
-    if !project_exists(state, project_id) { return err(404, "project_not_found"); }
+    if !project_exists(state, project_id) { return crate::projects::not_found(project_id); }
     if !["team", "session"].contains(&kind) || !valid_segment(ref_id) { return err(400, "invalid_request"); }
     let db = match open_write(state) { Ok(db) => db, Err(e) => return e };
     in_tx(&db, || {
@@ -140,7 +140,7 @@ fn remove_link(state: &Path, project_id: &str, kind: &str, ref_id: &str) -> (u16
 }
 
 fn send_delivery(state: &Path, project_id: &str, body: &Value) -> (u16, Value) {
-    if !project_exists(state, project_id) { return err(404, "project_not_found"); }
+    if !project_exists(state, project_id) { return crate::projects::not_found(project_id); }
     let Some(obj) = body.as_object() else { return err(400, "invalid_request"); };
     if obj.keys().any(|k| !["recipientId", "body"].contains(&k.as_str())) { return err(400, "invalid_request"); }
     let Some(text) = obj.get("body").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && s.chars().count() <= 2000) else {

@@ -229,7 +229,9 @@ fn agent_identity_and_detail_route_match_fixtures() {
 
     let (status, _, value) = http_json(port, "GET", "/v1/agents/nope", Some(TOKEN), "");
     assert_eq!(status, 404);
-    assert_eq!(value, json!({"error":"unknown_agent"}));
+    assert_eq!(value["error"], "unknown_agent");
+    let message = value["message"].as_str().unwrap();
+    assert!(message.contains("\"nope\"") && message.contains("pi-coder"), "{message}");
 
     let (status, _, value) = http_json(port, "GET", "/v1/agents/pi-coder/extra", Some(TOKEN), "");
     assert_eq!(status, 404);

@@ -16,6 +16,16 @@ fn adapter_kind(agent: &Value) -> String {
     }
 }
 
+pub(crate) fn unknown_agent(wanted: &Value, usable: &[Value]) -> Value {
+    let wrong = wanted.as_str().map_or("agentId names no agent.".into(), |id| format!("No agent has the ID {:?}.", id.chars().take(100).collect::<String>()));
+    let ids: Vec<&str> = usable.iter().filter_map(|agent| agent["id"].as_str()).collect();
+    let choice = match ids.is_empty() {
+        true => "There is no agent that you can use.".into(),
+        false => format!("Use one of these: {}.", ids.join(", ")),
+    };
+    json!({"error": "unknown_agent", "message": format!("{wrong} {choice}")})
+}
+
 /// The communication mode that actually holds for an agent. HTTP agents never
 /// message teams, whatever a raw entry declares; the registry refuses a
 /// non-`none` HTTP communication mode, so this only pins unnormalized rows.
