@@ -191,8 +191,9 @@ This builds the checkout and installs the relay, the artifact service and
 `~/.local/bin/agent-relay`. The same command updates an installed relay: it shows the
 running and the new commit, asks the owner for a typed `yes` in a terminal, waits until no
 task runs, and puts the earlier program back when the new one does not answer. Only the
-owner can run it, so ask the owner instead of running it as a worker. `agent-relay uninstall` removes
-the services and keeps the data. `agent-relay info` prints the relay URL, artifact release
+owner can run it, so ask the owner instead of running it as a worker. `agent-relay rollback` goes back
+to the version before the last install or update, and `agent-relay uninstall` removes the
+services and keeps the data; both need the owner too. `agent-relay info` prints the relay URL, artifact release
 page, token path and checkout in use.
 
 MCP sessions are never told about a release on their own; `check_updates` fetches the

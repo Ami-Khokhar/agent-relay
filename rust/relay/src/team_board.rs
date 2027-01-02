@@ -201,7 +201,7 @@ pub fn route(method: &str, path: &str, body: &Value, state: &Path) -> (u16, Valu
     result.unwrap_or_else(|_| (500, json!({"error":"internal_error"})))
 }
 fn recorded_team(state: &Path, id: &str) -> (u16, Value) {
-    let team = crate::team_db::open_read(state.join("teams.sqlite3"))
+    let team = crate::team_db::open_read(state.join(crate::stores::TEAMS))
         .map_err(|e| e.to_string())
         .and_then(|db| crate::teams::snapshot(&db, id, true));
     match team {

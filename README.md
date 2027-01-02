@@ -16,9 +16,11 @@ It builds both programs and runs `agent-relay install` from that build. That com
 - **Nothing.** It creates a private token and an agent registry when they are missing, installs the programs, the `~/.local/bin/agent-relay` command and both services, and proves that the relay answers with its token and runs this commit.
 - **An installed relay.** It shows the running commit and the new one, asks for a typed `yes`, waits until no task runs, and replaces the program. Tasks, teams, agents, token and port stay. When the new program does not answer, the earlier one is put back. When nothing would change, it says so.
 
-`agent-relay uninstall` removes both services, the command and the programs. It keeps the state, token and registry and prints where they are. When an install or uninstall is cut off, run the same command again. It finishes what was left, or undoes it first.
+`agent-relay rollback` goes back to the version before the last install or update. It shows both versions, asks for a typed `yes`, waits until no task runs, and proves that the earlier version answers. When it does not, the version that ran comes back. Relay keeps one other version, and a rollback swaps the two, so a second rollback undoes the first. Tasks and teams stay. An update that changes the shape of the stored data is the exception: the earlier version cannot read that data, so the copy from before the update comes back too, and work recorded since then is lost. The command says so, with the age of the copy, before it asks.
 
-Without a terminal, or as a worker or team member, nobody can replace or remove a relay. Configure your coding client to run the absolute path to `~/.local/bin/agent-relay` with the argument `mcp`. `~/.local/bin/agent-relay setup` prints the registration for each client. See the [reference of the program](rust/relay/README.md) for its commands and limits.
+`agent-relay uninstall` removes both services, the command, the programs and the kept version. It keeps the state, token and registry and prints where they are. When one of these commands is cut off, run it again. It finishes what was left, or undoes it first.
+
+Without a terminal, or as a worker or team member, nobody can replace or remove a relay. `agent-relay diagnose` shows which version runs and since when, which version a rollback brings back, and where the state and the log are. Configure your coding client to run the absolute path to `~/.local/bin/agent-relay` with the argument `mcp`. `~/.local/bin/agent-relay setup` prints the registration for each client. See the [reference of the program](rust/relay/README.md) for its commands and limits.
 
 ### Two ways to start it
 
@@ -26,8 +28,14 @@ Both listen on loopback by default. Check which one started the relay before you
 
 | Start | Default port and override | Default state |
 |---|---|---|
-| The installed service | `43124`. Set `A2A_RELAY_PORT`, which takes precedence over `AGENT_RELAY_PORT`, for the first install. An update keeps the port. | `~/.local/state/agent-relay-native-service` |
-| `agent-relay serve` by hand | `43124`. Set `AGENT_RELAY_PORT`, which takes precedence over `A2A_RELAY_PORT`. | `~/.local/state/agent-relay-native` |
+| The installed service | `43124`. Set `A2A_RELAY_PORT`, which takes precedence over `AGENT_RELAY_PORT`, for the first install. An update keeps the port. | `~/.local/state/agent-relay`. An installed relay keeps the folder that it has. |
+| `agent-relay serve` by hand | `43124`. Set `AGENT_RELAY_PORT`, which takes precedence over `A2A_RELAY_PORT`. | `~/.local/state/agent-relay` |
+
+Earlier versions kept their state in `~/.local/state/agent-relay-native` (started by hand)
+or `~/.local/state/agent-relay-native-service` (installed). When one of these has the last
+history, `serve` and a new install go on with it. `serve` names its state folder when it
+starts. With a service installed, `serve` uses the folder of that service, and a second
+relay on the same folder does not start.
 
 For a start by hand, set `AGENT_RELAY_STATE_DIR` to use another state directory.
 The alias `A2A_RELAY_STATE_DIR` has lower priority. The installer does not save
@@ -35,7 +43,8 @@ a state directory that you set into the service.
 
 ### Go back to an earlier version
 
-Check out the earlier commit and run `bash scripts/install-service.sh` again. It shows
+`agent-relay rollback` goes back one version, and a second one undoes it. For an older
+version, check out its commit and run `bash scripts/install-service.sh` again. It shows
 both commits and asks for your `yes`. The earlier commit must have
 `rust/relay/src/install.rs`, and there is no way back to the Python relay.
 
@@ -467,7 +476,7 @@ Codex rejects a repeated `--sandbox`/`-s` (`the argument '--sandbox <SANDBOX_MOD
 
 ## Diagnose connection, daemon, and worker problems
 
-`agent-relay diagnose` separates the three layers that are usually confused: whether this caller can authenticate to the relay, whether the daemon itself is healthy, and whether one worker is ready. The same report is available from MCP `get_relay_status` with any of `agentId`, `require`, or `check`; without them that tool returns the status described under [Run](#run).
+`agent-relay diagnose` separates the three layers that are usually confused: whether this caller can authenticate to the relay, whether the daemon itself is healthy, and whether one worker is ready. It starts with the version that runs, the version that a rollback brings back, the state folder and the log. The same report is available from MCP `get_relay_status` with any of `agentId`, `require`, or `check`; without them that tool returns the status described under [Run](#run).
 
 ```bash
 agent-relay diagnose --json

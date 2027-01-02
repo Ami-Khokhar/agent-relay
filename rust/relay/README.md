@@ -48,14 +48,16 @@ release stays a valid target; the trusted manifest and the package must agree.
 A relay built before `artifactd` was added refuses a package that has it.
 
 After extracting the archive, `./agent-relay install` installs it as your relay,
-or replaces the running one after your typed yes. It copies the package to
+or replaces the running one, as [the main README](../../README.md#install-on-macos-or-linux)
+describes. It copies the package to
 `~/.local/share/agent-relay-native`, so the extracted folder is not needed
 afterwards. `scripts/install-service.sh` does the same with a build of the
 checkout. A build with uncommitted changes names no commit and is refused. The
 artifact service runs on loopback ports 43126 and 43127, or on the ports in
 `AGENT_ARTIFACTS_PORT` and `AGENT_ARTIFACTS_CONTENT_PORT` at the first install.
-It uses artifactd's default state folder and lock. The relay service keeps its own
-`XDG_STATE_HOME`.
+It uses artifactd's default state folder and lock. A relay that an earlier version
+installed in `~/.local/state/agent-relay-native-service` keeps its own `XDG_STATE_HOME`,
+so it does not read this store.
 
 launchd labels and systemd units belong to your user account, not to `HOME`. So
 Relay stops, starts or restarts a loaded service only when the service manager
@@ -126,9 +128,9 @@ cargo run --locked -- mcp
 
 `preferences` supports `show`, `set`, `reset`, `history`, `proposals`, `approve`, `dismiss`, and interactive `configure` or `wizard` commands. Policy proposals require owner review; approval and dismissal are available through the owner CLI.
 
-`inspect tasks` and `inspect usage` query the local execution ledger without contacting the relay. The ledger defaults to `~/.local/state/agent-relay/executions.sqlite3`; set `AGENT_RELAY_STATE_DIR` (or `A2A_RELAY_STATE_DIR`) to select its directory. These queries open SQLite read-only and reject symlinks in the path.
+`inspect tasks` and `inspect usage` query the local execution ledger without contacting the relay. The ledger is `executions.sqlite3` in the state folder that `diagnose` names; set `AGENT_RELAY_STATE_DIR` (or `A2A_RELAY_STATE_DIR`) to select its directory. These queries open SQLite read-only and reject symlinks in the path.
 
-When a relay request is refused because nothing listens at the loopback relay URL, `mcp` starts `agent-relay serve` detached from its own executable path, waits up to 8 seconds for `/healthz` and sends the request again. The daemon listens at that URL's address whatever `AGENT_RELAY_HOST` says, and if it does not answer the error names its log. It logs to `~/.local/state/agent-relay-native/relay.log`, and `AGENT_RELAY_AUTOSTART=0` (or `A2A_RELAY_AUTOSTART`) turns it off. It never starts a relay from a worker context, and no other command starts one. On a first run that relay also creates the token. Without a registry nothing starts, and the call says which file to create.
+When a relay request is refused because nothing listens at the loopback relay URL and a relay service is installed, `mcp` waits up to 15 seconds for that service. It never starts a second relay beside it: the error says that `agent-relay diagnose` shows the reason. Without an installed service, `mcp` starts `agent-relay serve` detached from its own executable path, waits up to 8 seconds for `/healthz` and sends the request again. The daemon listens at that URL's address whatever `AGENT_RELAY_HOST` says, and if it does not answer the error names its log. It logs to `relay.log` in its state folder, and `AGENT_RELAY_AUTOSTART=0` (or `A2A_RELAY_AUTOSTART`) turns it off. It never starts a relay from a worker context, and no other command starts one. On a first run that relay also creates the token. Without a registry nothing starts, and the call says which file to create.
 
 `mcp` answers tool calls in parallel, at most 32 at a time; further calls wait their turn. Every other request is answered before the next line is read. `notifications/cancelled` stops the reply to a modern (`2026-07-28`) call: the relay request itself is not stopped, and a call still waiting its turn is not run. A cancelled legacy call is still answered. When stdin ends, `mcp` gives the calls still running or queued 10 seconds to answer and then exits. A line over 1 MiB gets an error reply and the session goes on.
 
@@ -189,7 +191,7 @@ Workflow MCP tools are `run_workflow`, `get_workflow`, `list_workflows`, `cancel
 {"spec":{"name":"review","steps":[{"id":"draft","agentId":"writer","input":"Draft a short note about workflow automation."},{"id":"review","agentId":"reviewer","needs":["draft"],"input":"Review this draft: {{draft.output}}"}]},"waitMs":1000}
 ```
 
-Workflow placeholders resolve only to ancestor step output or foreach values. A workflow run is kept as a JSON file under `$AGENT_RELAY_STATE_DIR/workflows-native` (or `$A2A_RELAY_STATE_DIR/workflows-native`). Without either setting, the state directory defaults to `~/.local/state/agent-relay-native`, so runs are stored in `~/.local/state/agent-relay-native/workflows-native`. Snapshots contain the spec and evolving run/step outputs. The relay also reads the JSONL journals that the earlier Python service wrote to the `workflows` folder of the same state directory. It leaves them untouched, never starts work from them, and refuses to resume or cancel such a run. A missing or truncated completion is reported as failed (`python_journal_incomplete`); malformed journals return an import error. These journals do not contain request IDs or all failed-step details, so these cannot be recovered or used to deduplicate new submissions. Journals larger than 16 MiB and non-regular files are rejected. `resume_workflow` resumes a stored run; completed steps are retained and unfinished steps are reset for execution. Per-step `retries` can retry failed tasks. If the relay restarts while a run is queued or running, loading its snapshot marks it failed with `relay_restarted`; resume it to continue unfinished steps. A `run_workflow` wait timeout returns the workflow ID so it can be checked or resumed later.
+Workflow placeholders resolve only to ancestor step output or foreach values. A workflow run is kept as a JSON file under `$AGENT_RELAY_STATE_DIR/workflows-native` (or `$A2A_RELAY_STATE_DIR/workflows-native`). Without either setting, they are in `~/.local/state/agent-relay/workflows-native`. Snapshots contain the spec and evolving run/step outputs. The relay also reads the JSONL journals that the earlier Python service wrote to the `workflows` folder of the same state directory. It leaves them untouched, never starts work from them, and refuses to resume or cancel such a run. A missing or truncated completion is reported as failed (`python_journal_incomplete`); malformed journals return an import error. These journals do not contain request IDs or all failed-step details, so these cannot be recovered or used to deduplicate new submissions. Journals larger than 16 MiB and non-regular files are rejected. `resume_workflow` resumes a stored run; completed steps are retained and unfinished steps are reset for execution. Per-step `retries` can retry failed tasks. If the relay restarts while a run is queued or running, loading its snapshot marks it failed with `relay_restarted`; resume it to continue unfinished steps. A `run_workflow` wait timeout returns the workflow ID so it can be checked or resumed later.
 
 Workflow specs are limited to 64 steps and foreach lists to 32 items; retries are capped at five and repeat iterations at ten. A step's `cwd`, `options`, and `readOnly` are checked like those of `POST /v1/tasks`: a malformed value or a `cwd` outside the agent's roots refuses the run, and an option or `readOnly` the agent cannot honor fails the step. Workflow execution is local to the Rust relay.
 

@@ -12,7 +12,7 @@ one queue entry plus one dedupe row to a separate private SQLite database
 and only then returns `202` with `"durableQueued": true`.
 
 - File: `$STATE/intake-queue.sqlite3` (service state dir,
-  `AGENT_RELAY_STATE_DIR` or `~/.local/state/agent-relay-native`), file
+  `AGENT_RELAY_STATE_DIR` or `~/.local/state/agent-relay`), file
   `0600`, auxiliary lock `intake-queue.lock`, WAL, `synchronous=FULL`,
   `busy_timeout=5000`, `BEGIN IMMEDIATE` per enqueue.
 - Schema: `agent-relay.intake-queue/v1` (`meta`, `entries`, `dedupe`,

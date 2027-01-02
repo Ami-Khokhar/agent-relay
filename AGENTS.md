@@ -25,7 +25,7 @@ substitute for a type, test, or lint.
 | Artifacts | the service `artifactd` in `rust/src/`, and the relay's tools in `rust/relay/src/artifact_tools.rs` | `cargo test --locked --manifest-path rust/Cargo.toml`; `artifact_cli.py` |
 | Console | `rust/relay/src/console_server.rs`, `rust/relay/src/console_data.rs`, `rust/relay/src/web/console/` | `console_`; `console.py`, `console_controls.py` |
 | Doorway | `rust/relay/src/doorway_server.rs`, `rust/relay/src/doorway_dispatch.rs` | `doorway_`; `doorway_mcp.py`, `doorway_sync.py` |
-| Install and uninstall | `rust/relay/src/install.rs`; service text in `service_definition.rs`, launchd and systemd in `service_manager.rs` | `service_`; `service_install.py`. The CI job `install` runs `real_install.py` on a throwaway Linux and macOS machine |
+| Install, rollback and uninstall | `rust/relay/src/install.rs`; the kept version in `release_previous.rs`, service text in `service_definition.rs`, launchd and systemd in `service_manager.rs` | `service_`; `service_install.py`. The CI job `install` runs `real_install.py` on a throwaway Linux and macOS machine |
 | Updates | `rust/relay/src/release_*.rs`, `rust/relay/src/update_*.rs` | `release_`; `native_update.py`, `release_updates.py`, `update_flow.py` |
 
 A name that ends with `::` or `_` filters the unit tests:
@@ -40,6 +40,8 @@ which builds the relay first.
 - Claims are durable before dispatch. A lost reply cannot launch twice.
 - Addressed messages stay acknowledged, pending, or under a live lease.
 - One relay holds `executions.lock` in a state folder.
+- `rust/relay/src/stores.rs` names every store in the state folder. Code that opens
+  one takes the name from there, and a snapshot copies that list.
 - Encode invariants in types, tests, or lints.
 
 ## First change

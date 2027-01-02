@@ -605,7 +605,7 @@ with `structuredContent` such as `{ "error": "unknown_task", "message": "...", "
 Invalid tool arguments raise JSON-RPC error `-32602` before any HTTP call.
 
 When the relay refuses the connection and `A2A_RELAY_URL` is loopback, the MCP process starts
-`agent-relay serve` detached (log `~/.local/state/agent-relay-native/relay.log`) and retries the same
+`agent-relay serve` detached (log `~/.local/state/agent-relay/relay.log`) and retries the same
 request once, POST included: nothing reached the relay, so the re-issued request is the same
 request. When no autostart happens — a non-loopback URL, `A2A_RELAY_AUTOSTART=0`, or a start
 that never becomes healthy — the refusal surfaces as `{ "error": "relay_unreachable" }` and

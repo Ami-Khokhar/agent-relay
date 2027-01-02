@@ -138,6 +138,8 @@ Read the matching prose section below before changing the named paths.
 | D143 | accepted | A relay that is stopped ends the workers that it started | `rust/relay/src/engine.rs`, `rust/relay/src/service.rs` |
 | D156 | accepted | One list holds every question to the owner, and the first answer counts | `rust/relay/src/decisions.rs` |
 | D158 | accepted | Relay is one program, written in Rust | `rust/`, `src/server.py`, `src/mcp_server.py` |
+| D146 | accepted | Rollback swaps the running version with the one before | `rust/relay/src/install.rs`, `rust/relay/src/release_previous.rs` |
+| D147 | accepted | One state folder, one list of stores and one relay | `rust/relay/src/stores.rs`, `rust/relay/src/autostart.rs` |
 
 ## Team task identity is stable across attempts, and only the current generation commits
 
@@ -867,14 +869,14 @@ receipt or transaction journal. Unsupported definitions fail closed.
 Context: a candidate build that cannot read the current data schema can
 destroy application data while migrating, and the prior executable alone
 cannot undo that. Decision: when `readsDataSchemas` lacks
-`CURRENT_DATA_SCHEMA`, preflight snapshots the application databases
-(SQLite backup API, integrity-checked), affected config, and artifacts
-under the transaction directory with a digest manifest, refusing first on
-insufficient disk space; rollback verifies that manifest and restores only
-that transaction's snapshot alongside the prior executable. Consequence:
-updater-owned state (intake queue, notices, consent, device, locks) is
-excluded so queued durable work survives rollback, and a durable
-`activated` is never rolled back over committed user work.
+`CURRENT_DATA_SCHEMA`, the updater copies every store in `stores.rs`, the
+agent registry and the artifacts under the transaction directory with a digest
+manifest, once the relay has stopped. It refuses first on insufficient disk
+space. Rollback verifies that manifest and restores only that transaction's
+copy alongside the prior executable. Consequence: updater-owned state (intake
+queue, notices, consent, device, locks) is excluded so queued durable work
+survives rollback, and only the owner's `agent-relay rollback` goes back after
+a durable `activated`.
 
 ## Update seams join by manifest digest, unsigned offers store nothing
 
@@ -1036,7 +1038,7 @@ A returning owner needs connected devices, pending counts, and stale remote work
 
 **Context:** A failed delegate can mean the caller never reached the relay, the daemon is unhealthy, the MCP server is stale, or the worker cannot run — and each needs a different fix by a different party. Client helpers that autostart a relay on a missing token also blur "cannot connect" with "will not connect".
 
-**Decision:** One report, shared by `agent-relay diagnose` and MCP `get_relay_status` with diagnostic arguments (no new tool; `{}` keeps the plain status), layers caller connectivity (authenticated `/v1/agents`, which waits for no store), daemon health (unauthenticated `/healthz`, plus the #852 version evidence), and one worker's readiness, effective capabilities and identity. The diagnosis carries a stable `reason`, a safe `nextAction`, `ownerInputRequired` and `retrySafe`, with worker problems overriding `mcp_stale`. Probes are direct bounded loopback requests: diagnostics never starts or restarts a relay, creates a task, retries a submission, stores credentials, or echoes a token, command, args, env or URL. An unreachable caller claims no daemon health; `--check` is the existing explicit non-inference Pi auth check.
+**Decision:** One report, shared by `agent-relay diagnose` and MCP `get_relay_status` with diagnostic arguments (no new tool; `{}` keeps the plain status), layers caller connectivity (authenticated `/v1/agents`, which waits for no store), daemon health (unauthenticated `/healthz`, plus the #852 version evidence), one worker's readiness, effective capabilities and identity, and the installed service with its state folder, log and the version that a rollback brings back. The diagnosis carries a stable `reason`, a safe `nextAction`, `ownerInputRequired` and `retrySafe`, with worker problems overriding `mcp_stale`. Probes are direct bounded loopback requests: diagnostics never starts or restarts a relay, creates a task, retries a submission, stores credentials, or echoes a token, command, args, env or URL. An unreachable caller claims no daemon health; `--check` is the existing explicit non-inference Pi auth check.
 
 **Consequence:** A calling agent can name the failing layer and the safe next step, ask the owner only for owner-owned fixes (token, executable, cwd, sign-in in the harness), and reconnect a stale MCP itself instead of restarting anything.
 
@@ -1163,3 +1165,19 @@ What happens around an open question:
 This supersedes "A worker's MCP channel is a per-task file, and a read-only team token reaches only the message surface", "prepare-activation proves the checkout against the stage receipt's source commit", "The release notice cache serializes whole transactions behind a private sibling lock", "Non-POSIX notice caches retain atomic writes without transaction serialization", "The release-check timer's units carry no relay environment", "Service inspection validates the executable the manager launches", "The update check runs when the session loads, and the last attempt is a record, not a log line", "A running MCP server says when the install changed under it, and never restarts itself", "Systemd environment inspection preserves logical directives", "Fresh instructions keep their original bound and invalid commit metadata stays unknown", "The local commit reader supports full SHA-256 IDs too", "Every write to a live task dict holds LOCK" and "An evicted workflow run keeps its requestId so a replay never repeats its work". A worker gets its team credential in its environment and uses `agent-relay team` or `agent-relay mcp`. What a read-only team task may reach stays as it was: its own team view, messages, inbox and acknowledgements. The relay still refuses it with `team_owner_token_exposed` when the relay's own environment holds the owner token. `executions.lock` does what `teams.lock` did.
 
 **Consequence:** There is no way back to Python after the update from main. Native Windows, HTTP adapters on another computer or behind `https`, a period after which finished tasks are deleted, and the settings for the number of steps, items, stored runs and bytes of output are gone.
+
+## Rollback swaps the running version with the one before
+
+**Context:** An update deleted the old program when the new one answered. A fault that showed up an hour later had no way back (#1066).
+
+**Decision:** Relay keeps exactly one other version: the programs that the last install, update or rollback replaced. `agent-relay rollback` installs it through the same transaction and health proof as an update, and the version that ran becomes the kept one. So two rollbacks in a row end where they began. Data is copied and restored only when the two versions store it in different shapes. Then each side keeps its own data, and the command says before the typed `yes` what is lost and how old the copy is. The number of the shape rises only when the last release cannot work with the new tables: a column that an older version ignores keeps the number, because a rollback would otherwise lose work for nothing. A rollback may start without release approval, as the owner already ran that version.
+
+**Consequence:** A second program stays on the disk, and after a change of the data shape a copy of the data too. 0.4.0 has no `rollback` command, so the command prints the full path of the program that can undo it.
+
+## One state folder, one list of stores and one relay
+
+**Context:** A relay started by hand, an installed one and a switched one each had their own state folder, and `agent-relay mcp` started a relay of its own when the installed one did not answer. Work could end up in two histories. The snapshot of an update held two of the databases (#1066).
+
+**Decision:** The default state folder is `~/.local/state/agent-relay` for every relay. An installed service keeps the folder in its definition. Without a service, the folder of an earlier default that was started last is used when it exists, and `serve` names its folder when it starts. While a relay service is defined, `agent-relay mcp` waits for it and starts nothing. `stores.rs` names every file and folder that Relay writes its work to. Tests fail for a name that is used elsewhere, for a table that is missing from the recorded shape and for a changed table without a new number.
+
+**Consequence:** When the installed relay is broken, agents get an error that names `agent-relay diagnose` instead of an empty relay. Two folders with history are not merged: the one that was used last wins.
