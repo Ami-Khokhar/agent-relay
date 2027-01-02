@@ -34,6 +34,10 @@ SOURCE_FILE_RE = re.compile(r"[\w./-]+\.(?:py|rs|sh|js)\b")
 TEST_COMMAND_RE = re.compile(r"(cargo test|scripts/ci_tests\.py)((?: +[^\s`|#;&]+)+)")
 OPTIONS_WITH_A_VALUE = ("--manifest-path", "--bin", "--test", "--jobs", "--binary", "-k")
 SKIP_LINK_PREFIXES = ("http://", "https://", "mailto:")
+OFFERS = "docs/what-relay-offers.txt"
+REPOSITORY = "https://github.com/Ami-Khokhar/agent-relay"
+GONE_RE = re.compile(rf"^gone (.+) {re.escape(REPOSITORY)}/(?:issues|pull|discussions)/\d+#(?:issuecomment-|discussion_r|discussioncomment-|pullrequestreview-)\d+$")
+ADDRESS_RE = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE) (/v1(?:/(?:[\w-]+|:\w+|\{\w+\}|<\w+>))+)")
 
 
 def guides(root):
@@ -110,6 +114,50 @@ def check_docs(root):
             for name in TICK_RE.findall(listed):
                 if re.fullmatch(r"[a-z_]\w*", name) and not re.search(rf"\bfn {name}\b", source):
                     errors.append(f"{relative}: no function {name} in {file}")
+    return errors
+
+
+def guide_addresses(root):
+    guides = [guide for guide in documents(root) if not guide.is_relative_to(root / "docs/decisions")]
+    return {f"address {method} " + re.sub(r":\w+|\{\w+\}|<\w+>|\b[A-Z][A-Z_]+\b", "x", path)
+            for guide in guides for method, path in ADDRESS_RE.findall(guide.read_text(encoding="utf-8"))}
+
+
+def offered(root):
+    return (root / OFFERS).read_text(encoding="utf-8").splitlines() if (root / OFFERS).is_file() else []
+
+
+def list_problem(new, missing):
+    told = [f"{what}:\n  " + "\n  ".join(sorted(lines)) for what, lines in (
+        (f"{OFFERS} lacks this, so add it", new),
+        (f"Relay does not offer this any more. Put it back, or ask the owner before you take it out of {OFFERS}", missing)) if lines]
+    return ["\n".join(told)] if told else []
+
+
+def git(root, *args):
+    try:
+        done = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+    except FileNotFoundError:
+        return None
+    return None if done.returncode else done.stdout.strip()
+
+
+def offers_on_main(root):
+    head, main = git(root, "rev-parse", "HEAD"), git(root, "merge-base", "origin/main", "HEAD")
+    if main in (None, head) and git(root, "rev-parse", "--verify", "HEAD^2"):
+        main = git(root, "rev-parse", "HEAD^1")
+    return main and git(root, "show", f"{main}:{OFFERS}")
+
+
+def check_offers(root, before):
+    now, before = offered(root), before.splitlines()
+    errors = list_problem(guide_addresses(root) - set(now), ())
+    agreed = [line for record in now if record not in before for line in GONE_RE.findall(record)]
+    taken = [line for line in before if not line.startswith("gone ") and line not in now and line not in agreed]
+    if taken:
+        errors.append("main offers this and this branch takes it away:\n  " + "\n  ".join(taken)
+                      + "\nAsk the owner first, and leave it in until the owner has answered. Do not write the answer yourself."
+                      f"\nAfter a yes, add one line for each to {OFFERS}, with the link to the comment of the owner:\n  gone {taken[0]} {REPOSITORY}/issues/NUMBER#issuecomment-NUMBER")
     return errors
 
 
@@ -196,12 +244,15 @@ def succeeds(command):
 
 
 def run(check):
+    skipped = []
     if check == "fast":
-        errors = check_python_syntax(ROOT) + check_docs(ROOT) + check_commands(ROOT)
+        before = offers_on_main(ROOT)
+        errors = check_python_syntax(ROOT) + check_docs(ROOT) + check_commands(ROOT) + check_offers(ROOT, before or "")
         if errors:
             print("\n".join(errors), file=sys.stderr)
-            return [f"{len(errors)} problems in Python syntax or in what documents and workflows name"], []
-    skipped = []
+            return [f"{len(errors)} problems in Python syntax, in what documents and workflows name or in what Relay offers"], []
+        if before is None:
+            skipped.append(f"what this branch takes away: found no {OFFERS} on main")
     for command in commands(check):
         shown = shlex.join("python3" if part == sys.executable else part for part in command)
         tool = missing_tool(command)
@@ -221,7 +272,7 @@ def checks_for(path):
     checks = []
     if workflow or under("rust") and not under("rust/relay"):
         checks.append("artifactd")
-    if workflow or under("rust", "skills", ".agents/skills", "config", "scripts", "src", "examples", "README.md"):
+    if workflow or under("rust", "skills", ".agents/skills", "config", "scripts", "src", "examples", "README.md", OFFERS):
         checks.append("relay")
     return checks
 

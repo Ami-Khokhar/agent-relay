@@ -212,7 +212,9 @@ token works only for the current lead's `disconnect`/`fail`/`reconnect`):
 
 - `GET /v1/teams/{id}/lead` — lead status, continuations, remote stops,
   notices (ids only).
-- `POST /v1/teams/{id}/lead/{disconnect,fail,reconnect,cancel,replace}` —
+- `POST /v1/teams/{id}/lead/disconnect`, `POST /v1/teams/{id}/lead/fail`,
+  `POST /v1/teams/{id}/lead/reconnect`, `POST /v1/teams/{id}/lead/cancel` and
+  `POST /v1/teams/{id}/lead/replace` —
   `replace` needs `{"ownerOptIn":true,"newLeadId":<existing participant>,
   "expectedGeneration":N}` and transfers authority atomically
   (generation + 1, previous lead recorded and its token revoked).

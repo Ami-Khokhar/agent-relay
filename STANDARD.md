@@ -42,6 +42,8 @@ different tools work together. Never trade away the owner's authority or privacy
   structure changes. If that is not possible, a check catches it. A written rule comes last.
 - **Work outlives the chat.** The owner can close every chat and come back the next day. Relay
   shows what finished, what is blocked and what needs a decision.
+- **Goal, not built yet:** a cloud client, such as ChatGPT, can work with Relay without opening
+  the owner's access to the internet (#544).
 
 ## Good work
 

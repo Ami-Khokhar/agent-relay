@@ -1,0 +1,357 @@
+command agent-relay status
+command agent-relay open
+command agent-relay ask
+command agent-relay answer
+command agent-relay tasks
+command agent-relay tasks preview
+command agent-relay tasks submit
+command agent-relay tasks status
+command agent-relay tasks wait
+command agent-relay tasks save-output
+command agent-relay inbox
+command agent-relay inbox peek
+command agent-relay inbox claim
+command agent-relay inbox ack
+command agent-relay inbox release
+command agent-relay history
+command agent-relay history tasks
+command agent-relay history conversations
+command agent-relay usage
+command agent-relay sessions
+command agent-relay sessions create
+command agent-relay sessions list
+command agent-relay sessions rename
+command agent-relay preferences
+command agent-relay preferences show
+command agent-relay preferences set
+command agent-relay preferences set profile
+command agent-relay preferences set mode
+command agent-relay preferences set concurrency
+command agent-relay preferences set maxTasks
+command agent-relay preferences set maxDepth
+command agent-relay preferences set timeoutMs
+command agent-relay preferences set retries
+command agent-relay preferences set reviewers
+command agent-relay preferences set routing
+command agent-relay preferences set guidance
+command agent-relay preferences set notificationMode
+command agent-relay preferences set recovery
+command agent-relay preferences reset
+command agent-relay preferences history
+command agent-relay preferences proposals
+command agent-relay preferences approve
+command agent-relay preferences dismiss
+command agent-relay preferences configure
+command agent-relay preferences wizard
+command agent-relay diagnose
+command agent-relay info
+command agent-relay setup
+command agent-relay install
+command agent-relay rollback
+command agent-relay release
+command agent-relay release download
+command agent-relay release install
+command agent-relay release prepare-native
+command agent-relay release apply-native
+command agent-relay release status-native
+command agent-relay release recover-native
+command agent-relay release check
+command agent-relay release updates
+command agent-relay release notice
+command agent-relay release approve-release
+command agent-relay release updates-enable
+command agent-relay release updates-disable
+command agent-relay uninstall
+command agent-relay serve
+command agent-relay mcp
+command agent-relay team
+command agent-relay team status
+command agent-relay team inbox
+command agent-relay team send
+command agent-relay team reply
+command agent-relay team ack
+command agent-relay console
+command agent-relay doorway
+command agent-relay doorway pending
+command agent-relay doorway inspect
+command agent-relay doorway approve
+command agent-relay doorway deny
+command agent-relay doorway refresh
+command agent-relay doorway resolve-unknown
+command agent-relay doorway key-add
+command agent-relay doorway key-revoke
+command agent-relay doorway init-runner-key
+command agent-relay doorway sync-once
+command agent-relay doorway inbox-key-add
+command agent-relay doorway serve-inbox
+command agent-relay doorway serve
+command agent-relay inspect
+command agent-relay inspect tasks
+command agent-relay inspect usage
+command artifactd serve
+command artifactd publish
+command artifactd attach
+command artifactd detach
+command artifactd list
+command artifactd map
+command artifactd show
+command artifactd sessions
+command artifactd inbox
+command artifactd wait
+command artifactd comments
+command artifactd reply
+command artifactd status
+command artifactd resolve
+command artifactd reopen
+command artifactd release
+command artifactd open
+command artifactd rm
+tool of owner: run_workflow
+tool of owner: get_workflow
+tool of owner: list_workflows
+tool of owner: cancel_workflow
+tool of owner: resume_workflow
+tool of owner: get_relay_status
+tool of owner: propose_policy_change
+tool of owner: list_policy_changes
+tool of owner: get_task_history
+tool of owner: get_conversation_history
+tool of owner: get_usage_summary
+tool of owner: get_inbox
+tool of owner: claim_inbox
+tool of owner: ack_delivery
+tool of owner: release_delivery
+tool of owner: create_team
+tool of owner: list_teams
+tool of owner: get_team
+tool of owner: assign_team_work
+tool of owner: post_team_message
+tool of owner: get_team_requests
+tool of owner: conclude_team_discussion
+tool of owner: set_team_phase
+tool of owner: close_team
+tool of owner: reopen_team
+tool of owner: dispatch_team_assignment
+tool of owner: get_team_inbox
+tool of owner: ack_team_delivery
+tool of owner: get_team_attempts
+tool of owner: set_team_summary
+tool of owner: get_team_summary
+tool of owner: get_team_artifacts
+tool of owner: add_team_artifact
+tool of owner: export_team_history
+tool of owner: create_session
+tool of owner: list_sessions
+tool of owner: rename_session
+tool of owner: get_pressure
+tool of owner: wait_workflow_events
+tool of owner: check_updates
+tool of owner: prepare_feedback
+tool of owner: publish_artifact
+tool of owner: list_artifacts
+tool of owner: get_artifact
+tool of owner: artifact_inbox
+tool of owner: reply_to_comment
+tool of owner: resolve_comment
+tool of owner: list_agents
+tool of owner: delegate
+tool of owner: get_task
+tool of owner: list_tasks
+tool of owner: wait_task
+tool of owner: cancel_task
+tool of owner: get_usage
+tool of owner: inspect_output
+tool of owner: read_output_page
+tool of owner: preview_task
+tool of owner: get_delegation_policy
+tool of owner: request_decision
+tool of owner: settle_decision
+tool of worker: list_agents
+tool of worker: delegate
+tool of worker: get_task
+tool of worker: list_tasks
+tool of worker: wait_task
+tool of worker: cancel_task
+tool of worker: get_usage
+tool of worker: inspect_output
+tool of worker: read_output_page
+tool of worker: preview_task
+tool of worker: get_delegation_policy
+tool of worker: request_decision
+tool of team member: get_team
+tool of team member: post_team_message
+tool of team member: get_team_requests
+tool of team member: get_team_inbox
+tool of team member: ack_team_delivery
+tool of team member: request_decision
+tool of project agent: request_decision
+tool of project agent: settle_decision
+tool of connected app: list_profiles
+tool of connected app: submit_job
+tool of connected app: job_status
+address GET /healthz
+address POST /mcp
+address POST /runner/v1
+address POST /v1/admin/reload
+address GET /v1/admin/update/drain
+address POST /v1/admin/update/drain
+address DELETE /v1/admin/update/drain
+address GET /v1/admin/update/idle
+address GET /v1/admin/update/state
+address POST /v1/admin/update/state
+address GET /v1/agents
+address GET /v1/agents/x
+address POST /v1/agents/x/check
+address GET /v1/alerts
+address GET /v1/artifacts
+address GET /v1/artifacts/x
+address DELETE /v1/artifacts/x
+address POST /v1/artifacts/x/attach
+address GET /v1/artifacts/x/comments
+address POST /v1/artifacts/x/comments
+address POST /v1/artifacts/x/detach
+address POST /v1/artifacts/x/heartbeat
+address GET /v1/artifacts/x/inbox
+address GET /v1/artifacts/x/sessions
+address POST /v1/artifacts/x/wait
+address POST /v1/comments/x/release
+address POST /v1/comments/x/reply
+address POST /v1/comments/x/status
+address GET /v1/decisions
+address POST /v1/decisions
+address GET /v1/decisions/x
+address POST /v1/decisions/x/answer
+address GET /v1/delegation/history
+address GET /v1/delegation/policy
+address POST /v1/delegation/proposals
+address GET /v1/delegation/usage
+address GET /v1/events
+address POST /v1/events
+address POST /v1/events/ack
+address GET /v1/events/inbox
+address GET /v1/history/conversations
+address GET /v1/history/tasks
+address GET /v1/history/usage
+address POST /v1/inbox/ack
+address POST /v1/inbox/claim
+address POST /v1/inbox/peek
+address POST /v1/inbox/release
+address GET /v1/outcomes
+address POST /v1/outcomes/ack
+address GET /v1/outcomes/pending
+address GET /v1/outcomes/stream
+address POST /v1/output-references
+address POST /v1/output-references/cleanup
+address GET /v1/output-references/x
+address DELETE /v1/output-references/x
+address POST /v1/output-references/x/extend
+address GET /v1/output-references/x/inspect
+address GET /v1/output-references/x/metadata
+address POST /v1/output-references/x/pin
+address POST /v1/output-references/x/unpin
+address POST /v1/page/codes
+address POST /v1/page/sessions
+address POST /v1/peer/cancel
+address POST /v1/peer/confirm
+address POST /v1/peer/deliver
+address POST /v1/peer/events
+address POST /v1/peer/pair
+address POST /v1/peer/ping
+address POST /v1/peer/tasks
+address GET /v1/peers
+address POST /v1/peers/join
+address POST /v1/peers/offers
+address POST /v1/peers/x/confirm
+address POST /v1/peers/x/revoke
+address GET /v1/pressure
+address POST /v1/pressure/kill
+address GET /v1/projects
+address POST /v1/projects
+address GET /v1/projects/x
+address PATCH /v1/projects/x
+address POST /v1/projects/x/deliveries
+address GET /v1/projects/x/inbox
+address GET /v1/projects/x/links
+address POST /v1/projects/x/links
+address DELETE /v1/projects/x/links/x/x
+address GET /v1/projects/x/participants
+address POST /v1/projects/x/participants
+address DELETE /v1/projects/x/participants/x
+address POST /v1/publish
+address POST /v1/remote/tasks
+address GET /v1/remote/tasks/x
+address POST /v1/remote/tasks/x/cancel
+address GET /v1/sessions
+address POST /v1/sessions
+address GET /v1/sessions/continuations
+address GET /v1/sessions/x/capability
+address POST /v1/sessions/x/continuations/resolve
+address POST /v1/sessions/x/harness-bindings
+address POST /v1/sessions/x/harness-bindings/x/revoke
+address POST /v1/sessions/x/rename
+address POST /v1/sessions/x/resume-consent
+address POST /v1/sessions/x/resume-once
+address POST /v1/sessions/x/steer
+address POST /v1/sessions/x/steering-opt-in
+address GET /v1/status
+address GET /v1/subscriptions
+address POST /v1/subscriptions
+address DELETE /v1/subscriptions/x
+address POST /v1/subscriptions/x/renew
+address GET /v1/tasks
+address POST /v1/tasks
+address POST /v1/tasks/preview
+address GET /v1/tasks/x
+address DELETE /v1/tasks/x
+address POST /v1/tasks/x/cancel
+address GET /v1/teams
+address POST /v1/teams
+address GET /v1/teams/x
+address POST /v1/teams/x/ack
+address GET /v1/teams/x/artifacts
+address POST /v1/teams/x/artifacts
+address POST /v1/teams/x/assignments
+address GET /v1/teams/x/attempts
+address POST /v1/teams/x/checkpoint
+address GET /v1/teams/x/checkpoints
+address POST /v1/teams/x/checkpoints
+address POST /v1/teams/x/close
+address POST /v1/teams/x/conclusions
+address POST /v1/teams/x/credentials
+address POST /v1/teams/x/dispatch
+address POST /v1/teams/x/history
+address GET /v1/teams/x/inbox
+address GET /v1/teams/x/lead
+address GET /v1/teams/x/lead-notices
+address POST /v1/teams/x/lead-notices/dismiss
+address POST /v1/teams/x/lead/cancel
+address POST /v1/teams/x/lead/disconnect
+address POST /v1/teams/x/lead/fail
+address POST /v1/teams/x/lead/reconnect
+address POST /v1/teams/x/lead/replace
+address POST /v1/teams/x/messages
+address POST /v1/teams/x/phase
+address GET /v1/teams/x/recovery
+address POST /v1/teams/x/recovery
+address POST /v1/teams/x/reopen
+address GET /v1/teams/x/requests
+address POST /v1/teams/x/resume
+address POST /v1/teams/x/shared-requests
+address GET /v1/teams/x/shared-requests/x
+address GET /v1/teams/x/shared-requests/x/revisions
+address POST /v1/teams/x/shared-requests/x/revisions
+address GET /v1/teams/x/snapshots
+address POST /v1/teams/x/snapshots
+address POST /v1/teams/x/snapshots/prune
+address POST /v1/teams/x/snapshots/x/pin
+address POST /v1/teams/x/snapshots/x/restore
+address POST /v1/teams/x/snapshots/x/unpin
+address GET /v1/teams/x/summary
+address POST /v1/teams/x/summary
+address GET /v1/workflows
+address POST /v1/workflows
+address GET /v1/workflows/events
+address GET /v1/workflows/x
+address DELETE /v1/workflows/x
+address POST /v1/workflows/x/resume
+address GET /v1/workspace
