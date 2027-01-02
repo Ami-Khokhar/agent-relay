@@ -237,7 +237,7 @@ pub fn inspect(state: &Path, registry: &[Value], run: &str, body: &Value) -> (u1
 // ---- Structured periodic checkpoints (#880, E6) ----
 //
 // Storage is a lazily created table in the existing teams.sqlite3, owned
-// solely by this module (no team_schema.sql / team_db.rs edits). Each row is
+// solely by this module (no teams/schema.sql / teams/db.rs edits). Each row is
 // inserted in one IMMEDIATE transaction, so an interrupted write rolls back
 // whole and never exposes a partial checkpoint. Evidence is built from a
 // whitelist of durable fields only: no prompts, results, file content,

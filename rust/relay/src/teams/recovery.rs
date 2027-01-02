@@ -396,7 +396,7 @@ fn record_block(
 }
 
 // ---- Owner-controlled recovery (#879/E8) ----
-// Lazy ledger table owned by this module; team_schema.sql / team_db.rs are
+// Lazy ledger table owned by this module; teams/schema.sql / teams/db.rs are
 // untouched so parallel workstreams need no shared schema edits.
 pub(crate) fn ensure_schema_tx(db: &rusqlite::Connection) -> Result<(), String> {
     db.execute_batch(
@@ -610,7 +610,7 @@ fn insert_offer_and_notify(db: &rusqlite::Connection, view: &Value, run: &str, a
     }
     Ok(inserted > 0)
 }
-/// Process-group evidence is owned by `team_execution`; this module only
+/// Process-group evidence is owned by `teams::execution`; this module only
 /// consumes it and never kills anything.
 enum StopCheck { Alive(i32), Missing, Unverified }
 fn check_process_stop(db: &rusqlite::Connection, attempt: &str) -> StopCheck {
@@ -670,7 +670,7 @@ pub fn verify_editing_stop(state: &Path, _run: &str, _assignment: &str, prior: &
         _ => Err((409, json!({"error":"recovery_stop_unverified","message":"The prior writer's stop is unverified; a missing process group does not rule out detached descendants."}))),
     }
 }
-/// Hook called by `team_dispatch::persist_with_generation` after a terminal
+/// Hook called by `teams::dispatch::persist_with_generation` after a terminal
 /// commit lands. Records the recovery offer and notifies exactly once.
 pub fn on_attempt_settled(state: &Path, run: &str, assignment: &str, attempt: &str, status: &str, now: f64) {
     if !["failed", "cancelled", "timed_out", "submission_unknown", "interrupted"].contains(&status) { return; }
@@ -726,7 +726,7 @@ pub fn note_successor(state: &Path, run: &str, assignment: &str, prior: &str, su
     db.execute("UPDATE team_recovery_offers SET state='successor_created',successor_attempt_id=?,authorization_generation=?,retries_used=retries_used+1,updated=? WHERE attempt_id=? AND state NOT IN ('cancelled','successor_created')", params![successor, generation, now, prior]).map_err(|e| e.to_string())?;
     Ok(fetch_offer(&db, prior))
 }
-/// Eligibility snapshot reused by `auto_resume`, `team_resume` and E9 (#882).
+/// Eligibility snapshot reused by `auto_resume`, `teams::resume` and E9 (#882).
 pub fn eligibility(state: &Path, run: &str, assignment: &str) -> Value {
     let policy = crate::preferences::recovery_policy(None, None, None).unwrap_or_else(|_| crate::preferences::default_recovery());
     let max = policy["maxRetries"].as_i64().unwrap_or(1);

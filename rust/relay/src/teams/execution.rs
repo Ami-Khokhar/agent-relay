@@ -7,7 +7,7 @@ use std::{
 const TABLE: &str = "team_execution_processes";
 
 /// Lazy, idempotent process-evidence table in the existing teams database.
-/// Kept out of team_schema.sql / team_db.rs on purpose (#895).
+/// Kept out of teams/schema.sql / teams/db.rs on purpose (#895).
 pub fn ensure_schema(db: &rusqlite::Connection) -> Result<(), String> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS team_execution_processes(

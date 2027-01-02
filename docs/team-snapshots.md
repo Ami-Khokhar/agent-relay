@@ -33,7 +33,7 @@ with `snapshot_not_dedicated_worktree` (403).
   recovery can reconstruct both the worktree tree and the staged index.
 - Exclusions: secret paths (`.env*` except examples, `*.pem/*.key/*.p12/*.pfx`,
   `secrets/`, `.ssh/`, credentials files — same guard family as
-  `team_checkpoint`), generated dirs (`target`, `node_modules`, `dist`,
+  `teams::checkpoint`), generated dirs (`target`, `node_modules`, `dist`,
   `build`, `.venv`, `__pycache__`, `.next`, `.turbo`, `vendor`), and all
   untracked files (tracked-only capture). Excluded tracked paths are reset
   to their HEAD version in the temp index only; if a path has no HEAD
@@ -77,7 +77,7 @@ cannot affect subsequent edits there. There is no automatic restore.
 ## Schema and API
 
 Lazy table `worktree_snapshots` (created idempotently by this module;
-`team_schema.sql`/`teams/db.rs` untouched): id, run/assignment/attempt/
+`teams/schema.sql` and `teams/db.rs` untouched): id, run/assignment/attempt/
 successor ids, kind (`periodic|checkpoint|final|handoff`), status
 (`pending|valid|pruned`), branch, head/snapshot commits, index tree,
 worktree path, source repo, pinned, protections (JSON), terminal
@@ -95,7 +95,7 @@ Owner-only routes (gated by `is_owner` in `service.rs` before
 - `POST /v1/teams/{id}/snapshots/{snap}/pin|unpin`
 - `POST /v1/teams/{id}/snapshots/{snap}/restore` — isolated restore only.
 
-Reusable hook: `team_snapshot::capture_for_event(state, run_id, worktree,
+Reusable hook: `teams::snapshot::capture_for_event(state, run_id, worktree,
 assignment_id, attempt_id, kind, terminal_kind, now, explicit_opt_in)`.
 
 ## Limitations

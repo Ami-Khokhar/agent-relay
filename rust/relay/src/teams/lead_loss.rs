@@ -4,7 +4,7 @@
 //!
 //! Owns lazy tables `e9_lead_state`, `e9_assignment_authority`,
 //! `e9_continuations`, `e9_owner_notices`, `e9_remote_stops` (created
-//! idempotently here, never in team_schema.sql/team_db.rs). Notices are also
+//! idempotently here, never in teams/schema.sql or teams/db.rs). Notices are also
 //! written as `events` rows with recipient `"owner"` plus a `deliveries` row,
 //! so the existing owner inbox (`delivery peek/claim --recipient @owner`)
 //! sees them, and are listed by the owner-only lead-notices route. Notice
@@ -418,7 +418,7 @@ fn open_write(state: &Path) -> Res<Connection> {
 }
 
 /// Startup/recovery entry point (called from service.rs after
-/// team_recovery::recover; E8 may also call reconcile_run_at after its own
+/// teams::recovery::recover; E8 may also call reconcile_run_at after its own
 /// recovery pass). Idempotent across restarts.
 pub fn reconcile_at(state: &Path, now: f64) -> Res<Value> {
     if !state.join(crate::stores::TEAMS).exists() {
@@ -734,7 +734,7 @@ mod tests {
         db.query_row(sql, [], |r| r.get(0)).unwrap()
     }
     fn freshen(db: &Connection) {
-        // team_assign uses the real clock; move the run window to now.
+        // teams::assign uses the real clock; move the run window to now.
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         db.execute("UPDATE runs SET created=?,window_started=?", params![now, now]).unwrap();
     }
