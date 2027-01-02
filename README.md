@@ -121,10 +121,10 @@ what is done and what you decided, under the project it belongs to. `agent-relay
 - **Decided**: questions that have an answer, in the exact words. `reported by` names the
   agent when you did not type the answer yourself.
 
-Each group has a complete count and its ten newest items. A workflow is one item, and
-a failed team task that waits for your decision appears only under Needs you. Stuck,
-done and decided cover the last 72 hours; `--since 12h` changes that, and `--project NAME` shows one
-project. The answer repeats what Relay recorded and shows no prompt or output of a task.
+Each group has a complete count and its ten newest items, and Needs you has the ten that
+wait longest. A workflow is one item, and a failed team task that waits for your decision
+appears only under Needs you. Stuck, done and decided cover the last 72 hours;
+`--since 12h` changes that, and `--project NAME` shows one project. The answer repeats what Relay recorded and shows no prompt or output of a task.
 
 The command never starts a service. When Relay does not run, it says so and ends with
 exit code 1. Workers and team participants do not receive this answer.
@@ -133,8 +133,8 @@ An agent that needs you to decide something runs `agent-relay ask "Question?" -o
 You answer with `agent-relay answer ID "your answer"`, also when the agent, its team or
 Relay has stopped in the meantime. The choices are only an offer: your words count, and the
 first answer stays. `--wait` waits for the answer and prints it. In a worker,
-`agent-relay status` shows the questions and answers of its project, so the next worker
-knows what you decided.
+`agent-relay status` shows the open questions and the 20 newest answers of its project, so
+the next worker knows what you decided.
 
 Use the status to orient first, then consult [delegation preferences](docs/delegation-preferences.md)
 before multi-step delegation. Use [agent teams](docs/team-board.md) for lead-managed

@@ -12,7 +12,7 @@ pub(crate) const TEXT_LIMIT: usize = 2000;
 const CHOICE_LIMIT: usize = 200;
 const CHOICES: usize = 10;
 const OPEN_LIMIT: usize = 5;
-const SETTLED_LISTED: usize = 100;
+pub(crate) const SETTLED_LISTED: usize = 100;
 const OWNER: &str = "owner";
 const UNNAMED: &str = "an agent";
 const SAME_ASKER: &str = "e.run_id=?1 AND q.task_id IS ?2 AND q.project_id IS ?3 AND e.actor=?4";
@@ -163,7 +163,7 @@ fn sender(body: &Value) -> Result<String, Refusal> {
     by.as_str()
         .filter(|name| !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control))
         .map(str::to_owned)
-        .ok_or_else(|| refuse(400, "invalid_by", "by must be owner, if a person typed this, or else the name of the agent"))
+        .ok_or_else(|| refuse(400, "invalid_by", "by must be the name of the agent that sends this, also when the owner typed the words in a chat"))
 }
 
 fn request_id(body: &Value) -> Result<Option<String>, Refusal> {
@@ -180,7 +180,7 @@ fn ask_your_lead(lead: &str) -> Refusal {
     refuse(
         403,
         "lead_required",
-        format!("In a team only the lead asks the owner and sees the decisions. Ask your lead: agent-relay team send {lead} \"...\" (or the tool post_team_message)."),
+        format!("In a team only the lead asks the owner and sees the decisions. Ask your lead with the tool post_team_message: recipientId {lead}, requestKind question and your assignmentId. Relay then shows the question until somebody answers. Without the tool, run agent-relay team send {lead} \"...\", which Relay does not follow up."),
     )
 }
 
@@ -230,9 +230,10 @@ impl Ask {
         if repeated.as_ref().is_some_and(|found| found.question != self.question || found.choices != self.choices) {
             return Err(refuse(409, "request_id_conflict", "This requestId belongs to another question"));
         }
-        let open = read(&tx, &format!("{SAME_ASKER} AND q.answer_event_id IS NULL"), params![run, task, project, name]).map_err(unavailable)?;
-        let count = open.len();
-        if let Some(found) = repeated.or_else(|| open.into_iter().find(|found| found.question == self.question)) {
+        let mine = read(&tx, &format!("{SAME_ASKER} AND (q.answer_event_id IS NULL OR q.task_id IS NOT NULL)"), params![run, task, project, name])
+            .map_err(unavailable)?;
+        let count = mine.iter().filter(|found| found.answer.is_none()).count();
+        if let Some(found) = repeated.or_else(|| mine.into_iter().find(|found| found.question == self.question)) {
             return Ok((200, found.named(&tx)?));
         }
         if count >= *open_limit {

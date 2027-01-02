@@ -13,7 +13,7 @@ pub struct Ask {
     question: String,
     #[arg(short = 'o', long = "option", value_name = "CHOICE", help = "A choice to offer, once for each: -o yes -o no. The owner can also answer something else")]
     choices: Vec<String>,
-    #[arg(long, help = "Wait for the answer and print only its exact words. The same question is not asked twice while it is open")]
+    #[arg(long, help = "Wait for the answer and print only its exact words. A worker that repeats the command does not ask twice")]
     wait: bool,
 }
 
@@ -64,13 +64,14 @@ impl Ask {
         }
         let asked = send("POST", "/v1/decisions", Some(&body))?["decision"].take();
         let id = asked["id"].as_str().ok_or(OLDER_RELAY)?;
+        if asked["answer"].is_string() {
+            eprintln!("You asked this before, and question {id} has an answer. For a new decision, ask in other words.");
+            print_answer(&asked);
+            return Ok(());
+        }
         if self.wait {
             eprintln!("Question {id} waits for the owner. If this command is cut off, agent-relay status shows the answer.");
-            let settled = wait_for_answer(id)?;
-            if settled["recordedBy"] != "owner" {
-                eprintln!("This answer was reported by {}.", settled["recordedBy"].as_str().unwrap_or("an agent"));
-            }
-            println!("{}", settled["answer"].as_str().unwrap_or(""));
+            print_answer(&wait_for_answer(id)?);
             return Ok(());
         }
         println!("The question waits for the owner{}:{}", place(&asked), quoted("", &self.question, 2));
@@ -81,6 +82,13 @@ impl Ask {
         }
         Ok(())
     }
+}
+
+fn print_answer(settled: &Value) {
+    if settled["recordedBy"] != "owner" {
+        eprintln!("This answer was reported by {}.", settled["recordedBy"].as_str().unwrap_or("an agent"));
+    }
+    println!("{}", settled["answer"].as_str().unwrap_or(""));
 }
 
 fn place(decision: &Value) -> String {

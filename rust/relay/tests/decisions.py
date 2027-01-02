@@ -16,7 +16,7 @@ from peers import Peer
 
 EXACT = '\n  ja, bis März ✓\n\t- "then" drop it  \n'
 SHELL = '''import json, os, subprocess, sys, urllib.error, urllib.request
-token = os.environ.get('AGENT_RELAY_TEAM_TOKEN') or os.environ['AGENT_RELAY_WORKER_TOKEN']
+token = os.environ.get('AGENT_RELAY_TEAM_TOKEN') or os.environ.get('AGENT_RELAY_WORKER_TOKEN')
 def http(method, path, body=None):
     request = urllib.request.Request(os.environ['AGENT_RELAY_URL'] + path, body and json.dumps(body).encode(),
                                      {'Authorization': 'Bearer ' + token}, method=method)
@@ -54,11 +54,11 @@ class DecisionTest(unittest.TestCase):
         self.assertIn(status, expected if isinstance(expected, tuple) else (expected,), answer)
         return answer
 
-    def start(self, agent, *steps):
-        return self.request('POST', '/v1/tasks', {'agentId': agent, 'input': json.dumps(steps)})['id']
+    def start(self, agent, *steps, **fields):
+        return self.request('POST', '/v1/tasks', {'agentId': agent, 'input': json.dumps(steps), **fields})['id']
 
-    def work(self, agent, *steps):
-        return self.results(self.start(agent, *steps))
+    def work(self, agent, *steps, **fields):
+        return self.results(self.start(agent, *steps, **fields))
 
     def results(self, task):
         ended = self.relay.wait_task(task)
@@ -87,9 +87,9 @@ class DecisionTest(unittest.TestCase):
     def ask(self, question, folder='shop', **fields):
         return self.request('POST', '/v1/decisions', {'question': question, 'cwd': str(self.root / folder), **fields})['decision']
 
-    def open_question(self):
+    def open_question(self, question=None):
         deadline = time.monotonic() + 10
-        while not (found := self.decisions('?state=open')):
+        while not (found := [item for item in self.decisions('?state=open') if question in (None, item['question'])]):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(.02)
         return found[0]
@@ -225,6 +225,24 @@ class DecisionTest(unittest.TestCase):
         self.assertNotEqual(again['id'], first['id'])
         self.assertIsNone(again['answer'])
 
+    def test_a_worker_that_repeats_its_question_after_the_answer_gets_the_answer(self):
+        ask, post = ['agent-relay', 'ask', 'Keep it?'], ['http', 'POST', '/v1/decisions']
+        task = self.start('shopper', ask, ['agent-relay', 'ask', 'Go on?', '--wait'], [*ask, '--wait'], ask, [*post, {'question': 'Keep it?'}],
+                          *[[*post, {'question': 'Question %d?' % n}] for n in range(6)])
+        kept = self.open_question('Keep it?')
+        self.assertEqual(self.from_a_terminal('answer', kept['id'], EXACT).returncode, 0)
+        self.from_an_agent('answer', self.open_question('Go on?')['id'], 'yes')
+        results = self.results(task)
+        for code, heard, notes in results[2:4]:
+            self.assertEqual((code, heard), (0, EXACT + '\n'))
+            self.assertIn('asked this before', notes)
+            self.assertNotIn('waits', notes)
+        self.assertEqual((results[4][0], results[4][1]['decision']['id']), (200, kept['id']))
+        self.assertEqual([result[0] for result in results[5:]], [201] * 5 + [429])
+        self.assertEqual([item['question'] for item in self.decisions()].count('Keep it?'), 1)
+        later, = self.work('shopper', ask)
+        self.assertIn('waits for the owner', later[1])
+
     def test_a_worker_stays_in_the_project_of_its_task_and_never_answers(self):
         shop, blog = self.ask('For the shop?'), self.ask('For the blog?', folder='blog')
         path = '/v1/decisions/' + shop['id']
@@ -256,6 +274,14 @@ class DecisionTest(unittest.TestCase):
             self.assertEqual((done.returncode, done.stdout), (2, ''))
             self.assertIn(advice, done.stderr)
 
+    def test_a_read_only_worker_is_told_to_write_its_question_into_its_result(self):
+        self.relay.stop()
+        self.relay.env['PATH'] = '/usr/bin:/bin'
+        self.relay.start()
+        (code, said, advice), = self.work('shopper', ['agent-relay', 'ask', 'Keep it?'], readOnly=True)
+        self.assertEqual((code, said), (2, ''))
+        self.assertIn('into your result', advice)
+
     def test_a_team_member_is_told_to_ask_its_lead(self):
         shop = self.ask('For the shop?')
         team, results = self.team(
@@ -264,10 +290,15 @@ class DecisionTest(unittest.TestCase):
         for code, out, error in (results[0], results[2], results[3]):
             self.assertEqual((code, out), (2, ''))
         for text in (results[0][2], results[1][1]['message'], results[2][2]):
-            self.assertIn('agent-relay team send lead', text)
-            self.assertIn('post_team_message', text)
+            self.assertRegex(text, 'post_team_message.*requestKind question.*agent-relay team send lead')
         self.assertEqual((results[1][0], results[1][1]['error']), (403, 'lead_required'))
         self.assertEqual([item['id'] for item in self.decisions()], [shop['id']])
+        base = '/v1/teams/' + team
+        token = self.request('POST', base + '/credentials', {'participantId': 'writer'})['token']
+        message = {'recipientId': 'lead', 'body': 'Which port?', 'requestKind': 'question',
+                   'assignmentId': self.request('GET', base)['team']['assignments'][0]['id']}
+        self.assertEqual(self.relay.request('POST', base + '/messages', message, token=token)[0], 200)
+        self.assertEqual([item['title'] for item in self.status()['stuck']['items']], ['Which port?'])
 
     def test_questions_of_teams_and_of_workers_are_one_list(self):
         team, _ = self.team(['http', 'GET', '/v1/agents'])
@@ -307,7 +338,8 @@ class DecisionTest(unittest.TestCase):
         self.assertIn('reported by an agent', told.stdout)
         self.assertEqual(self.decisions()[0]['recordedBy'], 'an agent')
         for name in ('', ' ', 'a\nb', 'x' * 129, 7):
-            self.request('POST', '/v1/decisions', {'question': 'E?', 'by': name}, 400)
+            refused = self.request('POST', '/v1/decisions', {'question': 'E?', 'by': name}, 400)
+            self.assertIn('also when the owner typed', refused['message'])
 
     def test_the_owner_asks_in_the_project_of_the_folder(self):
         inside = self.root / 'shop' / 'deep'
@@ -335,7 +367,7 @@ class DecisionTest(unittest.TestCase):
                              ('choices', ['x' * 201]), ('choices', [str(n) for n in range(11)]), ('requestId', 'a b'), ('extra', 1)):
             self.request('POST', '/v1/decisions', {'question': 'Ok?', field: value}, 400)
         whole = self.ask('x' * 1990 + ' the end?')
-        self.assertIn('the end?', self.status()['needsYou']['items'][0]['title'])
+        self.assertIn('the end?', self.status()['needsYou']['items'][-1]['title'])
         for words in ('', ' \n', '...', 'x' * 2001, None):
             self.request('POST', '/v1/decisions/%s/answer' % whole['id'], {'answer': words}, 400)
         self.assertIn('Put your answer in place of', self.from_a_terminal('answer', whole['id'], '...').stderr)
@@ -366,6 +398,11 @@ class DecisionTest(unittest.TestCase):
         self.assertEqual([(item['answer'], item['reportedBy']) for item in status['decided']['items']], [('Relay', 'lead')])
         self.ask('New?')
         self.assertEqual({item['question'] for item in self.decisions()}, {'Which port?', 'Which name?', 'New?'})
+        with sqlite3.connect(self.relay.state / 'teams.sqlite3') as db:
+            db.execute("UPDATE events SET body=? WHERE body IN ('Which port?', 'Relay')", ('long ' * 16000,))
+        status = self.status()
+        for text in (status['needsYou']['items'][0]['title'], status['decided']['items'][0]['answer']):
+            self.assertEqual((len(text), text[-1]), (2000, '…'))
         self.assertEqual(self.from_a_terminal('answer', kept, '43124').returncode, 0)
 
     def test_the_text_of_a_question_cannot_draw_on_the_terminal(self):
@@ -376,11 +413,26 @@ class DecisionTest(unittest.TestCase):
             self.assertFalse({char for char in shown if ord(char) < 32} - {'\n'}, shown)
             self.assertLessEqual(max(map(len, shown.splitlines())), 80)
             self.assertIn('      answer: one\n        two wide', shown)
+        lines = ['w%d' % n for n in range(400)]
+        self.ask('\n'.join(lines))
+        shown = self.from_a_terminal('status').stdout.splitlines()
+        self.assertLess(len(shown), 80)
+        self.assertEqual([word for word in ' '.join(shown).split() if word in lines], lines)
         said = self.from_a_terminal('ask', 'Third\x1b[2J?').stdout
         self.assertNotIn('\x1b', said)
         refused = self.from_a_terminal('answer', asked['id'], 'again').stderr
         self.assertIn('two wide', refused)
         self.assertNotIn('\x07', refused)
+
+    def test_a_worker_reads_the_newest_answers_of_a_long_history(self):
+        for n in range(23):
+            asked = self.ask('Question %d?' % n)
+            self.request('POST', '/v1/decisions/%s/answer' % asked['id'], {'answer': 'yes', 'by': 'owner'})
+        (_, shown, _), (_, whole, _) = self.work('helper', ['agent-relay', 'status'], ['agent-relay', 'status', '--json'])
+        self.assertIn('Decided (23)', shown)
+        self.assertEqual([line.strip() for line in shown.splitlines() if 'Question' in line], ['Question %d?' % n for n in range(22, 2, -1)])
+        self.assertIn('3 more: older than these; agent-relay status --json lists up to 100', ' '.join(shown.split()))
+        self.assertEqual(len(json.loads(whole)['decisions']), 23)
 
     def test_a_paired_device_gets_nothing_new(self):
         other = Peer(self.root, 'b', 'token-b')

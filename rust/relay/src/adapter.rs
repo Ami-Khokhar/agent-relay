@@ -338,12 +338,10 @@ pub fn run_observed<F: FnOnce(u32)>(
     if let Some(cwd) = task["cwd"].as_str().or_else(|| agent["cwd"].as_str()) {
         cmd.current_dir(cwd);
     }
-    if !worker_token.is_empty() {
-        cmd = match with_relay_command(cmd) {
-            Ok(cmd) => cmd,
-            Err(error) => return failed(&error),
-        };
-    }
+    cmd = match with_relay_command(cmd) {
+        Ok(cmd) => cmd,
+        Err(error) => return failed(&error),
+    };
     cmd.stdin(if kind == "stdio" {
         Stdio::piped()
     } else {

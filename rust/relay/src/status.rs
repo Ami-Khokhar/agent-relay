@@ -1,4 +1,4 @@
-use crate::engine::Engine;
+use crate::{decisions, engine::Engine};
 use chrono::{DateTime, Duration, Local, SecondsFormat, Utc};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -11,6 +11,8 @@ pub(crate) const WINDOW: &str = "72h";
 const LISTED: usize = 10;
 const TEXT_LIMIT: usize = 200;
 const WIDTH: usize = 80;
+const LINES_KEPT: usize = 30;
+const ANSWERS_SHOWN: usize = 20;
 const ENDED_WORK: &str = "narrow with --project or --since, or see agent-relay history tasks";
 const HEADINGS: [(&str, &str, &str); 5] = [
     ("needsYou", "Needs you", "narrow with --project, or settle some of these first"),
@@ -47,8 +49,11 @@ impl Group {
         }
     }
 
-    fn listed(mut self, names: &HashMap<String, String>) -> Value {
+    fn listed(mut self, field: &str, names: &HashMap<String, String>) -> Value {
         self.items.sort_by(|a, b| b["at"].as_str().cmp(&a["at"].as_str()));
+        if field == "needsYou" {
+            self.items.reverse();
+        }
         self.items.truncate(LISTED);
         for item in &mut self.items {
             if let Some(id) = item["project"].as_str() {
@@ -80,10 +85,13 @@ fn set(item: &mut Value, field: &str, text: Option<&str>) {
 
 fn one_line(text: &str, limit: usize) -> String {
     let words: Vec<&str> = text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|word| !word.is_empty()).collect();
-    let line = words.join(" ");
-    match line.char_indices().nth(limit) {
-        Some(_) => line.chars().take(limit - 1).chain(['…']).collect(),
-        None => line,
+    cut(&words.join(" "), limit)
+}
+
+pub(crate) fn cut(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some(_) => text.chars().take(limit - 1).chain(['…']).collect(),
+        None => text.to_owned(),
     }
 }
 
@@ -132,12 +140,12 @@ pub(crate) fn question(found: &Value) -> Value {
     let text = |field: &str| found[field].as_str();
     let at = text("answeredAt").or(text("askedAt")).unwrap_or("").to_owned();
     let mut item = item("question", text("id").unwrap_or(""), found["project"].clone(), found["askedBy"].clone(), at);
-    item["title"] = found["question"].clone();
+    item["title"] = json!(cut(text("question").unwrap_or(""), decisions::TEXT_LIMIT));
     if found["teamId"].is_string() {
         item["teamId"] = found["teamId"].clone();
     }
     if let Some(answer) = text("answer") {
-        item["answer"] = json!(answer);
+        item["answer"] = json!(cut(answer, decisions::TEXT_LIMIT));
         if let Some(agent) = text("recordedBy").filter(|by| *by != "owner") {
             item["reportedBy"] = json!(agent);
         }
@@ -148,7 +156,7 @@ pub(crate) fn question(found: &Value) -> Value {
 }
 
 fn questions(db: &Connection, filter: &str, params: impl rusqlite::Params) -> rusqlite::Result<Vec<Value>> {
-    let found = crate::decisions::read(db, filter, params)?;
+    let found = decisions::read(db, filter, params)?;
     Ok(found
         .iter()
         .map(|found| {
@@ -375,7 +383,7 @@ pub(crate) fn answer(engine: &Engine, query: &BTreeMap<String, String>) -> (u16,
     let waiting = |status: &str| intake.iter().filter(|entry| entry.status == status).count();
     let mut answer = json!({"active": active, "queued": queued, "durableQueued": waiting("queued"), "intakeAmbiguous": waiting("ambiguous")});
     for ((field, ..), group) in HEADINGS.iter().zip([needs_you, stuck, running, done, decided]) {
-        answer[*field] = group.listed(&teams.names);
+        answer[*field] = group.listed(field, &teams.names);
     }
     for task in answer["stuck"]["items"].as_array_mut().into_iter().flatten().filter(|found| found["kind"] == "task") {
         let id = task["id"].as_str().unwrap_or("").to_owned();
@@ -413,7 +421,9 @@ pub(crate) fn render(answer: &Value, window: &str) -> String {
         listed().any(|other| other["project"]["name"] == project["name"] && other["project"]["id"] != project["id"])
     };
     for (field, heading, rest) in HEADINGS {
-        let group = &answer[field];
+        let Some(group) = answer.get(field) else {
+            continue;
+        };
         let covered = if WITHIN_THE_WINDOW.contains(&field) { format!(" in the last {window}") } else { String::new() };
         section(&mut out, &format!("{heading} ({}){covered}", group["count"]), group, rest, &shares_its_name);
     }
@@ -423,11 +433,13 @@ pub(crate) fn render(answer: &Value, window: &str) -> String {
 pub(crate) fn render_decisions(answer: &Value) -> String {
     let mut out = String::new();
     let found = answer["decisions"].as_array().map_or(&[][..], Vec::as_slice);
-    let (open, settled): (Vec<&Value>, Vec<&Value>) = found.iter().partition(|found| found["answer"].is_null());
+    let (open, mut settled): (Vec<&Value>, Vec<&Value>) = found.iter().partition(|found| found["answer"].is_null());
     let count = answer["count"].as_u64().unwrap_or(0) - open.len() as u64;
+    settled.truncate(ANSWERS_SHOWN);
+    let rest = format!("older than these; agent-relay status --json lists up to {}", decisions::SETTLED_LISTED);
     for (heading, count, found) in [("Waiting for the owner", open.len() as u64, open), ("Decided", count, settled)] {
         let group = json!({"count": count, "items": found.into_iter().map(question).collect::<Vec<_>>()});
-        section(&mut out, &format!("{heading} ({count})"), &group, "older than these", &|_| false);
+        section(&mut out, &format!("{heading} ({count})"), &group, &rest, &|_| false);
     }
     out.trim_start().to_owned() + "\n"
 }
@@ -459,7 +471,8 @@ pub(crate) fn quoted(label: &str, text: &str, indent: usize) -> String {
     let mut lines = text.lines().map(|line| one_line(line, usize::MAX)).filter(|line| !line.is_empty());
     wrapped(&mut out, indent, &format!("{label}{}", lines.next().unwrap_or_default()));
     let indent = if label.is_empty() { indent } else { indent + 2 };
-    lines.for_each(|line| wrapped(&mut out, indent, &line));
+    lines.by_ref().take(LINES_KEPT).for_each(|line| wrapped(&mut out, indent, &line));
+    wrapped(&mut out, indent, &lines.collect::<Vec<_>>().join(" "));
     out
 }
 
@@ -486,5 +499,14 @@ fn describe(out: &mut String, item: &Value) {
     }
     if let Some(next) = text("next") {
         wrapped(out, 6, &format!("next: {next}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_answer_from_before_decisions_has_no_heading_for_them() {
+        let older = serde_json::json!({"needsYou": {"count": 0, "items": []}, "done": {"count": 0, "items": []}});
+        assert_eq!(super::render(&older, "72h"), "Needs you (0)\nDone (0) in the last 72h\n");
     }
 }

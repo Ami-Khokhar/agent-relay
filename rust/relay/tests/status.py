@@ -221,6 +221,7 @@ class StatusTest(unittest.TestCase):
         running = {self.task('pi', input='60')['id'] for _ in range(12)}
         shown = ' '.join(self.cli('status').stdout.split())
         self.assertIn('1 more: narrow with --project, or settle some of these first', shown)
+        self.assertEqual([item['title'] for item in self.status()['needsYou']['items']], ['Question %d?' % n for n in range(10)])
         self.assertIn('2 more: narrow with --project, or see agent-relay history tasks --status running (or queued)', shown)
         self.assertNotIn('--since', shown)
         listed = [json.loads(self.cli('history', 'tasks', '--status', status).stdout)['tasks'] for status in ('running', 'queued')]
