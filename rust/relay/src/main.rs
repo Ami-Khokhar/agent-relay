@@ -365,7 +365,7 @@ fn resolve_installation(p: &Option<std::path::PathBuf>) -> Result<String, String
         None => releases::notices::default_installation(),
     }
 }
-fn updates_empty_message(list: &Value) -> &'static str {
+fn updates_empty_message(list: &Value, can_check: bool) -> &'static str {
     if list["enabled"].as_bool() == Some(false) {
         "Update checks are disabled; status is unknown."
     } else if list["approved"].is_object() {
@@ -374,6 +374,8 @@ fn updates_empty_message(list: &Value) -> &'static str {
         "No update is pending. The last update failed."
     } else if list["checkOutcome"].as_str() == Some("success") {
         "No update is pending. This installation is up to date."
+    } else if !can_check {
+        "No pending update notice."
     } else {
         "No pending update notice. Run `release updates --check` to check for updates."
     }
@@ -381,14 +383,23 @@ fn updates_empty_message(list: &Value) -> &'static str {
 fn hint_notice_eligible(enabled: bool, visible: bool, already_notified: bool) -> bool {
     enabled && visible && !already_notified
 }
+const NO_RELEASE_KEY: &str = "This build has no release key, so it cannot check for signed releases. To update, run `git pull` and `bash scripts/install-service.sh` in your checkout.";
+fn has_release_key() -> bool {
+    releases::metadata::TrustStore::from_env().is_ok_and(|trust| !trust.is_empty())
+}
 fn print_updates(list: &Value) {
-    let epoch = |v: &Value| v.as_i64().map(|n| n.to_string()).unwrap_or_else(|| "never".into());
+    let epoch = |v: &Value| v.as_i64().map_or("never".into(), install::moment);
     println!("Current version: {}", list["currentVersion"].as_str().unwrap_or("unknown"));
-    println!(
-        "Update checks: {} (last check {}, next check {})",
-        if list["enabled"].as_bool().unwrap_or(true) { "on" } else { "off" },
-        epoch(&list["lastCheckAt"]), epoch(&list["nextCheckAt"])
-    );
+    let can_check = has_release_key();
+    if can_check {
+        println!(
+            "Update checks: {} (last check {}, next check {})",
+            if list["enabled"].as_bool().unwrap_or(true) { "on" } else { "off" },
+            epoch(&list["lastCheckAt"]), epoch(&list["nextCheckAt"])
+        );
+    } else {
+        println!("{NO_RELEASE_KEY}");
+    }
     let last = &list["lastUpdate"];
     if last.is_object() {
         println!("Last update: {} {}", last["version"], last["state"]);
@@ -401,7 +412,7 @@ fn print_updates(list: &Value) {
     }
     let pending = list["pending"].as_array().cloned().unwrap_or_default();
     if pending.is_empty() {
-        println!("{}", updates_empty_message(list));
+        println!("{}", updates_empty_message(list, can_check));
         return;
     }
     for notice in &pending {
@@ -595,7 +606,7 @@ fn run_with(c: Cli) -> Result<(), String> {
                         if json {
                             println!("{}", json!({"outcome":"failure","error":e}));
                         } else {
-                            println!("Update check failed: {e}");
+                            println!("Update check failed: {}", if has_release_key() { e } else { NO_RELEASE_KEY });
                         }
                     }
                     "in_progress" if json => println!("{}", json!({"outcome":"in_progress"})),
@@ -1015,11 +1026,12 @@ mod release_command_tests {
     #[test]
     fn empty_updates_only_claim_up_to_date_after_successful_enabled_check() {
         let base = json!({"enabled": true, "pending": [], "approved": null});
-        assert!(updates_empty_message(&base).contains("Run `release updates --check`"));
-        assert!(updates_empty_message(&json!({"enabled": false, "pending": []})).contains("disabled"));
-        assert!(updates_empty_message(&json!({"enabled": true, "pending": [], "checkOutcome": "failure"})).contains("Run `release updates --check`"));
-        assert!(updates_empty_message(&json!({"enabled": true, "pending": [], "checkOutcome": "success"})).contains("up to date"));
-        assert!(updates_empty_message(&json!({"enabled": true, "pending": [], "approved": {"version":"1.2.0"}})).contains("approved"));
+        assert!(updates_empty_message(&base, true).contains("Run `release updates --check`"));
+        assert_eq!(updates_empty_message(&base, false), "No pending update notice.");
+        assert!(updates_empty_message(&json!({"enabled": false, "pending": []}), true).contains("disabled"));
+        assert!(updates_empty_message(&json!({"enabled": true, "pending": [], "checkOutcome": "failure"}), true).contains("Run `release updates --check`"));
+        assert!(updates_empty_message(&json!({"enabled": true, "pending": [], "checkOutcome": "success"}), true).contains("up to date"));
+        assert!(updates_empty_message(&json!({"enabled": true, "pending": [], "approved": {"version":"1.2.0"}}), true).contains("approved"));
     }
 
     #[test]

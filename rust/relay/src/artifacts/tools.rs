@@ -13,7 +13,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn tools() -> Vec<Value> {
     vec![
-        json!({"name": "publish_artifact", "description": "Publish an HTML page as a reviewable artifact, or a new version of an existing slug, through the artifact service. Pass exactly one of html or file (a path on this machine, read up to the service's 8 MiB limit). Returns slug, version, reviewUrl and rawUrl. The handle for versions and comments comes from AGENT_ARTIFACTS_AS when set. Reads, comments and replies are the other artifact tools; this one writes a new version.", "inputSchema": {"type": "object", "additionalProperties": false, "properties": {"html": {"type": "string", "description": "The complete HTML document to publish."}, "file": {"type": "string", "description": "Path to an HTML file to publish. Pass exactly one of html or file."}, "title": {"type": "string", "description": "Title shown on the review page; defaults to the slug."}, "slug": {"type": "string", "description": "Existing slug to publish a new version of, or a slug for a new artifact."}, "note": {"type": "string", "description": "Short note describing this version."}}}, "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}}),
+        json!({"name": "publish_artifact", "description": "Publish an HTML page as a reviewable artifact, or a new version of an existing slug, through the artifact service. Pass exactly one of html or file (a path on this machine, read up to the service's 8 MiB limit). Returns slug, version, url (the review page) and raw (the HTML of this version). The handle for versions and comments comes from AGENT_ARTIFACTS_AS when set. Reads, comments and replies are the other artifact tools; this one writes a new version.", "inputSchema": {"type": "object", "additionalProperties": false, "properties": {"html": {"type": "string", "description": "The complete HTML document to publish."}, "file": {"type": "string", "description": "Path to an HTML file to publish. Pass exactly one of html or file."}, "title": {"type": "string", "description": "Title shown on the review page; defaults to the slug."}, "slug": {"type": "string", "description": "Existing slug to publish a new version of, or a slug for a new artifact."}, "note": {"type": "string", "description": "Short note describing this version."}}}, "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}}),
         json!({"name": "list_artifacts", "description": "List the artifacts in the artifact service with slug, title, versions, updated time, handles, open and total comment counts, and review URLs.", "inputSchema": {"type": "object", "additionalProperties": false, "properties": {}}, "annotations": {"readOnlyHint": true, "openWorldHint": false}}),
         json!({"name": "get_artifact", "description": "Read one artifact: its metadata and versions plus the comments left on it. view \"summary\" keeps comment ids, status, targets and delivery but omits comment and reply bodies, for scanning a long review without pulling the prose.", "inputSchema": {"type": "object", "additionalProperties": false, "required": ["slug"], "properties": {"slug": {"type": "string", "minLength": 1, "description": "Artifact slug."}, "view": {"type": "string", "enum": ["summary"], "description": "Pass summary to omit comment and reply bodies."}}}, "annotations": {"readOnlyHint": true, "openWorldHint": false}}),
         json!({"name": "artifact_inbox", "description": "Claim and read unresolved comments addressed to a handle on one artifact, long-polling while empty. waitMs is milliseconds; a value above 600000 is clamped to 600000 and the result carries waitMs (the wait used) and waitClamped: true. The result also names the handle. Omit waitMs for an immediate read. Polling renews this handle's presence.", "inputSchema": {"type": "object", "additionalProperties": false, "required": ["slug"], "properties": {"slug": {"type": "string", "minLength": 1, "description": "Artifact slug."}, "waitMs": {"type": "integer", "minimum": 1, "description": "Maximum time, in milliseconds, to wait for addressed comments. A value above 600000 is clamped to 600000 and the result then carries waitMs (the wait used) and waitClamped: true. Use about 110000 or less where a tool call longer than 120 s moves to the background."}, "since": {"type": "integer", "minimum": 0, "description": "Only return comments with a seq greater than this value, to continue from an earlier read."}, "all": {"type": "boolean", "description": "Include resolved comments and comments not addressed to this handle."}, "handle": {"type": "string", "description": "Handle to read for, such as @codex. Defaults to AGENT_ARTIFACTS_AS, else @agent."}}}, "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}}),
@@ -22,7 +22,7 @@ pub fn tools() -> Vec<Value> {
     ]
 }
 
-fn transport(error: &(dyn std::error::Error + 'static), timeout: Duration) -> Value {
+fn transport(error: &(dyn std::error::Error + 'static), timeout: Duration, base: &str) -> Value {
     use std::io::ErrorKind::{ConnectionRefused, TimedOut, WouldBlock};
     let cause = std::iter::successors(Some(error), |e| e.source())
         .find_map(|e| e.downcast_ref::<std::io::Error>());
@@ -30,13 +30,13 @@ fn transport(error: &(dyn std::error::Error + 'static), timeout: Duration) -> Va
         Some(TimedOut | WouldBlock) => (
             "relay_timeout",
             format!(
-                "no response from the relay within {} s; the request was not re-issued",
+                "no response from the artifact service within {} s; the request was not re-issued",
                 timeout.as_secs_f64()
             ),
         ),
         Some(ConnectionRefused) => (
             "relay_unreachable",
-            format!("[Errno {}] Connection refused", libc::ECONNREFUSED),
+            format!("The artifact service does not run at {base}. Relay itself is not the cause. Start the service with `agent-relay install` or `artifactd serve`."),
         ),
         _ => ("relay_request_failed", error.to_string()),
     };
@@ -67,14 +67,14 @@ fn request(
     };
     let response = match sent {
         Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-        Err(e) => return Err(transport(&e, timeout)),
+        Err(e) => return Err(transport(&e, timeout, &base)),
     };
     let status = response.status();
     let mut raw = Vec::new();
     response
         .into_reader()
         .read_to_end(&mut raw)
-        .map_err(|e| transport(&e, timeout))?;
+        .map_err(|e| transport(&e, timeout, &base))?;
     let value = if raw.is_empty() {
         Value::Null
     } else {

@@ -184,6 +184,14 @@ class Failures(unittest.TestCase):
         self.assertIn('not configured', done)
         self.assertEqual(agree(), (4, 20, 2))
 
+    def test_a_build_without_a_release_key_says_how_to_update_and_not_to_check(self):
+        for args in (('release', 'updates'), ('release', 'updates', '--check')):
+            said = self.run_(*args).stdout
+            self.assertIn('This build has no release key', said)
+            self.assertIn('scripts/install-service.sh', said)
+            for untrue in ('Update checks: on', 'release updates --check', 'contains no keys'):
+                self.assertNotIn(untrue, said)
+
 
 if __name__ == '__main__':
     unittest.main()
