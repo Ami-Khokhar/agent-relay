@@ -226,7 +226,7 @@ def changed_checks(raw):
         return relay + pages
     if under("rust/relay", "skills/agent-relay") or path in ("config/agents.example.json", "pyproject.toml"):
         return relay
-    if path in ("rust", "rust/build_revision.rs"):
+    if path in ("rust", "rust/build_revision.rs", "rust/development_build.rs"):
         return relay + artifact
     if path in ("rust/Cargo.toml", "rust/Cargo.lock", "rust/build.rs"):
         return artifact

@@ -7,6 +7,7 @@ import io
 from multiprocessing import get_context, resource_tracker
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -14,7 +15,8 @@ import unittest
 
 TESTS = Path(__file__).resolve().parents[1] / "rust/relay/tests"
 SECONDS_FOR_A_TEST = 240
-BUILD = "cargo build --locked --manifest-path rust/relay/Cargo.toml"
+BUILD = ["cargo", "build", "--quiet", "--locked", "--manifest-path"]
+CRATES = [Path(__file__).resolve().parents[1] / folder / "Cargo.toml" for folder in ("rust/relay", "rust")]
 sys.path.insert(0, str(TESTS))
 
 
@@ -54,16 +56,19 @@ def run(names, running):
 def main():
     parser = argparse.ArgumentParser(description="Run the tests in rust/relay/tests against a relay binary.")
     parser.add_argument("files", nargs="*", help="test files by name, for example sandbox (default: all)")
-    parser.add_argument("--binary", type=Path, help="the relay to test (default: the debug build of this checkout)")
+    parser.add_argument("--binary", type=Path, help="the relay to test (default: builds this checkout and tests that)")
     parser.add_argument("--jobs", type=int, default=4, choices=range(1, 17), metavar="N")
     parser.add_argument("-k", action="append", default=[], metavar="TEXT", help="run only the tests whose name has TEXT")
     args = parser.parse_args()
     if args.binary:
         os.environ["AGENT_RELAY_NATIVE_BIN"] = str(args.binary.absolute())
+    else:
+        for crate in CRATES:
+            subprocess.run([*BUILD, str(crate)], check=True)
     resource_tracker.ensure_running()
     from helper import BINARY
     if not BINARY.is_file():
-        parser.error(f"no relay at {BINARY}. Build it with {BUILD}")
+        parser.error(f"no relay at {BINARY}")
     sources = {path.stem: path.read_text() for path in TESTS.glob("*.py")}
     length_of_a_test = {file: len(text) / text.count("def test_") for file, text in sources.items() if "def test_" in text}
     files = sorted({Path(name).stem for name in args.files} or length_of_a_test)

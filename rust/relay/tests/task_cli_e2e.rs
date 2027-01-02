@@ -41,6 +41,7 @@ fn start_server(root: &Path, registry: &Path) -> Server {
     let log_file = fs::OpenOptions::new().create(true).write(true).truncate(true).open(&log).unwrap();
     let child = Command::new(BIN)
         .arg("serve")
+        .env("HOME", root)
         .env("AGENT_RELAY_AGENTS_FILE", registry)
         .env("AGENT_RELAY_STATE_DIR", root.join("state"))
         .env("AGENT_RELAY_TOKEN", TOKEN)
@@ -65,6 +66,7 @@ fn start_server(root: &Path, registry: &Path) -> Server {
 fn run_cli(port: u16, args: &[&str]) -> std::process::Output {
     Command::new(BIN)
         .args(args)
+        .env("HOME", std::env::temp_dir())
         .env("AGENT_RELAY_URL", format!("http://127.0.0.1:{port}"))
         .env("AGENT_RELAY_TOKEN", TOKEN)
         .output()

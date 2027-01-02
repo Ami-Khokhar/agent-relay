@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 import os
 from pathlib import Path
+import pwd
 import signal
 import subprocess
 import time
 import unittest
 
-from helper import BINARY, PYTHON, RUN
+from helper import BINARY, PYTHON, RUN, artifactd_binary
 
 RUN_WITH_A_BUSY_WORKER = '''import sys, time
 sys.path.insert(0, %r)
@@ -38,6 +39,16 @@ class PrivateRun(unittest.TestCase):
         self.assertEqual(sorted(name for name in os.environ if name.startswith(('AGENT_RELAY_', 'A2A_', 'XDG_'))
                                 and name != 'AGENT_RELAY_NATIVE_BIN'), ['A2A_RELAY_AUTOSTART', 'A2A_RELAY_PORT'])
         self.assertNotEqual(subprocess.run([str(BINARY), 'status'], capture_output=True, timeout=15).returncode, 0)
+
+    def test_a_development_build_refuses_the_real_home(self):
+        own = pwd.getpwuid(os.getuid()).pw_dir
+        for command in ([BINARY, 'info'], [artifactd_binary(), 'list']):
+            for home, refused in ((own, True), (own + '/', True), (os.environ['HOME'], False)):
+                with self.subTest(command=command, home=home):
+                    told = subprocess.run([str(part) for part in command], env={**os.environ, 'HOME': home},
+                                          capture_output=True, text=True, timeout=15)
+                    self.assertEqual('this is a development build' in told.stderr, refused, told)
+                    self.assertTrue(told.returncode or not refused)
 
     def test_no_process_and_no_folder_outlives_a_run_that_ends_or_is_killed(self):
         env = {name: value for name, value in os.environ.items() if name != RUN}

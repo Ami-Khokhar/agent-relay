@@ -38,7 +38,7 @@ fn port_env(default: i64, names: &[&str]) -> u16 {
 // fail at startup, not kill an already-running server on its first request.
 pub fn port() -> u16 {
     static VALUE: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
-    *VALUE.get_or_init(|| port_env(43126, &["AGENT_ARTIFACTS_PORT"]))
+    *VALUE.get_or_init(|| port_env(crate::development_build::port(43126).into(), &["AGENT_ARTIFACTS_PORT"]))
 }
 pub fn content_port() -> u16 {
     static VALUE: std::sync::OnceLock<u16> = std::sync::OnceLock::new();

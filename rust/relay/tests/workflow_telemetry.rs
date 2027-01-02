@@ -85,6 +85,7 @@ fn start_server(root: &Path, registry: &Path, sampling: bool) -> Server {
     let log_file = fs::OpenOptions::new().create(true).write(true).truncate(true).open(&log).unwrap();
     let mut child = Command::new(BIN)
         .arg("serve")
+        .env("HOME", root)
         .env_remove("AGENT_RELAY_WORKFLOW_RESOURCE_SAMPLING")
         .envs(if sampling { vec![("AGENT_RELAY_WORKFLOW_RESOURCE_SAMPLING", "1")] } else { vec![] })
         .env("AGENT_RELAY_AGENTS_FILE", registry)

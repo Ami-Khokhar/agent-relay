@@ -15,7 +15,7 @@ use std::{
 pub(crate) struct Doorway {
     #[arg(long)]
     state: Option<PathBuf>,
-    #[arg(long, default_value_t = 43124)]
+    #[arg(long, default_value_t = crate::development_build::port(43124))]
     relay_port: u16,
     #[arg(long)]
     inbox_port: Option<u16>,

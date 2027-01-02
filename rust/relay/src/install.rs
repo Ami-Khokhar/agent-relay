@@ -424,7 +424,7 @@ impl Machine {
         let (port, content_port) = match services::installed_artifacts(&self.home, self.kind)? {
             Some(installed) => (installed.port, installed.content_port),
             None => {
-                let port = artifacts_port("AGENT_ARTIFACTS_PORT", 43126)?;
+                let port = artifacts_port("AGENT_ARTIFACTS_PORT", crate::development_build::port(43126))?;
                 (port, artifacts_port("AGENT_ARTIFACTS_CONTENT_PORT", port.saturating_add(1))?)
             }
         };
@@ -702,7 +702,7 @@ mod tests {
 
     #[test]
     fn agent_programs_of_the_installing_shell_join_the_service_path_once() {
-        let root = std::env::temp_dir().join(format!("relay-install-{}", uuid::Uuid::new_v4()));
+        let root = crate::testing::temp_dir().join(format!("relay-install-{}", uuid::Uuid::new_v4()));
         let folder = |name: &str, programs: &[&str]| {
             let folder = root.join(name);
             fs::create_dir_all(&folder).unwrap();

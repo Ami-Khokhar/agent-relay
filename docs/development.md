@@ -67,61 +67,27 @@ whenever `build.rs`, a manifest, `Cargo.lock`, or a module many others import
 changes. CI runs the full suite for the touched crate on `rust/` changes.
 Cargo may download locked dependencies on first use.
 
-## CLI, API and service changes: fresh binary, disposable state
+## CLI, API and service changes: try the program
 
-Unit tests alone do not prove the binary you built is the one serving. For a
-CLI, API or service behavior change, build from this checkout and exercise the
-affected flow against that binary on loopback with a disposable home, registry,
-token file and state dir. This smoke proves freshness three ways: `ps` shows
-the checkout-local binary path, `GET /healthz` reports `revision.commit`
-(equal to `git rev-parse HEAD` when the watched Rust sources are clean; `null`
-when they are dirty, which the report must then say), and an echo task submitted
-to the disposable registry completes with the submitted marker as its output.
+Unit tests alone do not prove what a person or an agent sees. For a change of the
+CLI, the API or the service, use the program itself. One command builds this
+checkout, starts its relay with an `echo` agent in a throwaway home, runs your
+command against it and removes everything again:
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/rust/relay/target"
-cargo build --locked --manifest-path rust/relay/Cargo.toml
-BIN="$PWD/rust/relay/target/debug/agent-relay"
-SMOKE=$(mktemp -d "${TMPDIR:-/tmp}/agent-relay-smoke.XXXXXX"); chmod 700 "$SMOKE"
-mkdir -p "$SMOKE/home" "$SMOKE/state"
-printf '%s\n' '{"agents":[{"id":"echo","command":"/bin/echo"}]}' > "$SMOKE/agents.json"
-PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
-# serve refuses team/worker context, so strip inherited relay variables.
-env -u AGENT_RELAY_TEAM_TOKEN -u AGENT_RELAY_TEAM_PARTICIPANT_ID -u AGENT_RELAY_WORKER_TOKEN \
-    -u AGENT_RELAY_PARENT_TASK_ID -u AGENT_RELAY_TOKEN -u A2A_RELAY_TOKEN \
-    -u AGENT_RELAY_URL -u A2A_RELAY_URL -u AGENT_RELAY_MCP_CONFIG \
-    HOME="$SMOKE/home" XDG_STATE_HOME="$SMOKE/home/.local/state" \
-    AGENT_RELAY_HOST=127.0.0.1 AGENT_RELAY_PORT="$PORT" \
-    AGENT_RELAY_TOKEN_FILE="$SMOKE/token" AGENT_RELAY_AGENTS_FILE="$SMOKE/agents.json" \
-    AGENT_RELAY_PREFERENCES_FILE="$SMOKE/preferences.json" AGENT_RELAY_STATE_DIR="$SMOKE/state" \
-    AGENT_ARTIFACTS_DIR="$SMOKE/artifacts" AGENT_RELAY_PRESSURE_GUARD=0 \
-    "$BIN" serve >"$SMOKE/serve.out" 2>"$SMOKE/serve.err" &
-SERVER_PID=$!
-cleanup() { kill "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null; case "$SMOKE" in */agent-relay-smoke.*) rm -rf "$SMOKE";; esac; }
-trap cleanup EXIT INT TERM
-for _ in $(seq 1 50); do curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 && break; sleep 0.2; done
-ps -o command= -p "$SERVER_PID"   # must print $BIN serve, not an installed daemon
-curl -s "http://127.0.0.1:$PORT/healthz"   # revision.commit must equal git rev-parse HEAD (clean Rust tree)
-git rev-parse HEAD
-TOKEN=$(cat "$SMOKE/token")   # never print the token itself
-curl -s -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:$PORT/v1/status"   # expect 401 without auth
-TASK=$(curl -fsS -X POST "http://127.0.0.1:$PORT/v1/tasks" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"agentId":"echo","input":"smoke-marker"}')
-TASK_ID=$(printf '%s' "$TASK" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-for _ in $(seq 1 50); do
-  curl -fsS "http://127.0.0.1:$PORT/v1/tasks/$TASK_ID" -H "Authorization: Bearer $TOKEN" > "$SMOKE/task.json"
-  grep -q '"status":"completed"' "$SMOKE/task.json" && break; sleep 0.2
-done
-grep -o '"output":"[^"]*"' "$SMOKE/task.json"   # expect "output":"smoke-marker"
-env -u AGENT_RELAY_TEAM_TOKEN -u AGENT_RELAY_WORKER_TOKEN -u AGENT_RELAY_PARENT_TASK_ID \
-    AGENT_RELAY_URL="http://127.0.0.1:$PORT" AGENT_RELAY_TOKEN_FILE="$SMOKE/token" "$BIN" status
-cleanup; trap - EXIT INT TERM
+python3 scripts/try_relay.py agent-relay status
+python3 scripts/try_relay.py sh -c 'agent-relay tasks submit --agent echo --input hello --wait-ms 5000 && agent-relay status'
+python3 scripts/try_relay.py        # a shell, for as long as you like
 ```
 
-For the artifact daemon, build and probe it the same way against
-`rust/Cargo.toml` (`--bin artifactd`); its CLI tests in `rust/tests/cli.rs` are
-the closest-test entry. Never point a smoke at the installed service, its real
-state dir, or a stale binary from `PATH`. If the port is taken, the server
-exits and `serve.err` says so; pick a fresh free port and retry.
+`agent-relay` is the program of this checkout there, and `$AGENT_RELAY_PORT` and
+`$AGENT_RELAY_TOKEN` reach its HTTP interface.
+
+A development build cannot reach your own relay: it refuses your real home, its
+default ports are ten higher than those of an installed relay, and it talks to no
+real launchd or systemd. So a test that forgets a setting fails and harms nothing.
+A build from changes that are not committed reports forty `d` as its commit. A
+release build reports none, and cannot be installed.
 
 ## When the Python checks still apply
 

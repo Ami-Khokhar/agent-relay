@@ -39,7 +39,7 @@ jobs:
           if grep -Eq '^(rust/|skills/agent-relay/|config/agents\.example\.json$|pyproject\.toml$|scripts/((package-native|install-native-service|install-service)\.sh|ci_tests\.py)|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
             echo 'rust=true' >> "$GITHUB_OUTPUT"
           fi
-          if grep -Eq '^(rust/relay/|rust/build_revision\.rs$|skills/agent-relay/|config/agents\.example\.json$|pyproject\.toml$|scripts/((package-native|install-native-service|install-service)\.sh|ci_tests\.py)|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
+          if grep -Eq '^(rust/relay/|rust/(build_revision|development_build)\.rs$|skills/agent-relay/|config/agents\.example\.json$|pyproject\.toml$|scripts/((package-native|install-native-service|install-service)\.sh|ci_tests\.py)|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
             echo 'relay=true' >> "$GITHUB_OUTPUT"
           fi
           if grep -Eq '^rust/relay/src/release_package_(files|swap|swap_tests)\.rs$' "$RUNNER_TEMP/paths"; then
@@ -123,8 +123,10 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/rust/relay/target
         run: |
-          cargo test --locked --manifest-path rust/relay/Cargo.toml
-          cargo build --locked --manifest-path rust/relay/Cargo.toml
+          mkdir "$RUNNER_TEMP/tests"
+          TMPDIR="$RUNNER_TEMP/tests" cargo test --locked --manifest-path rust/relay/Cargo.toml
+          left=$(ls -A "$RUNNER_TEMP/tests")
+          [ -z "$left" ] || { echo "Rust tests left these behind: $left"; exit 1; }
           python3 scripts/ci_tests.py --jobs 4
 
   rust-macos:
@@ -146,7 +148,6 @@ jobs:
             ~/.cargo/git
             rust/relay/target
           key: cargo-macos-${{ hashFiles('rust/relay/Cargo.lock') }}
-      - run: cargo build --locked --manifest-path rust/relay/Cargo.toml
       - run: python3 scripts/ci_tests.py --jobs 4 sandbox
       - run: python3 scripts/ci_tests.py --jobs 4 service_install
 

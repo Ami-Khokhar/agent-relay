@@ -78,7 +78,7 @@ fn relay_address() -> String {
 }
 
 pub(crate) fn relay_port() -> String {
-    env_first(&["AGENT_RELAY_PORT", "A2A_RELAY_PORT"]).unwrap_or_else(|| "43124".into())
+    env_first(&["AGENT_RELAY_PORT", "A2A_RELAY_PORT"]).unwrap_or_else(|| crate::development_build::port(43124).to_string())
 }
 
 /// How this host reaches a relay that serves with this environment, as `_relay_url` in src/server.py.
@@ -543,7 +543,7 @@ mod tests {
 
     #[test]
     fn a_new_token_file_is_never_seen_empty() {
-        let folder = std::env::temp_dir().join(format!("relay-token-{}", uuid::Uuid::new_v4()));
+        let folder = crate::testing::temp_dir().join(format!("relay-token-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&folder).unwrap();
         for i in 0..200 {
             let path = folder.join(i.to_string());

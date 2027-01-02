@@ -53,6 +53,11 @@ fn watch_tree(path: &Path) {
         watch(existing);
     }
 }
+fn name_uncommitted_build() {
+    if env::var("PROFILE").as_deref() == Ok("debug") {
+        println!("cargo:rustc-env=AGENT_RELAY_BUILD_COMMIT={}", "d".repeat(40));
+    }
+}
 pub fn capture(root_from_manifest: &str, manifest_at_root: &str, paths: &[&str]) {
     // Always override a caller-supplied value, including every failure path.
     println!("cargo:rustc-env=AGENT_RELAY_BUILD_COMMIT=");
@@ -108,7 +113,7 @@ pub fn capture(root_from_manifest: &str, manifest_at_root: &str, paths: &[&str])
     ];
     diff.extend_from_slice(paths);
     if git(&root, &diff).is_none() {
-        return;
+        return name_uncommitted_build();
     }
     let mut untracked = vec!["ls-files", "--others", "--"];
     untracked.extend_from_slice(paths);
@@ -116,7 +121,7 @@ pub fn capture(root_from_manifest: &str, manifest_at_root: &str, paths: &[&str])
         return;
     };
     if !out.stdout.is_empty() {
-        return;
+        return name_uncommitted_build();
     }
     let Some(commit) = git(&root, &["rev-parse", "--verify", "HEAD^{commit}"]).and_then(text)
     else {

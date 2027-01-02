@@ -86,7 +86,7 @@ else:
     let log_file = fs::OpenOptions::new().create(true).write(true).truncate(true).open(&log).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_agent-relay")).arg("serve")
         .env("AGENT_RELAY_AGENTS_FILE", &agents_file).env("AGENT_RELAY_STATE_DIR", dir.join("state"))
-        .env("XDG_STATE_HOME", &dir).env("AGENT_RELAY_TOKEN", TOKEN)
+        .env("XDG_STATE_HOME", &dir).env("HOME", &dir).env("AGENT_RELAY_TOKEN", TOKEN)
         .env("AGENT_RELAY_TOKEN_FILE", dir.join("token")).env("AGENT_RELAY_PORT", port.to_string())
         .env("AGENT_RELAY_HOST", "127.0.0.1").env("AGENT_RELAY_PREFERENCES_FILE", dir.join("preferences.json"))
         .env("AGENT_RELAY_MAX_ACTIVE", "4").env("AGENT_RELAY_MAX_COMMAND_INPUT_BYTES", "65536")

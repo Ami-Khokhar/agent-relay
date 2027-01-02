@@ -15,6 +15,8 @@ mod console_server;
 mod console_session;
 mod conversations;
 mod delivery;
+#[path = "../../development_build.rs"]
+mod development_build;
 mod diagnostics;
 mod doorway_authority;
 mod doorway_dispatch;
@@ -102,6 +104,8 @@ mod team_snapshot;
 mod team_tools;
 mod team_wake;
 mod team_worktree;
+#[cfg(test)]
+mod testing;
 mod teams;
 #[cfg(test)]
 mod recovery_integration_tests;
@@ -496,6 +500,7 @@ fn run() -> Result<(), String> {
             e.exit()
         }
     };
+    development_build::keep_to_a_private_home()?;
     run_with(cli)
 }
 fn check_release(

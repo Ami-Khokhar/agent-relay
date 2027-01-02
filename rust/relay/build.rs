@@ -7,6 +7,7 @@ fn main() {
         "rust/relay",
         &[
             "rust/build_revision.rs",
+            "rust/development_build.rs",
             "rust/relay/Cargo.toml",
             "rust/relay/Cargo.lock",
             "rust/relay/build.rs",

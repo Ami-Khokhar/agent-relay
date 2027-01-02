@@ -43,8 +43,8 @@ class RevisionBuild(unittest.TestCase):
             exe = root / '.git/probe'
             subprocess.run(['rustc', str(SOURCE), '-o', str(exe)], check=True)
 
-            def probe(manifest=crate):
-                env = dict(os.environ, CARGO_MANIFEST_DIR=str(manifest),
+            def probe(manifest=crate, profile='release'):
+                env = dict(os.environ, CARGO_MANIFEST_DIR=str(manifest), PROFILE=profile,
                            AGENT_RELAY_BUILD_COMMIT='f' * 40)
                 output = subprocess.check_output([str(exe)], env=env, text=True)
                 prefix = 'cargo:rustc-env=AGENT_RELAY_BUILD_COMMIT='
@@ -63,7 +63,7 @@ class RevisionBuild(unittest.TestCase):
                 return values[-1]
 
             first = git('rev-parse', 'HEAD')
-            self.assertEqual(probe(), first)
+            self.assertEqual((probe(), probe(profile='debug')), (first, first))
             example.unlink()
             example.parent.rmdir()
             self.assertEqual(probe(), '')
@@ -71,12 +71,12 @@ class RevisionBuild(unittest.TestCase):
             git('checkout', '--', str(example.relative_to(root)))
             for embedded in (skill, console, example):
                 embedded.write_text('dirty\n')
-                self.assertEqual(probe(), '')
+                self.assertEqual((probe(), probe(profile='debug')), ('', 'd' * 40))
                 git('checkout', '--', str(embedded.relative_to(root)))
             for folder in (skill.parent, console.parent):
                 untracked_input = folder / 'added.txt'
                 untracked_input.write_text('new\n')
-                self.assertEqual(probe(), '')
+                self.assertEqual((probe(), probe(profile='debug')), ('', 'd' * 40))
                 untracked_input.unlink()
             source.write_text('dirty\n')
             self.assertEqual(probe(), '')
@@ -168,7 +168,7 @@ class RevisionBuild(unittest.TestCase):
             self.assertEqual(build(), commit + ':original:original')
             for path in (skill, console):
                 path.write_text('changed\n')
-                self.assertTrue(build().startswith(':'), path)
+                self.assertEqual(build().split(':')[0], 'd' * 40, path)
                 git('checkout', '--', str(path.relative_to(root)))
                 self.assertEqual(build(), commit + ':original:original')
 

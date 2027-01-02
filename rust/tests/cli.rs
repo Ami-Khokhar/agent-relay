@@ -10,6 +10,7 @@ fn run(args: &[&str]) -> Output {
     let dir = std::env::temp_dir().join(format!("artifactd-cli-{port}"));
     let mut child = Command::new(env!("CARGO_BIN_EXE_artifactd"))
         .args(args)
+        .env("HOME", &dir)
         .env("AGENT_ARTIFACTS_DIR", &dir)
         .env("AGENT_ARTIFACTS_PORT", port)
         .env("AGENT_ARTIFACTS_CONTENT_PORT", content)

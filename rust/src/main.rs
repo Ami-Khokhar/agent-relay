@@ -7,6 +7,8 @@
 compile_error!("artifactd supports unix targets only");
 
 mod cli;
+#[path = "../development_build.rs"]
+mod development_build;
 mod http;
 mod store;
 
@@ -134,6 +136,7 @@ fn main() {
         println!("{}", usage());
         return;
     }
+    development_build::keep_to_a_private_home().unwrap_or_else(|message| fatal(message));
     if argv[0] == "serve" {
         if let Some(extra) = argv.get(1) {
             fatal(format!("serve takes no arguments, got {:?}; set AGENT_ARTIFACTS_* variables", extra));

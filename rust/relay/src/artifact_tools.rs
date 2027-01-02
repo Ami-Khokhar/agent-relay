@@ -50,7 +50,7 @@ fn request(
     body: Option<Value>,
     timeout: Duration,
 ) -> Result<Value, Value> {
-    let base = env_first(&["AGENT_ARTIFACTS_URL"]).unwrap_or("http://127.0.0.1:43126".into());
+    let base = env_first(&["AGENT_ARTIFACTS_URL"]).unwrap_or_else(|| format!("http://127.0.0.1:{}", crate::development_build::port(43126)));
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
         .try_proxy_from_env(false)

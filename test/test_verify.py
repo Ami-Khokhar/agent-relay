@@ -265,7 +265,7 @@ class RelayRunnerTests(unittest.TestCase):
                 (tests / f"{name}.py").write_text(
                     f"import unittest\nclass Check(unittest.TestCase):\n    def test_{name}(self):\n        {body}\n",
                     encoding="utf-8")
-            return subprocess.run([sys.executable, str(script), "--jobs", "2", *args], capture_output=True, text=True,
+            return subprocess.run([sys.executable, str(script), "--binary", sys.executable, "--jobs", "2", *args], capture_output=True, text=True,
                                   timeout=60)
 
     def test_every_file_runs_and_a_failure_is_shown_and_fails_the_run(self):

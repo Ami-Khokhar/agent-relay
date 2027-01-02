@@ -965,7 +965,7 @@ class InfoParity(unittest.TestCase):
                     self.assertEqual(seen[-1].pop('checkout'), str(root / 'checkout'))
                     self.assertTrue(urllib.parse.urlsplit(seen[-1]['relay']).port, seen[-1]['relay'])
                     self.assertEqual(self.info(installed, env)['checkout'], f'none (this binary is {installed})')
-            assert_python_answer(self, 'info', seen, HOME=root)
+            assert_python_answer(self, 'info', seen, HOME=root, **{':43124': ':43134'})
             self.assertFalse((root / '.config').exists(), 'info must not create a token')
 
 

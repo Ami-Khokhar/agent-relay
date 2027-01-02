@@ -130,7 +130,7 @@ fn start_server(agents: Value) -> Server {
         .env("AGENT_RELAY_AGENTS_FILE", &agents_path).env("AGENT_RELAY_STATE_DIR", dir.join("state"))
         .env("AGENT_RELAY_TOKEN", TOKEN).env("AGENT_RELAY_TOKEN_FILE", dir.join("token"))
         .env("AGENT_RELAY_PORT", port.to_string()).env("AGENT_RELAY_HOST", "127.0.0.1")
-        .env("AGENT_RELAY_PREFERENCES_FILE", dir.join("preferences.json")).env("XDG_STATE_HOME", &dir)
+        .env("AGENT_RELAY_PREFERENCES_FILE", dir.join("preferences.json")).env("XDG_STATE_HOME", &dir).env("HOME", &dir)
         .env_remove("AGENT_RELAY_WORKER_TOKEN").env_remove("AGENT_RELAY_TEAM_TOKEN").env_remove("AGENT_RELAY_PARENT_TASK_ID")
         .env_remove("A2A_RELAY_WORKER_TOKEN").env_remove("A2A_RELAY_TEAM_TOKEN").env_remove("A2A_RELAY_PARENT_TASK_ID")
         .stdout(Stdio::from(log_file.try_clone().unwrap())).stderr(Stdio::from(log_file)).spawn().unwrap();

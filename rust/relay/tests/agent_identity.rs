@@ -98,6 +98,7 @@ fn start() -> Server {
     let log_file = fs::OpenOptions::new().create(true).write(true).truncate(true).open(&log).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_agent-relay"))
         .arg("serve")
+        .env("HOME", &dir)
         .env("AGENT_RELAY_AGENTS_FILE", &agents)
         .env("AGENT_RELAY_STATE_DIR", dir.join("state"))
         .env("AGENT_RELAY_TOKEN", TOKEN)

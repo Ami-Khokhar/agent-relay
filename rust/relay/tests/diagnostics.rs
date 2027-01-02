@@ -44,7 +44,7 @@ fn start(dir: &Path, registry_text: &str) -> Server {
         .env("AGENT_RELAY_TOKEN", TOKEN).env("AGENT_RELAY_TOKEN_FILE", dir.join("token"))
         .env("AGENT_RELAY_PORT", port.to_string()).env("AGENT_RELAY_HOST", "127.0.0.1")
         .env("AGENT_RELAY_PREFERENCES_FILE", dir.join("preferences.json"))
-        .env("AGENT_RELAY_READINESS_TTL_MS", "300000").env("XDG_STATE_HOME", dir.join("xdg"))
+        .env("AGENT_RELAY_READINESS_TTL_MS", "300000").env("XDG_STATE_HOME", dir.join("xdg")).env("HOME", &dir)
         .env_remove("AGENT_RELAY_WORKER_TOKEN").env_remove("AGENT_RELAY_TEAM_TOKEN").env_remove("AGENT_RELAY_PARENT_TASK_ID")
         .stdout(Stdio::from(log_file.try_clone().unwrap())).stderr(Stdio::from(log_file)).spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
