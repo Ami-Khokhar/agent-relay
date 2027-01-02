@@ -400,7 +400,7 @@ class Registry(unittest.TestCase):
         self.assertEqual(len(documents), len(answers))
         for document, answer in zip(documents, answers):
             with self.subTest(document=str(document)[:200]):
-                self.assertRegex(self.refusal(document), r'T\d\d:\d\d:\d\d\+00:00 relay: Configuration error: ' + re.escape(answer))
+                self.assertRegex(self.refusal(document), r'T\d\d:\d\d:\d\d\+00:00 relay: Configuration error: \S+/agents\.json: ' + re.escape(answer))
 
     def refusal(self, document):
         with self.assertRaises(RuntimeError) as refused:
@@ -898,7 +898,11 @@ class Setup(unittest.TestCase):
         self.registry.unlink()
         named = self.root / 'named.json'
         out = self.setup_(env=self.env(AGENT_RELAY_AGENTS_FILE=str(named)))
+        self.assertIn(f'created {named}', out)
+        before = named.read_text()
+        out = self.setup_(env=self.env(AGENT_RELAY_AGENTS_FILE=str(named)))
         self.assertIn(f'registry named by the environment: {named}', out)
+        self.assertEqual(named.read_text(), before)
         self.assertFalse(self.registry.exists())
 
     def test_every_printed_registration_starts_a_server_that_answers(self):

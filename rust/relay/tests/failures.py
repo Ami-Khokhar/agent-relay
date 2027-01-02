@@ -128,6 +128,38 @@ class Failures(unittest.TestCase):
         token.chmod(0o600)
         self.assertIn('next: No action needed.', self.run_('diagnose', env=env).stdout)
 
+    def test_a_mistake_in_the_registry_names_the_file_and_the_agent(self):
+        self.registry.parent.mkdir(parents=True)
+        for text, said in (('{"agents": [],}', f'{self.registry}: trailing comma at line 1'),
+                           ('{"agents": [{"id": "pi", "command": "x", "bogus": 1}]}', f'{self.registry}: agent pi: unsupported agent field: bogus'),
+                           ('{"agents": [{"id": "pi", "command": "x", "readOnly": {}}]}', f'{self.registry}: invalid readOnly profile: pi')):
+            self.registry.write_text(text)
+            self.assertIn(said, self.refused('serve'))
+
+    def test_setup_makes_the_registry_that_a_missing_one_points_to(self):
+        named = self.home / 'mine/agents.json'
+        for env, path in ((self.env, self.registry), ({**self.env, 'AGENT_RELAY_AGENTS_FILE': str(named)}, named)):
+            with self.subTest(path=path):
+                said = self.refused('serve', env=env)
+                self.assertIn(str(path), said)
+                self.assertIn('`agent-relay setup`', said)
+                done = self.run_('setup', env=env)
+                self.assertIn(f'created {path} from the example', done.stdout)
+                self.assertTrue(json.loads(path.read_text())['agents'])
+
+    def test_a_taken_port_is_named_and_leaves_no_state_folder(self):
+        self.registry.parent.mkdir(parents=True)
+        self.registry.write_text('{"agents": []}')
+        relay = self.relay()
+        said = self.refused('serve', env={**self.env, 'AGENT_RELAY_PORT': str(relay.port)})
+        self.assertIn(f'a relay already runs at {relay.base}', said)
+        with socket.create_server(('127.0.0.1', self.port)) as other:
+            other.settimeout(0)
+            said = self.refused('serve')
+        self.assertIn(f'another program uses {self.address}. Choose another port with AGENT_RELAY_PORT', said)
+        self.assertFalse((self.home / 'state').exists())
+        self.assertFalse(self.token.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

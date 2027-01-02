@@ -29,19 +29,20 @@ fn create(path: &Path, text: &str, mode: u32) -> Result<bool, String> {
 }
 
 pub(crate) fn registry(home: &Path) -> Result<bool, String> {
-    if let Ok(path) = crate::service::registry_path() {
+    let found = crate::service::registry_path();
+    if let Some(path) = found.as_ref().ok().filter(|path| path.exists()) {
         let named = crate::client::env_first(&["AGENT_RELAY_AGENTS_FILE", "A2A_AGENTS_FILE"]);
         let how = named.map_or("present", |_| "named by the environment");
         println!("registry {how}: {}", path.display());
         return Ok(false);
     }
-    let folder = home.join(".config/agent-relay");
+    let path = found.unwrap_or_else(|_| home.join(".config/agent-relay/agents.json"));
+    let folder = path.parent().unwrap_or(home);
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&folder)
-        .map_err(|e| failed(&folder, e))?;
-    let path = folder.join("agents.json");
+        .create(folder)
+        .map_err(|e| failed(folder, e))?;
     let created = create(&path, EXAMPLE, 0o600)?;
     if created {
         println!(

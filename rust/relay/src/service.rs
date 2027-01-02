@@ -306,7 +306,8 @@ fn validate_registry(config: &Value, base: &Path) -> Result<Vec<Value>, String> 
             ]
             .contains(&k.as_str())
         }) {
-            return Err(format!("unsupported agent field: {key}"));
+            let id = obj.get("id").and_then(Value::as_str).unwrap_or("without an ID");
+            return Err(format!("agent {id}: unsupported agent field: {key}"));
         }
         let id = obj
             .get("id")
@@ -327,7 +328,7 @@ fn validate_registry(config: &Value, base: &Path) -> Result<Vec<Value>, String> 
                     "http"
                 });
         if !["command", "stdio", "http"].contains(&kind) {
-            return Err("unsupported agent type".into());
+            return Err(format!("unsupported agent type: {id}"));
         }
         let kind = kind.to_owned();
         let required = if kind == "http" { "url" } else { "command" };
@@ -369,7 +370,7 @@ fn validate_registry(config: &Value, base: &Path) -> Result<Vec<Value>, String> 
                         || p.get("sandbox") == Some(&json!(true)))
             });
             if kind == "http" || !valid {
-                return Err("invalid readOnly profile".into());
+                return Err(format!("invalid readOnly profile: {id}"));
             }
         }
         if let Some(profile) = obj.get("sessionResume") {
@@ -382,7 +383,7 @@ fn validate_registry(config: &Value, base: &Path) -> Result<Vec<Value>, String> 
                         && p.get("canSteer") == Some(&json!(true)))
             });
             if !valid {
-                return Err("invalid sessionResume profile".into());
+                return Err(format!("invalid sessionResume profile: {id}"));
             }
         }
         for (key, error) in [
@@ -412,10 +413,10 @@ fn validate_registry(config: &Value, base: &Path) -> Result<Vec<Value>, String> 
             Some(Value::String(value)) if ["push", "poll", "none"].contains(&value.as_str()) => {
                 value.clone()
             }
-            _ => return Err("invalid communication".into()),
+            _ => return Err(format!("invalid communication: {id}")),
         };
         if kind == "http" && communication != "none" {
-            return Err("http agent communication must be none".into());
+            return Err(format!("http agent communication must be none: {id}"));
         }
         obj.insert("communication".into(), json!(communication));
         if obj.get("inputSeparator").is_some_and(|v| !v.is_string()) {
@@ -2125,7 +2126,7 @@ pub(crate) fn registry_path() -> Result<PathBuf, String> {
         .filter(|path| path.exists())
         .ok_or_else(|| {
             format!(
-                "registry not found: create {} with an \"agents\" list (see config/agents.example.json), or set AGENT_RELAY_AGENTS_FILE",
+                "registry not found: create {} with `agent-relay setup`, or set AGENT_RELAY_AGENTS_FILE",
                 user.display()
             )
         })?;
@@ -2143,12 +2144,20 @@ pub(crate) fn registry_path() -> Result<PathBuf, String> {
 /// The owner's registry, checked and resolved, and the file it came from.
 pub(crate) fn load_registry() -> Result<(Vec<Value>, PathBuf), String> {
     let registry = registry_path()?;
-    let text = fs::read(&registry).map_err(|e| format!("registry: {e}"))?;
+    let agents = read_registry(&registry).map_err(|e| format!("{}: {e}", registry.display()))?;
+    Ok((agents, registry))
+}
+
+fn read_registry(registry: &Path) -> Result<Vec<Value>, String> {
+    let text = fs::read(registry).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "this registry does not exist. `agent-relay setup` creates it".into(),
+        _ => e.to_string(),
+    })?;
     let config: Value = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
     let base = registry.parent().filter(|p| !p.as_os_str().is_empty());
     let mut agents = validate_registry(&config, base.unwrap_or(Path::new(".")))?;
     crate::agents::options::order(&mut agents, &text)?;
-    Ok((agents, registry))
+    Ok(agents)
 }
 
 /// Where the signal handler writes to wake the signal thread. A handler may not lock or allocate.
@@ -2168,6 +2177,19 @@ fn create_and_resolve(state: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(state)
         .and_then(|()| fs::canonicalize(state))
         .map_err(|e| format!("cannot use the state folder {}: {e}", state.display()))
+}
+
+fn cannot_listen(address: &str, port: u16, e: std::io::Error) -> String {
+    let at = std::net::SocketAddr::new(address.parse().unwrap_or(std::net::Ipv4Addr::LOCALHOST.into()), port);
+    if e.kind() != std::io::ErrorKind::AddrInUse {
+        return format!("cannot listen at http://{at}: {e}");
+    }
+    let base = url::Url::parse(&format!("http://{at}")).ok();
+    let answer = base.and_then(|base| crate::client::health(&base, Duration::from_secs(2)));
+    match answer.is_some_and(|health| health["ok"] == true) {
+        true => format!("a relay already runs at http://{at}. Use that one. A second one needs its own AGENT_RELAY_PORT and AGENT_RELAY_STATE_DIR"),
+        false => format!("another program uses http://{at}. Choose another port with AGENT_RELAY_PORT"),
+    }
 }
 
 pub fn run() -> Result<(), String> {
@@ -2200,6 +2222,9 @@ pub fn run() -> Result<(), String> {
     crate::preferences::resolved(None, None, None)?;
     crate::agents::pressure::validate_settings()?;
     crate::tasks::engine::max_wait_setting()?;
+    // Clients take `localhost` as 127.0.0.1.
+    let address = if host == "localhost" { "127.0.0.1" } else { &host };
+    let listener = std::net::TcpListener::bind((address, port)).map_err(|e| cannot_listen(address, port, e))?;
     crate::client::create_token_file()?;
     let owner = Arc::new(crate::client::token()?);
     let started_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -2210,9 +2235,7 @@ pub fn run() -> Result<(), String> {
     let state = create_and_resolve(&crate::stores::folder()?)?;
     crate::releases::schema::check_may_change(&state)?;
     std::env::set_var("AGENT_RELAY_STATE_DIR", &state);
-    // Clients take `localhost` as 127.0.0.1.
-    let address = if host == "localhost" { "127.0.0.1" } else { &host };
-    let server = Arc::new(Server::http((address, port)).map_err(|e| e.to_string())?);
+    let server = Arc::new(Server::from_listener(listener, None).map_err(|e| e.to_string())?);
     let team_state = Arc::new(state.clone());
     let team_auth = Arc::new(std::sync::Mutex::new(crate::teams::auth::TeamAuth::default()));
     let journal = crate::tasks::journal::Journal::open(&state)?;
