@@ -171,14 +171,22 @@ fn last_line(log: &str) -> Option<String> {
     text.lines().rev().find(|line| !line.trim().is_empty()).map(|line| line.trim().chars().take(300).collect())
 }
 
+fn another_port(service: &Value, base: &url::Url) -> Option<String> {
+    let (port, asked) = (service["port"].as_u64()?, base.port_or_known_default()?);
+    (port != u64::from(asked)).then(|| format!("The relay service listens on port {port}, and this asks port {asked}: fix or remove AGENT_RELAY_URL and AGENT_RELAY_PORT."))
+}
+
+pub(crate) fn service_on_another_port(base: &url::Url) -> Option<String> {
+    another_port(&service_layer(), base)
+}
+
 fn service_that_does_not_answer(service: &Value, base: Option<&url::Url>) -> Option<String> {
     let definition = service["definition"].as_str()?;
     if let Some(problem) = service["problem"].as_str() {
         return Some(format!("The relay service {definition} cannot be used: {problem}."));
     }
-    let (port, asked) = (service["port"].as_u64()?, base?.port_or_known_default()?);
-    if port != u64::from(asked) {
-        return Some(format!("The relay service listens on port {port}, and this asks port {asked}: fix or remove AGENT_RELAY_URL and AGENT_RELAY_PORT."));
+    if let Some(step) = another_port(service, base?) {
+        return Some(step);
     }
     let log = service["log"].as_str()?;
     let last = last_line(log).map_or("Its log is empty.".into(), |line| format!("The last line of its log is: {line}"));

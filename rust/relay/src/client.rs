@@ -135,7 +135,7 @@ pub(crate) fn token() -> Result<String, String> {
     let m = f.metadata().map_err(|_| "relay token unavailable")?;
     if !m.is_file() || !private_token(m.uid(), unsafe { libc::geteuid() }, m.mode(), m.len()) {
         let cure = if m.is_file() && m.uid() == unsafe { libc::geteuid() } && m.len() <= 8192 {
-            format!("others can read it. Run `chmod 600 {}`", path.display())
+            format!("others can read it. Run `chmod 600 {}`", crate::releases::download::quote(&path.to_string_lossy()))
         } else {
             "it must be a file of yours, of at most 8 KiB".into()
         };
@@ -457,6 +457,9 @@ pub(crate) fn not_running(base: &Url) -> String {
     let address = base.origin().ascii_serialization();
     if crate::decisions::cli::in_a_worker() {
         return format!("Relay is not running at {address}. Only its owner can start it, so say this in your result.");
+    }
+    if let Some(step) = crate::diagnostics::service_on_another_port(base) {
+        return format!("Relay is not running at {address}.\n{step}");
     }
     let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let start = match crate::install::service_definition::defined_relay(&home) {

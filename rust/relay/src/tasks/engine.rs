@@ -248,7 +248,7 @@ fn max_tasks() -> u64 {
     )
     .max(1)
 }
-fn cap_policy(policy: &mut Value) {
+pub(crate) fn cap_policy(policy: &mut Value) {
     for (key, name, legacy) in [
         (
             "concurrency",

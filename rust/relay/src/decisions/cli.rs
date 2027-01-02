@@ -34,6 +34,9 @@ fn typed_by_a_person() -> bool {
 }
 
 pub(crate) fn explained(error: client::RequestError) -> String {
+    if error.transport && error.reply.is_some() {
+        return error.message;
+    }
     if error.transport {
         let address = client::base_url().map(|url| url.to_string()).unwrap_or_default();
         return format!("Relay did not answer at {address}. agent-relay diagnose says why. You can run the same command again.");
@@ -116,7 +119,7 @@ fn wait_for_answer(id: &str) -> Result<Value, String> {
                 }
                 thread::sleep(RETRY);
             }
-            Err(e) => return Err(format!("Cannot wait any longer: {}. The question stays with the owner.", explained(e))),
+            Err(e) => return Err(format!("Cannot wait any longer: {}. The question stays with the owner.", explained(e).trim_end_matches('.'))),
         }
     }
 }

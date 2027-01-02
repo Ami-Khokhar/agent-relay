@@ -190,13 +190,20 @@ fn print_effect(action: &str, change: &Value) -> Result<(), String> {
     change["action"] = json!(action);
     let compared = crate::preferences::execute("compare", &change)?;
     let (before, after) = (&compared["before"], &compared["after"]);
+    let (held, holds) = (capped(before), capped(after));
     println!("What changes:");
     for (key, old) in before.as_object().into_iter().flatten().filter(|(key, _)| *key != "configured") {
         if old != &after[key] {
-            println!("  {key}: {} -> {}", value_or_unset(old), value_or_unset(&after[key]));
+            let limit = if holds[key] == after[key] { "" } else { " (a limit of this computer allows no more)" };
+            println!("  {key}: {} -> {}{limit}", value_or_unset(&held[key]), value_or_unset(&holds[key]));
         }
     }
     Ok(())
+}
+fn capped(policy: &Value) -> Value {
+    let mut policy = policy.clone();
+    crate::tasks::engine::cap_policy(&mut policy);
+    policy
 }
 fn value_or_unset(v: &Value) -> String {
     match v {
@@ -209,7 +216,7 @@ fn print_policy(v: &Value) {
     if v["configured"] == false {
         eprintln!("Delegation preferences are not configured. These limits of Relay hold:");
     }
-    print(v);
+    print(&capped(v));
 }
 fn print(v: &Value) {
     println!("{}", serde_json::to_string_pretty(v).unwrap());

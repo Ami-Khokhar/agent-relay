@@ -22,7 +22,7 @@ fn err(status: u16, code: &str) -> (u16, Value) {
 }
 
 pub(crate) fn not_found(id: &str) -> (u16, Value) {
-    (404, json!({"error": "project_not_found", "message": format!("There is no project {id:?}. `GET /v1/projects` lists the projects with their IDs.")}))
+    (404, json!({"error": "project_not_found", "message": format!("There is no project {id:?}. `agent-relay status` shows the projects that have work, and `GET /v1/projects` lists all of them.")}))
 }
 
 pub(crate) fn now() -> Result<f64, (u16, Value)> {

@@ -36,7 +36,7 @@ fn transport(error: &(dyn std::error::Error + 'static), timeout: Duration, base:
         ),
         Some(ConnectionRefused) => (
             "relay_unreachable",
-            format!("The artifact service does not run at {base}. Relay itself is not the cause. Start the service with `agent-relay install` or `artifactd serve`."),
+            format!("The artifact service does not run at {}. Relay itself is not the cause. Start the service with `agent-relay install` or `artifactd serve`.", url::Url::parse(base).map_or("its address".into(), |url| url.origin().ascii_serialization())),
         ),
         _ => ("relay_request_failed", error.to_string()),
     };

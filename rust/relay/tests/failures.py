@@ -32,9 +32,10 @@ class Failures(unittest.TestCase):
         self.env = {**{name: value for name, value in os.environ.items() if not name.startswith(('AGENT_', 'A2A_', 'XDG_'))},
                     'HOME': str(self.home), 'AGENT_RELAY_PORT': str(self.port), 'AGENT_RELAY_STATE_DIR': str(self.home / 'state')}
 
-    def relay(self):
+    def relay(self, **env):
         relay = Relay([{'id': 'echo', 'command': PYTHON, 'args': ['-c', 'print("done")'], 'cwd': str(self.home)},
-                       {'id': 'lead', 'command': PYTHON, 'args': ['-c', CHILD], 'cwd': str(self.home), 'delegateTo': ['echo']}])
+                       {'id': 'lead', 'command': PYTHON, 'args': ['-c', CHILD], 'cwd': str(self.home), 'delegateTo': ['echo']},
+                       {'id': 'payroll', 'command': PYTHON, 'args': ['-c', ''], 'cwd': str(self.home)}], env=env)
         self.addCleanup(relay.close)
         return relay
 
@@ -56,7 +57,7 @@ class Failures(unittest.TestCase):
         relay = self.relay()
         done = relay.run_task(agentId='echo', input='x', requestId='taken')
         for args, sentence, code in (
-                (('tasks', 'submit', '--agent', 'ecko', '--input', 'x'), 'No agent has the ID "ecko". Use one of these: echo, lead.', '404: unknown_agent'),
+                (('tasks', 'submit', '--agent', 'ecko', '--input', 'x'), 'No agent has the ID "ecko". Use one of these: echo, lead, payroll.', '404: unknown_agent'),
                 (('tasks', 'submit', '--agent', 'echo', '--input', 'x', '--cwd', '/etc'), 'cwd is not inside an allowed root for agent echo', '400: cwd_not_allowed'),
                 (('tasks', 'submit', '--agent', 'echo', '--input', 'y', '--request-id', 'taken'), 'send new work with a new requestId', '409: request_id_conflict'),
                 (('tasks', 'status', 'gone'), 'Relay holds no task with the ID "gone".', '404: unknown_task'),
@@ -86,7 +87,7 @@ class Failures(unittest.TestCase):
 
     def test_every_command_says_that_relay_is_stopped_and_how_to_start_it(self):
         commands = (('tasks', 'submit', '--agent', 'echo', '--input', 'x'), ('tasks', 'status', 'x'), ('inbox', 'peek', '--as', 'owner'),
-                    ('history', 'tasks'), ('usage',), ('sessions', 'list'), ('sessions', 'create', 'x'), ('status',))
+                    ('history', 'tasks'), ('usage',), ('sessions', 'list'), ('sessions', 'create', 'x'), ('status',), ('ask', 'Which one?'))
         for token in ({}, {'AGENT_RELAY_TOKEN': TOKEN}):
             for args in commands:
                 with self.subTest(args=args, token=bool(token)):
@@ -97,9 +98,11 @@ class Failures(unittest.TestCase):
             answer = self.tool(name, AGENT_RELAY_AUTOSTART='0', AGENT_RELAY_TOKEN=TOKEN)
             self.assertEqual(answer['error'], 'relay_unreachable')
             self.assertIn(f'Relay is not running at {self.address}.', answer['message'])
-        worker = self.refused('tasks', 'status', 'x', env={**self.env, 'AGENT_RELAY_WORKER_TOKEN': 'worker', 'AGENT_RELAY_PARENT_TASK_ID': 'x'})
-        self.assertIn('Only its owner can start it', worker)
-        self.assertNotIn('serve', worker)
+        for args in (('tasks', 'status', 'x'), ('ask', 'Which one?'), ('status',)):
+            worker = self.refused(*args, env={**self.env, 'AGENT_RELAY_WORKER_TOKEN': 'worker', 'AGENT_RELAY_PARENT_TASK_ID': 'x'})
+            self.assertIn('Only its owner can start it', worker)
+            for useless in ('serve', 'diagnose'):
+                self.assertNotIn(useless, worker)
         self.assertFalse((self.home / 'state').exists())
 
     def test_a_stopped_service_is_started_by_install_and_not_by_serve(self):
@@ -123,7 +126,7 @@ class Failures(unittest.TestCase):
         said = self.run_('diagnose', env=env).stdout
         self.assertRegex(said, rf'^Relay .* runs on {relay.base}')
         self.assertIn('daemon: reachable=true healthy=true', said)
-        self.assertIn(f'next: unsafe relay token file {token}: others can read it. Run `chmod 600 {token}`', said)
+        self.assertIn(f'next: unsafe relay token file {token}: others can read it. Run `chmod 600 \'{token}\'`', said)
         self.assertNotIn(TOKEN, said)
         token.chmod(0o600)
         self.assertIn('next: No action needed.', self.run_('diagnose', env=env).stdout)
@@ -183,6 +186,13 @@ class Failures(unittest.TestCase):
         self.assertIn('concurrency: 3 -> 4', asked)
         self.assertIn('not configured', done)
         self.assertEqual(agree(), (4, 20, 2))
+
+    def test_preferences_show_the_lower_limit_of_this_computer(self):
+        relay = self.relay(AGENT_RELAY_MAX_ACTIVE='2')
+        _, shown, _ = run_on_terminal([str(BINARY), 'preferences', 'set', 'routing', '{"light":"echo"}'], relay.env, b'yes\n')
+        self.assertIn('concurrency: 2 -> 2 (a limit of this computer allows no more)', shown.decode())
+        held = relay.request('GET', '/v1/delegation/policy')[1]['policy']['concurrency']
+        self.assertEqual((json.loads(self.run_('preferences', 'show', env=relay.env).stdout)['concurrency'], held), (2, 2))
 
     def test_a_build_without_a_release_key_says_how_to_update_and_not_to_check(self):
         for args in (('release', 'updates'), ('release', 'updates', '--check')):
