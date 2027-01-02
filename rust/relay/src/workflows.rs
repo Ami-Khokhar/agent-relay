@@ -689,11 +689,11 @@ pub fn route(
         };
     }
     let Some(id) = path.strip_prefix("/v1/workflows/") else {
-        return (404, err("not_found", "Workflow not found"));
+        return (405, json!({"error":"method_not_allowed"}));
     };
     let resume = id.ends_with("/resume");
     if resume && method != "POST" {
-        return (404, err("not_found", "Workflow not found"));
+        return (405, json!({"error":"method_not_allowed"}));
     }
     let id = id.strip_suffix("/resume").unwrap_or(id);
     let id = id.strip_suffix("/wait").unwrap_or(id);
@@ -814,7 +814,7 @@ pub fn route(
         }
         return (200, view);
     }
-    (404, err("not_found", "Workflow not found"))
+    (405, json!({"error":"method_not_allowed"}))
 }
 
 pub fn kill_all(reason: &str) -> Vec<Value> {

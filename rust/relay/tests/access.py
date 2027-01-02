@@ -62,6 +62,19 @@ class Requests(AccessCase):
         self.assertEqual(relay.request('GET', '/v1/tasks')[1], {'tasks': []})
         self.assertFalse(self.marker.exists())
 
+    def test_a_known_route_with_the_wrong_method_is_told_apart_from_an_unknown_one(self):
+        relay = self.start()
+        task = relay.submit(agentId='probe', input=str(self.marker))[1]['id']
+        run = relay.request('POST', '/v1/workflows', {'steps': [{'id': 'a', 'agentId': 'probe', 'input': str(self.marker)}]})[1]['id']
+        for method, path in (('POST', '/healthz'), ('PUT', '/v1/tasks'), ('POST', f'/v1/tasks/{task}'), ('GET', f'/v1/tasks/{task}/cancel'),
+                             ('DELETE', '/v1/agents'), ('POST', '/v1/status'), ('POST', '/v1/delegation/policy'),
+                             ('POST', '/v1/delegation/usage'), ('DELETE', '/v1/workflows'), ('PUT', f'/v1/workflows/{run}'),
+                             ('GET', f'/v1/workflows/{run}/resume')):
+            with self.subTest(route=f'{method} {path}'):
+                self.assertEqual(relay.request(method, path), (405, {'error': 'method_not_allowed'}))
+        for path in ('/nothing', '/v1/nothing', '/v1/agentsx'):
+            self.assertEqual(relay.request('PUT', path), (404, {'error': 'not_found'}))
+
     def test_the_body_of_a_refused_request_is_never_read_as_the_next_request(self):
         relay = self.start(AGENT_RELAY_MAX_BODY_BYTES=40)
         host = f'Host: 127.0.0.1:{relay.port}\r\n'

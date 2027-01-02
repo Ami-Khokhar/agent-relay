@@ -2446,6 +2446,11 @@ impl Engine {
                 return (200, if include_output { v } else { strip_output(v) });
             }
         }
+        if path.starts_with("/v1/tasks/")
+            || ["/v1/tasks", "/v1/agents", "/v1/status", "/v1/delegation/policy", "/v1/delegation/usage"].contains(&path)
+        {
+            return (405, json!({"error":"method_not_allowed"}));
+        }
         (404, json!({"error":"not_found"}))
     }
 }

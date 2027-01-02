@@ -2418,6 +2418,8 @@ pub fn run() -> Result<(), String> {
                             200,
                             json!({"ok":true,"revision":crate::revision::report(),"schema":crate::release_schema::CURRENT_DATA_SCHEMA,"limits":engine.limits(max, max_role_prompt())}),
                         )
+                    } else if path == "/healthz" {
+                        (405, json!({"error":"method_not_allowed"}))
                     } else if !path.starts_with("/v1/") {
                         (404, json!({"error":"not_found"}))
                     } else if path.starts_with("/v1/peer/") {
