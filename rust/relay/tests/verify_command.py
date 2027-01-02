@@ -58,6 +58,19 @@ class Checks(unittest.TestCase):
         self.assertEqual(done.returncode, 1)
         self.assertIn('cargo is not installed', done.stdout)
 
+    def test_the_checks_see_no_settings_of_a_relay_and_no_link_in_their_temporary_folder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            real, link = Path(folder).resolve() / 'real', Path(folder) / 'link'
+            real.mkdir()
+            link.symlink_to(real)
+            node = Path(folder) / 'node'
+            node.write_text('#!/bin/sh\necho "seen $TMPDIR ${AGENT_RELAY_URL-none} ${A2A_RELAY_TOKEN-none}"\n')
+            node.chmod(0o755)
+            env = {**os.environ, 'PATH': f'{folder}:/usr/bin:/bin', 'TMPDIR': str(link), 'AGENT_RELAY_URL': 'http://x',
+                   'A2A_RELAY_TOKEN': 'x'}
+            done = subprocess.run([sys.executable, str(VERIFY), 'fast'], env=env, capture_output=True, text=True, timeout=60)
+            self.assertIn(f'seen {real} none none\n', done.stdout)
+
     def test_an_unknown_check_is_refused_and_names_the_way_to_one_test(self):
         for args in (('typo',), ('src/teams.py',), ('fast', '--changed', 'rust/src/main.rs'), ('--changed',)):
             with self.subTest(args=args):

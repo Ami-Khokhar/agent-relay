@@ -43,6 +43,10 @@ processes. Use `--jobs 2` on a small computer, and `--binary PATH` to test anoth
 program. Commit before you run the tests of updates, drains and the installer: a
 program built from changes that are not committed names no commit, and they fail.
 
+On a Mac the usual temporary folder is behind a link, which the relay refuses for its
+data. `verify.py` follows the link. For a Cargo command of your own, first run
+`export TMPDIR="$(cd "${TMPDIR:-/tmp}" && pwd -P)"`.
+
 The sandbox tests need a Mac with `sandbox-exec`, and Linux skips them.
 `real_install.py` installs real services. It runs only in the CI job `install`.
 

@@ -1,13 +1,14 @@
-"""Run every check of this repository, or only the ones you name."""
 import argparse
 import ast
 import importlib.util
+import os
 from pathlib import Path
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -103,8 +104,12 @@ def missing_tool(command):
     return None if shutil.which(command[0]) else command[0]
 
 
+def clean_environment():
+    own = {name: value for name, value in os.environ.items() if not name.startswith(("AGENT_RELAY_", "A2A_"))}
+    return {**own, "TMPDIR": os.path.realpath(tempfile.gettempdir())}
+
+
 def run(check):
-    """Run one check and return what failed and what could not run."""
     if check == "fast":
         errors = check_python_syntax(ROOT) + check_docs(ROOT)
         if errors:
@@ -118,13 +123,12 @@ def run(check):
             skipped.append(f"{shown}: {tool} is not installed")
             continue
         print(f"$ {shown}", flush=True)
-        if tool or subprocess.run(command, cwd=ROOT).returncode:
+        if tool or subprocess.run(command, cwd=ROOT, env=clean_environment()).returncode:
             return [shown + (f": {tool} is not installed" if tool else "")], skipped
     return [], skipped
 
 
 def checks_for(path):
-    """Name the checks that a repository-relative path needs beside fast."""
     def under(*places):
         return any(path == place or path.startswith(place + "/") for place in places)
     checks = []
@@ -139,7 +143,7 @@ def checks_for(path):
 
 def main():
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Run every check of this repository, or only the ones you name.", formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="\n".join(f"  {name:10} {text}" for name, text in CHECKS.items()))
     parser.add_argument("checks", nargs="*", metavar="CHECK", help="one or more of: " + ", ".join(CHECKS))
     parser.add_argument("--changed", nargs="+", metavar="PATH", help="only name the checks that these paths need")
