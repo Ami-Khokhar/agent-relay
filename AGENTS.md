@@ -22,8 +22,8 @@ substitute for a type, test, or lint.
 | Teams, worktrees, wake, board | `rust/relay/src/teams.rs`, `rust/relay/src/team_*.rs`, `rust/relay/src/web/board/` | `src/teams.py`, `src/team_*.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay team_` and `python3 scripts/verify.py teams` |
 | Decisions and status | `rust/relay/src/decisions.rs`, `rust/relay/src/decision_cli.rs`, `rust/relay/src/status.rs` | — | `python3 rust/relay/tests/decisions.py` and `python3 rust/relay/tests/status.py` |
 | Inbox and delivery | `rust/relay/src/delivery.rs` | `src/delivery.py`, `src/inbox_cli.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay delivery::` and `python3 scripts/verify.py delivery` |
-| Artifacts | `artifactd` in `rust/src/`, and relay tools in `rust/relay/src/artifact_tools.rs` | `src/artifact_*.py` | `cargo test --locked --manifest-path rust/Cargo.toml`, `python3 scripts/verify.py artifacts` and `node --test test/*.test.cjs` |
-| Console | `rust/relay/src/console_server.rs`, `rust/relay/src/console_data.rs`, `rust/relay/src/web/console/` | `src/owner_console.py` | `python3 rust/relay/tests/console.py`, `python3 scripts/verify.py doorway` and `node --test test/*.test.cjs` |
+| Artifacts | `artifactd` in `rust/src/`, and relay tools in `rust/relay/src/artifact_tools.rs` | `src/artifact_*.py` | `cargo test --locked --manifest-path rust/Cargo.toml`, `python3 scripts/verify.py artifacts` and `node --test rust/tests/*.test.cjs rust/relay/tests/*.test.cjs` |
+| Console | `rust/relay/src/console_server.rs`, `rust/relay/src/console_data.rs`, `rust/relay/src/web/console/` | `src/owner_console.py` | `python3 rust/relay/tests/console.py`, `python3 scripts/verify.py doorway` and `node --test rust/tests/*.test.cjs rust/relay/tests/*.test.cjs` |
 | Doorway | `rust/relay/src/doorway_server.rs`, `rust/relay/src/doorway_dispatch.rs` | `src/cloud_doorway.py`, `src/doorway_poll.py` | `python3 rust/relay/tests/doorway_mcp.py` and `python3 scripts/verify.py doorway` |
 | Install and uninstall | `rust/relay/src/install.rs`; service text in `service_definition.rs`, launchd and systemd in `service_manager.rs` | — | `python3 rust/relay/tests/service_install.py` and `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay service_`; the `install` job runs `rust/relay/tests/real_install.py` on a throwaway Linux and macOS machine |
 | Updater | `rust/relay/src/release_*.rs` | `src/safe_update.py`, `src/update_*.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay release_activation::` and `python3 scripts/verify.py updates` |
@@ -52,7 +52,7 @@ Cutover state lives in [decisions](docs/decisions.md) (`D079`, `D080`,
    nearest test. Native CLI commands start in
    [the Rust entry point](rust/relay/src/main.rs), and native MCP requests go to
    [the Rust MCP server](rust/relay/src/mcp.rs). For Python changes, follow
-   [source guidance](src/AGENTS.md). Follow [test guidance](test/AGENTS.md)
+   [source guidance](src/AGENTS.md). Follow [test guidance](rust/relay/tests/AGENTS.md)
    when writing tests.
 2. From the repo root run `python3 scripts/verify.py fast`. Reproduce a single
    case with a file and a name, for example

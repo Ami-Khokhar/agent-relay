@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 const {test} = require("node:test");
-const script = new vm.Script(fs.readFileSync(require.resolve("../rust/src/web/overlay.js"), "utf8"));
+const script = new vm.Script(fs.readFileSync(require.resolve("../src/web/overlay.js"), "utf8"));
 const origin = "https://review.example";
 
 function frame(parent, nested = true) {

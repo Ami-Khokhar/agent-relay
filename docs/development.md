@@ -119,17 +119,17 @@ reviewer can judge the evidence.
 | Group | Implementation | Useful tests |
 |---|---|---|
 | core | `src/server.py`, `cli.py`, `pressure.py`, `relay_status.py`, `named_sessions.py` | `test_relay`, `test_queued_reload`, `test_readonly`, `test_worker_lineage`, `test_relay_status`, `test_security`, `test_preference_admission`, `test_named_sessions` |
-| mcp | `src/mcp_server.py`, `mcp_skills.py`, `feedback.py` | `test_mcp`, `test_mcp_skills`, `test_e2e`, `test_preferences_mcp`, `test_skill` |
+| mcp | `src/mcp_server.py`, `mcp_skills.py`, `feedback.py` | `test_mcp`, `test_mcp_skills`, `test_e2e`, `test_preferences_mcp` |
 | preferences | `src/delegation_preferences.py`, `preferences_cli.py` | `test_delegation_preferences`, `test_preference_admission`, `test_preferences_cli`, `test_preferences_mcp` |
 | doorway | `src/cloud_doorway.py`, `doorway_poll.py`, `owner_console.py` | `test_cloud_doorway`, `test_doorway_poll`, `test_owner_console` |
-| console | `rust/relay/src/web/console/console.js`, `src/owner_console.py` | `test_owner_console`, `node --test test/*.test.cjs` |
+| console | `rust/relay/src/web/console/console.js`, `src/owner_console.py` | `test_owner_console`, `node --test rust/tests/*.test.cjs rust/relay/tests/*.test.cjs` |
 | teams | `src/teams.py`, `team_execution.py`, `team_worktrees.py`, `team_wake.py`, `team_history.py` | `test_teams`, `test_team_api`, `test_team_execution_api`, `test_team_worktrees`, `test_team_wake`, `test_team_mcp` |
 | delivery | `src/delivery.py`, `inbox_cli.py`, `mcp_server.py` | `test_delivery_api`, `test_inbox_clients`, `test_artifact_delivery`, `test_team_delivery` |
 | workflows | `src/workflows.py` | `test_workflows` |
 | history | `src/execution_history.py`, `conversation_history.py`, `history_cli.py` | `test_execution_history`, `test_conversation_history`, `test_history_api`, `test_history_clients` |
 | updates | `src/safe_update.py`, `update_staging.py`, `update_transaction.py`, `release_identity.py`, `release_discovery.py` | `test_update_staging`, `test_update_transaction`, `test_update_activation`, `test_safe_update`, `test_release_discovery` |
 | artifacts | `src/artifact_server.py`, `artifact_store.py`, `artifact_cli.py` | `test_artifacts`, `test_artifact_core`, `test_artifact_cli`, `test_artifact_web` |
-| artifactd | `rust/` | `cargo test --locked --manifest-path rust/Cargo.toml`, `node --test test/*.test.cjs` for the pages in `rust/src/web/` |
+| artifactd | `rust/` | `cargo test --locked --manifest-path rust/Cargo.toml`, `node --test rust/tests/*.test.cjs rust/relay/tests/*.test.cjs` for the pages in `rust/src/web/` |
 | native relay | `rust/relay/` | `cargo test --locked --manifest-path rust/relay/Cargo.toml`, `python3 scripts/verify.py native`, `python3 scripts/ci_tests.py` |
 
 The map names starting points. When a change spans a contract, test both sides.
@@ -149,7 +149,7 @@ python3 scripts/python_suite.py
 `python3 scripts/python_suite.py` is the parallel suite of the Python service.
 Both use four processes by default. Use `--jobs 2` on constrained machines.
 `python3 -m unittest discover -s test -p 'test_*.py'` is the serial equivalent.
-Run `node --test test/*.test.cjs` with Node 20+ for the console and review pages.
+Run `node --test rust/tests/*.test.cjs rust/relay/tests/*.test.cjs` with Node 20+ for the console and review pages.
 On Python 3.12+ append to the serial command `--durations 15`
 to investigate slow cases. Report failures and skips separately. The sandbox
 cases in `test_readonly` and `test_queued_reload` require a Mac with sandbox-exec.

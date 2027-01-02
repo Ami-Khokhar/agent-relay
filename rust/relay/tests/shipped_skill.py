@@ -1,13 +1,10 @@
-"""Skill frontmatter checks: the description must survive YAML parsing."""
-from __future__ import annotations
-
-import os
 import unittest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SKILL = os.path.join(ROOT, "skills", "agent-relay", "SKILL.md")
-USE_CASES = os.path.join(ROOT, "skills", "agent-relay", "references", "use-cases.md")
-ADAPTERS = os.path.join(ROOT, "skills", "agent-relay", "references", "adapters.md")
+from helper import ROOT
+
+SKILL = ROOT / "skills/agent-relay/SKILL.md"
+USE_CASES = ROOT / "skills/agent-relay/references/use-cases.md"
+ADAPTERS = ROOT / "skills/agent-relay/references/adapters.md"
 
 
 def _frontmatter_lines():

@@ -149,7 +149,7 @@ class ChangedPathTests(unittest.TestCase):
             with self.subTest(path=path):
                 commands, errors = self.suggestions(path)
                 self.assertEqual(commands, ["python3 scripts/verify.py fast", *crate,
-                                            "node --test test/*.test.cjs"])
+                                            "node --test rust/tests/*.test.cjs rust/relay/tests/*.test.cjs"])
                 self.assertEqual(errors, "")
 
     def test_mixed_paths_combine_and_deduplicate_checks(self):

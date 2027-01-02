@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 const {test} = require("node:test");
-const page = fs.readFileSync(require.resolve("../rust/src/web/view.html"), "utf8");
+const page = fs.readFileSync(require.resolve("../src/web/view.html"), "utf8");
 const script = new vm.Script(page.match(/<script>([\s\S]*)<\/script>/)[1]);
 const content = "http://content.example";
 const settled = () => new Promise(resolve => setImmediate(resolve));

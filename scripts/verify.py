@@ -18,7 +18,7 @@ GROUPS = {
     "core": ("server named_sessions cli pressure relay_status", "relay adapters cli_bin delegation options pressure queued_reload "
              "security readonly roles task_render retention lifecycle http_wait discovery named_sessions preference_admission "
              "worker_lineage relay_status"),
-    "mcp": ("mcp_server mcp_skills feedback", "mcp mcp_skills team_mcp e2e feedback skill preferences_mcp"),
+    "mcp": ("mcp_server mcp_skills feedback", "mcp mcp_skills team_mcp e2e feedback preferences_mcp"),
     "preferences": ("delegation_preferences preferences_cli",
                     "delegation_preferences preference_admission preferences_cli preferences_mcp preference_compat_719h"),
     "teams": ("team*", "team*"),
@@ -221,7 +221,7 @@ def changed_checks(raw):
         "python3 scripts/verify.py native",
     ]
     artifact = ["cargo test --locked --manifest-path rust/Cargo.toml"]
-    pages = ["node --test test/*.test.cjs"]
+    pages = ["node --test rust/tests/*.test.cjs rust/relay/tests/*.test.cjs"]
     if under("rust/relay/src/web"):
         return relay + pages
     if under("rust/relay", "skills/agent-relay") or path in ("config/agents.example.json", "pyproject.toml"):
