@@ -1,3 +1,6 @@
+import hashlib
+import json
+import plistlib
 import shlex
 import sys
 
@@ -29,6 +32,7 @@ Restart=on-failure
 WantedBy=default.target
 '''
 TOKENS = 'AGENT_RELAY_TOKEN A2A_RELAY_TOKEN A2A_RELAY_TOKEN_FILE'
+WORKER_VARIABLES = 'AGENT_RELAY_WORKER_TOKEN AGENT_RELAY_TEAM_TOKEN AGENT_RELAY_PARENT_TASK_ID'
 PYTHON_PLIST = '''<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -65,6 +69,19 @@ ExecStart={python} {script}
 Restart=on-failure
 RestartSec=2
 
+[Install]
+WantedBy=default.target
+'''
+SWITCHED_MARKER = 'switched from the Python service by the agent-relay native installer v1'
+SWITCHED_UNIT = '''# {marker}
+[Unit]
+Description=Agent Relay native service (switched)
+[Service]
+WorkingDirectory={checkout}
+ExecStart="{program}" serve
+{environment}
+UnsetEnvironment={unset}
+Restart=on-failure
 [Install]
 WantedBy=default.target
 '''
@@ -151,7 +168,7 @@ def write_native(home, program, port, token, agents, mac=sys.platform == 'darwin
     text = NATIVE_UNIT.format(
         description='Agent Relay native service', program=program,
         environment='\n'.join(f'Environment="{name}={value}"' for name, value in values.items()),
-        unset=f'{TOKENS} AGENT_RELAY_WORKER_TOKEN AGENT_RELAY_TEAM_TOKEN AGENT_RELAY_PARENT_TASK_ID')
+        unset=f'{TOKENS} {WORKER_VARIABLES}')
     return write_definition(home, 'agent-relay-native.service', text, mac)
 
 
@@ -200,3 +217,32 @@ def write_python(home, port, artifacts_port=None, mac=sys.platform == 'darwin'):
                        f'exec env AGENT_RELAY_PORT={port} {shlex.quote(sys.executable)} {shlex.quote(str(source / "cli.py"))} "$@"\n')
     command.chmod(0o755)
     return names
+
+
+def write_switched(home, program, port, mac=sys.platform == 'darwin'):
+    checkout, state, config = home.parent / 'checkout', home / '.local/state/agent-relay', home / '.config/agent-relay'
+    search, registry = SERVICE_PATH.format(home=home), str(config / 'agents.json')
+    values = {'AGENT_RELAY_HOST': '127.0.0.1', 'AGENT_RELAY_PORT': str(port), 'AGENT_RELAY_STATE_DIR': str(state),
+              'XDG_STATE_HOME': str(home / '.local/state'), 'AGENT_RELAY_AGENTS_FILE': registry,
+              'AGENT_RELAY_TOKEN_FILE': str(config / 'token'), 'PATH': search}
+    name = 'com.agent-relay.native.switched' if mac else 'agent-relay-native-switched.service'
+    if mac:
+        text = plistlib.dumps({'Label': name, 'ProgramArguments': [str(program), 'serve'],
+                               'WorkingDirectory': str(checkout), 'EnvironmentVariables': values, 'RunAtLoad': True,
+                               'KeepAlive': {'SuccessfulExit': False}}).decode()
+        text = text.replace('?>\n', f'?>\n<!-- {SWITCHED_MARKER} -->\n', 1)
+    else:
+        text = SWITCHED_UNIT.format(
+            marker=SWITCHED_MARKER, checkout=checkout, program=program, unset=f'{TOKENS} {WORKER_VARIABLES}',
+            environment='\n'.join(f'Environment="{key}={value}"' for key, value in values.items()))
+    state.chmod(0o700)
+    (record := home / '.local/state/agent-relay-switch').mkdir(mode=0o700)
+    (record / 'record.json').touch(mode=0o600)
+    (record / 'record.json').write_text(json.dumps({
+        'port': port, 'timer_was_on': True, 'timer_disabled': True, 'cli': None, 'done': True,
+        'native': {'binary': str(program), 'checkout': str(checkout), 'search': search, 'registry': registry,
+                   'sha256': hashlib.sha256(text.encode()).hexdigest()}}))
+    command = ' '.join(f'{key}={shlex.quote(value)}' for key, value in values.items())
+    (home / '.local/bin/agent-relay').write_text(
+        f'#!/bin/sh\n# switched by agent-relay native installer\nexec env {command} {shlex.quote(str(program))} "$@"\n')
+    return write_definition(home, name, text, mac)

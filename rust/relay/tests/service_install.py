@@ -13,7 +13,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-from earlier_installers import write_native, write_native_artifacts, write_python
+from earlier_installers import write_native, write_native_artifacts, write_python, write_switched
 from fake_services import Services, in_terminal, starts
 from helper import BINARY, ROOT, artifactd_binary, free_port
 from native_update import make_package, probe_revision, write_private
@@ -386,17 +386,11 @@ class Installer(unittest.TestCase):
         self.register()
         package = self.root / 'dist'
         make_package(package, (self.builds / 'this/agent-relay').read_bytes())
-        shutil.copy2(ROOT / 'scripts/install-native-service.sh', package)
-        registry = self.config / 'agents.json'
-        write_private(registry, registry.read_text().replace(self.agent.name, str(self.agent)))
-        for name in write_python(self.home, self.port, self.artifacts_port):
-            self.services.start(name)
-        self.wait(lambda: 'schema' not in self.request('/healthz'))
-        task = self.submit('before the switch')
-        done = subprocess.run([str(package / 'install-native-service.sh'), 'switch'], env=self.env,
-                              capture_output=True, text=True, timeout=90)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn(SWITCHED, self.services.running)
+        write_python(self.home, self.port, self.artifacts_port)
+        self.services.start(PYTHON_ARTIFACTS)
+        self.services.start(write_switched(self.home, package / 'agent-relay', self.port))
+        self.wait(self.running)
+        task = self.submit('before')
         return package, task
 
     def test_a_relay_that_was_switched_from_python_is_taken_over(self):
