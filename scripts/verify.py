@@ -11,7 +11,7 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-PYTHON_FOLDERS = ("scripts", "examples", "src", "test", "rust/relay/tests")
+PYTHON_FOLDERS = ("scripts", "examples", "src", "rust/relay/tests")
 PAGE_TESTS = ("rust/tests", "rust/relay/tests")
 CHECKS = {
     "fast": "documents, Python code and the scripts of the pages, in seconds",
@@ -21,7 +21,7 @@ CHECKS = {
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 TICK_RE = re.compile(r"`([^`]+)`")
 PATH_TOKEN_RE = re.compile(
-    r"(?:(?:src|docs|scripts|test|rust|skills|\.agents)/[\w./+*-]+|[\w.-]+\.(?:py|rs|md|cjs|js|sh|toml|json|tla|css|html))"
+    r"(?:(?:src|docs|scripts|rust|skills|\.agents)/[\w./+*-]+|[\w.-]+\.(?:py|rs|md|cjs|js|sh|toml|json|tla|css|html))"
 )
 FUNCTIONS_RE = re.compile(r"^\s*[-|] `([\w/]+\.rs)`\s*[:|](.*)$", re.M)
 SKIP_LINK_PREFIXES = ("http://", "https://", "mailto:")
