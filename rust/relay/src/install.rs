@@ -1,9 +1,12 @@
 use crate::{
     file_lock::FileLock,
     release_consent::{prepare_state, prompt},
-    release_identity::binding::{package_hashes, PACKAGE_FILES},
-    release_package_files::{self as files, ARTIFACTD, BIN, RETIRED_INSTALLER},
+    release_identity::binding::{package_hashes, Target, CHECKOUT, PACKAGE_FILES, PREVIOUS},
+    release_package_files::{self as files, copy, copy_package, put, ARTIFACTD, BIN, RETIRED_INSTALLER},
     release_package_operations::{self as update, Endpoint},
+    release_previous::{KeptVersion, Version},
+    release_schema::{check_reads, last_start, CURRENT_DATA_SCHEMA},
+    release_snapshot::{self as snapshot, Data},
     service_definition::{self as services, exists, Artifacts, Config, Service, MARKER},
     service_manager::{manager, real_file, real_folder, Job, Manager, Order},
 };
@@ -27,6 +30,9 @@ const EARLIER_COMMANDS: [&str; 2] = [
     "# switched by agent-relay native installer",
 ];
 const ANSWER_LIMIT: Duration = Duration::from_secs(5);
+const START_LIMIT: Duration = Duration::from_secs(10);
+const KEEPS_ALL: &str = "Tasks, teams, agents, token and port stay as they are.";
+const STARTING: &str = "starting";
 const UNFINISHED: &str = "The update is not finished: run this command again. Until then the relay may start no new work.";
 
 fn say(text: impl Display) {
@@ -57,9 +63,35 @@ fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
 
+fn commit(revision: &Value) -> Option<&str> {
+    revision["commit"].as_str()
+}
+
+fn describe(revision: &Value) -> String {
+    let commit = commit(revision).map_or("an unnamed commit".into(), |c| format!("commit {}", short(c)));
+    revision["version"].as_str().map_or(commit.clone(), |version| format!("version {version}, {commit}"))
+}
+
+fn moment(seconds: i64) -> String {
+    chrono::DateTime::from_timestamp(seconds, 0)
+        .map_or("an unknown time".into(), |time| time.with_timezone(&chrono::Local).format("%-d %b %Y %H:%M").to_string())
+}
+
+fn age(since: i64) -> String {
+    let minutes = (chrono::Utc::now().timestamp() - since).max(0) / 60;
+    let (count, unit) = match minutes {
+        0..=119 => (minutes, "minute"),
+        120..=2879 => (minutes / 60, "hour"),
+        _ => (minutes / 1440, "day"),
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
 struct Build {
     package: PathBuf,
-    commit: &'static str,
+    revision: Value,
+    data_schema: u32,
+    source: &'static str,
 }
 
 impl Build {
@@ -74,35 +106,36 @@ impl Build {
                 package.display()
             ));
         }
-        let commit = crate::revision::commit()
-            .ok_or("this build names no commit, because its source had changes that are not committed; commit them and run scripts/install-service.sh again")?;
-        Ok(Self { package, commit })
-    }
-    fn revision(&self) -> Value {
-        crate::revision::report()
-    }
-}
-
-struct Running {
-    commit: Option<String>,
-    version: Option<String>,
-}
-
-impl Running {
-    fn ask(relay: &Config) -> Result<Option<Self>, String> {
-        match Endpoint::of(relay)?.send("GET", "/v1/agents", None, ANSWER_LIMIT) {
-            Ok(answer) => {
-                let text = |key: &str| answer["revision"][key].as_str().map(str::to_owned);
-                Ok(Some(Self { commit: text("commit"), version: text("version") }))
-            }
-            Err(e) if e.transport => Ok(None),
-            Err(e) => Err(format!("port {} does not accept the relay's token: {}", relay.port, e.message)),
+        if crate::revision::commit().is_none() {
+            return Err("this build names no commit, because its source had changes that are not committed; commit them and run scripts/install-service.sh again".into());
         }
+        Ok(Self { package, revision: crate::revision::report(), data_schema: CURRENT_DATA_SCHEMA, source: CHECKOUT })
     }
-    fn describe(&self) -> String {
-        let commit = self.commit.as_deref().map_or("an unnamed commit".into(), |c| format!("commit {}", short(c)));
-        self.version.as_ref().map_or(commit.clone(), |version| format!("version {version}, {commit}"))
+    fn commit(&self) -> &str {
+        commit(&self.revision).unwrap_or_default()
     }
+    fn artifacts(&self) -> impl Fn(Option<&str>) -> bool {
+        crate::release_artifact_service::runs(self.commit(), Some(self.source))
+    }
+    fn target(&self) -> Target<'_> {
+        Target { source: self.source, commit: self.commit(), data_schema: self.data_schema }
+    }
+}
+
+fn ask(relay: &Config) -> Result<Option<Value>, String> {
+    match Endpoint::of(relay)?.send("GET", "/v1/agents", None, ANSWER_LIMIT) {
+        Ok(answer) => Ok(Some(answer["revision"].clone())),
+        Err(e) if e.transport => Ok(None),
+        Err(e) => Err(format!("port {} does not accept the relay's token: {}", relay.port, e.message)),
+    }
+}
+
+fn shared(relay: &Config) -> PathBuf {
+    real_folder(&relay.xdg.join("agent-relay"))
+}
+
+fn kept(relay: &Config) -> Result<Option<Version>, String> {
+    Ok(KeptVersion::previous(&shared(relay)).version()?.filter(|version| commit(&version.revision).is_some()))
 }
 
 struct Machine {
@@ -122,6 +155,14 @@ pub(crate) fn install(wait: Duration) -> Result<(), String> {
         Some(relay) => machine.update(&build, relay),
         None => machine.install_new(&build),
     }
+}
+
+pub(crate) fn rollback(wait: Duration) -> Result<(), String> {
+    let mut machine = Machine::this(wait)?;
+    if machine.finish_interrupted()? {
+        return machine.say_what_runs();
+    }
+    machine.rollback()
 }
 
 pub(crate) fn uninstall() -> Result<(), String> {
@@ -155,16 +196,60 @@ impl Machine {
         services::installed_relay(&self.home, self.kind)
     }
 
-    fn finish_interrupted(&mut self) -> Result<(), String> {
+    fn finish_interrupted(&mut self) -> Result<bool, String> {
         if !update::is_interrupted(&self.home) {
-            return Ok(());
+            return self.undo_interrupted_start();
         }
         say("An earlier update was interrupted. It is finished or undone first.");
         confirm()?;
         let recovered = uninterrupted(|| update::recover_interrupted(&self.home, self.kind, self.wait))
             .map_err(|e| format!("{e}. {UNFINISHED}"))?;
         say(format!("Earlier update: {}.", recovered["phase"].as_str().unwrap_or("cleared").replace('_', " ")));
+        Ok(true)
+    }
+
+    fn say_what_runs(&mut self) -> Result<(), String> {
+        let relay = self.installed()?.ok_or("no relay service is installed")?;
+        let running = ask(&relay)?.ok_or_else(|| format!("the relay does not answer on port {}. Log: {}", relay.port, relay.log().display()))?;
+        say(format!("Running now: {} on port {}", describe(&running), relay.port));
+        say("Nothing else was changed. To go back from here, run this command again.");
         Ok(())
+    }
+
+    fn undo_interrupted_start(&mut self) -> Result<bool, String> {
+        let Some(relay) = services::installed_relay(&self.home, self.kind)? else { return Ok(false) };
+        let shared = shared(&relay);
+        let before = KeptVersion::of(&shared, STARTING);
+        let Some(version) = before.version()? else { return before.remove().map(|()| false) };
+        let running = ask(&relay)?;
+        if relay.binary.exists() && !is_same_program(&relay.binary, &before.package().join(BIN)) {
+            match running {
+                Some(revision) => {
+                    let data_schema = last_start(&relay.state)?.data_schema;
+                    self.complete(&Build { package: self.package(), revision, data_schema, source: CHECKOUT }, &relay, &relay)?
+                }
+                None => before.become_previous()?,
+            }
+            return Ok(true);
+        }
+        say(format!("An earlier replacement was cut off on {}. It is undone first: {} comes back.", moment(version.replaced_at), describe(&version.revision)));
+        if before.has_data() {
+            say("Its data comes back too. Anything recorded since then is lost.");
+        }
+        confirm()?;
+        wait_for_work(&relay, running)?;
+        uninterrupted(|| {
+            relay.definition().job.order(Order::Stop, &mut self.manager)?;
+            if before.has_data() {
+                let _stopped = update::hold_stopped(&relay)?;
+                before.restore_data(&Data { state: &relay.state, shared: &shared, agents: &relay.agents })?;
+            }
+            copy_package(&before.package(), &self.package())?;
+            before.remove()?;
+            relay.definition().job.order(Order::Start, &mut self.manager)
+        })?;
+        let _ = wait_for_answer(&relay, START_LIMIT);
+        Ok(true)
     }
 
     fn keep(&mut self, relay: &Config, path: &Path) -> Result<(), String> {
@@ -201,6 +286,7 @@ impl Machine {
         let agents = crate::service::registry_path()?;
         let real = |path: &Path| fs::canonicalize(path).map_err(|e| format!("cannot read {}: {e}", path.display()));
         let (state, xdg) = self.used_state();
+        check_reads(&state, build.data_schema)?;
         prepare_state(&state)?;
         let relay = Config::new(&self.home, self.kind, port, self.package().join(BIN), state, xdg, real(&token)?, real(&agents)?, &self.search_path(None))?;
         self.start(build, None, &relay)?;
@@ -220,42 +306,87 @@ impl Machine {
     }
 
     fn update(&mut self, build: &Build, relay: Config) -> Result<(), String> {
+        check_reads(&relay.state, build.data_schema)?;
         let wanted = Config::new(
             &self.home, self.kind, relay.port, self.package().join(BIN), real_folder(&relay.state), real_folder(&relay.xdg),
             relay.token_file.clone(), relay.agents.clone(), &self.search_path(relay.search.as_deref()),
         )?;
-        let running = Running::ask(&relay)?;
+        let running = ask(&relay)?;
         let replaces = relay.text != wanted.text
-            || running.as_ref().is_none_or(|running| running.commit.as_deref() != Some(build.commit));
+            || running.as_ref().is_none_or(|running| commit(running) != Some(build.commit()));
         let extras = self.extras(build, &relay, &wanted)?;
         if !replaces && extras.is_empty() {
-            say(format!("Agent Relay already runs from commit {} on port {}. Nothing was changed.", short(build.commit), relay.port));
+            say(format!("Agent Relay already runs from commit {} on port {}. Nothing was changed.", short(build.commit()), relay.port));
             return Ok(());
         }
         say(match &running {
-            Some(running) => format!("Running now: {} on port {}", running.describe(), relay.port),
+            Some(running) => format!("Running now: {} on port {}", describe(running), relay.port),
             None => format!("Installed on port {}, but it does not run now", relay.port),
         });
-        say(format!("This build:  version {}, commit {}", build.revision()["version"].as_str().unwrap_or("unknown"), short(build.commit)));
+        say(format!("This build:  {}", describe(&build.revision)));
         for extra in &extras {
             say(format!("Also: {extra}"));
         }
         if running.is_some() && replaces {
             say("Running tasks finish first. A program that does not start is replaced by the one that runs now.");
         }
-        say("Tasks, teams, agents, token and port stay as they are.");
-        confirm()?;
-        if !replaces {
-            return self.complete(build, &relay, &wanted);
+        say(KEEPS_ALL);
+        if last_start(&relay.state)?.data_schema != build.data_schema {
+            say("The stored data changes its shape. `agent-relay rollback` can bring back a copy from before.");
         }
-        match running {
-            Some(Running { commit: Some(_), .. }) if !relay.runs_behind_a_link() => self.replace_running(build, &relay, &wanted)?,
-            running => {
-                wait_for_work(&relay, running)?;
-                self.start(build, Some(&relay), &wanted)?;
-            }
+        confirm()?;
+        if replaces {
+            self.replace(build, running, &relay, &wanted)?;
         }
         self.complete(build, &relay, &wanted)
+    }
+
+    fn rollback(&mut self) -> Result<(), String> {
+        let relay = self.installed()?.ok_or("no relay service is installed; nothing was changed")?;
+        let shared = shared(&relay);
+        let previous = KeptVersion::previous(&shared);
+        let version = kept(&relay)?
+            .ok_or("no earlier version is kept, so there is nothing to go back to; nothing was changed. Each install and update keeps the version that it replaces.")?;
+        let returns_data = version.data_schema != last_start(&relay.state)?.data_schema;
+        if returns_data && !previous.has_data() {
+            return Err(format!("{} cannot read the data that is stored now, and no copy from before is kept; nothing was changed", describe(&version.revision)));
+        }
+        let running = ask(&relay)?;
+        say(match &running {
+            Some(running) => format!("Running now: {} on port {}", describe(running), relay.port),
+            None => format!("Installed on port {}, but it does not run now", relay.port),
+        });
+        say(format!("Goes back to: {}, replaced on {}", describe(&version.revision), moment(version.replaced_at)));
+        if running.is_some() {
+            say("Running tasks finish first. A program that does not start is replaced by the one that runs now.");
+        }
+        say(if returns_data {
+            format!(
+                "That version cannot read the data that is stored now, so a copy from {} comes back with it. It is {} old.\nWork recorded since then is lost: tasks, teams, messages, decisions, comments on artifacts, paired machines and changes to {}.\nFiles in worktrees, the token and the port stay. The data of now is kept, and a second rollback brings it back.",
+                moment(version.replaced_at), age(version.replaced_at), relay.agents.display()
+            )
+        } else {
+            KEEPS_ALL.into()
+        });
+        confirm()?;
+        let package = shared.join("update/returning");
+        copy_package(&previous.package(), &package)?;
+        let build = Build { package, revision: version.revision, data_schema: version.data_schema, source: PREVIOUS };
+        let result = self.replace(&build, running, &relay, &relay).and_then(|()| self.complete(&build, &relay, &relay));
+        let _ = fs::remove_dir_all(&build.package);
+        result
+    }
+
+    fn replace(&mut self, build: &Build, running: Option<Value>, relay: &Config, wanted: &Config) -> Result<(), String> {
+        if running.as_ref().is_some_and(|running| commit(running).is_some()) && !relay.runs_behind_a_link() {
+            return self.replace_running(build, relay, wanted);
+        }
+        let revision = match &running {
+            Some(running) => running.clone(),
+            None => last_start(&relay.state)?.revision,
+        };
+        wait_for_work(relay, running)?;
+        self.start(build, Some((relay, revision)), wanted)
     }
 
     fn extras(&self, build: &Build, relay: &Config, wanted: &Config) -> Result<Vec<String>, String> {
@@ -312,7 +443,7 @@ impl Machine {
     fn hand_over(&self, build: &Build, relay: &Config, wanted: &Config, package: &Path) -> Result<(), String> {
         loop {
             let result = uninterrupted(|| {
-                update::update_from_checkout(&self.home, relay, wanted, build.commit, package, self.wait).or_else(|failure| {
+                update::replace(&self.home, relay, wanted, &build.target(), package, self.wait).or_else(|failure| {
                     if update::is_interrupted(&self.home) {
                         update::recover_interrupted(&self.home, self.kind, self.wait).map_err(|e| format!("{failure}; {e}"))?;
                     }
@@ -325,12 +456,12 @@ impl Machine {
                 continue;
             }
             let unfinished = update::is_interrupted(&self.home);
-            let running = match Running::ask(wanted) {
-                Ok(Some(running)) if !unfinished && wanted.definition().is_in_place() && running.commit.as_deref() == Some(build.commit) => {
+            let running = match ask(wanted) {
+                Ok(Some(running)) if !unfinished && wanted.definition().is_in_place() && commit(&running) == Some(build.commit()) => {
                     say(format!("The new relay runs, but: {failure}"));
                     return Ok(());
                 }
-                Ok(Some(running)) => running.describe(),
+                Ok(Some(running)) => describe(&running),
                 Ok(None) => "nothing".into(),
                 Err(e) => format!("not known, because {e}"),
             };
@@ -342,52 +473,92 @@ impl Machine {
         }
     }
 
-    fn start(&mut self, build: &Build, earlier: Option<&Config>, relay: &Config) -> Result<(), String> {
+    fn start(&mut self, build: &Build, earlier: Option<(&Config, Value)>, relay: &Config) -> Result<(), String> {
         let package = self.package();
         let copies = build.package != package;
-        let kept = copies && self.set_aside(relay, &package)?;
+        let shared = shared(relay);
+        let data = Data { state: &relay.state, shared: &shared, agents: &relay.agents };
+        let before = KeptVersion::of(&shared, STARTING);
+        let mut set_aside = false;
         let result = uninterrupted(|| {
+            if let Some((earlier, revision)) = &earlier {
+                earlier.definition().job.order(Order::Stop, &mut self.manager)?;
+                let _stopped = update::hold_stopped(earlier)?;
+                self.keep_version(&before, build, earlier, revision, &data)?;
+            }
             if copies {
+                set_aside = self.set_aside(relay, &package)?;
                 copy_package(&build.package, &package)?;
             }
             relay.check(&self.home)?;
-            match earlier {
-                Some(earlier) => earlier.definition().replace_with(&relay.definition(), &mut self.manager)?,
+            match &earlier {
+                Some((earlier, _)) => earlier.definition().replace_with(&relay.definition(), &mut self.manager)?,
                 None => relay.definition().place(&mut self.manager)?,
             }
             prove(relay, build, self.wait)
         });
-        let Err(failure) = result else { return Ok(()) };
-        let undone = (|| {
-            if relay.definition().is_in_place() {
-                relay.definition().withdraw(&mut self.manager)?;
+        let Err(failure) = result else {
+            let program_is_kept = before.exists() && earlier.is_some_and(|(earlier, _)| earlier.binary.parent() == Some(&package));
+            if let (true, true, Some(folder)) = (set_aside, program_is_kept, &self.backup) {
+                fs::remove_dir_all(folder).map_err(|e| format!("cannot remove {}: {e}", folder.display()))?;
+                self.backup = None;
+            }
+            return Ok(());
+        };
+        let undone = uninterrupted(|| {
+            relay.definition().job.order(Order::Stop, &mut self.manager)?;
+            if before.has_data() {
+                let _stopped = update::hold_stopped(relay)?;
+                before.restore_data(&data)?;
             }
             if copies {
-                self.put_back(&package, kept)?;
+                self.put_back(&package, set_aside)?;
             }
-            earlier.map_or(Ok(()), |earlier| earlier.definition().place(&mut self.manager))
-        })();
+            before.remove()?;
+            match &earlier {
+                Some((earlier, _)) => relay.definition().replace_with(&earlier.definition(), &mut self.manager),
+                None if relay.definition().is_in_place() => relay.definition().withdraw(&mut self.manager),
+                None => Ok(()),
+            }
+        });
         let failure = undone.err().map_or(failure.clone(), |e| format!("{failure}; the earlier state is not back: {e}"));
         Err(format!("the relay was not installed: {failure}. Log: {}", relay.log().display()))
     }
 
+    fn keep_version(&self, before: &KeptVersion, build: &Build, earlier: &Config, revision: &Value, data: &Data) -> Result<(), String> {
+        let folder = earlier.binary.parent().ok_or("cannot find the relay's program")?;
+        if is_same_program(&earlier.binary, &build.package.join(BIN)) {
+            return Ok(());
+        }
+        let data_schema = last_start(data.state)?.data_schema;
+        before.save_program(folder, revision, data_schema)?;
+        if data_schema != build.data_schema {
+            snapshot::check_room(data)?;
+            before.save_data(data)?;
+            if build.source == PREVIOUS {
+                KeptVersion::previous(data.shared).restore_data(data)?;
+            }
+        }
+        Ok(())
+    }
+
     fn complete(&mut self, build: &Build, earlier: &Config, relay: &Config) -> Result<(), String> {
         prove(relay, build, self.wait)?;
-        let revision = build.revision();
-        say(format!(
-            "Agent Relay version {}, commit {} runs on port {} and answers with its token.",
-            revision["version"].as_str().unwrap_or("unknown"),
-            short(build.commit),
-            relay.port
-        ));
+        say(format!("Agent Relay {} runs on port {} and answers with its token.", describe(&build.revision), relay.port));
         let mut problems = Vec::new();
         for step in [
             self.complete_package(build, relay),
             self.install_artifacts(build, relay),
             self.write_command(earlier, relay),
             self.retire_leftovers(earlier),
+            KeptVersion::of(&shared(relay), STARTING).become_previous(),
         ] {
             problems.extend(step.err());
+        }
+        if let Some(version) = kept(relay)? {
+            let knows_the_command = crate::revision::commit() == Some(build.commit());
+            let program = if knows_the_command { "agent-relay".into() } else { KeptVersion::previous(&shared(relay)).package().join(BIN).display().to_string() };
+            say(format!("Kept: {}. To go back to it, run: {program} rollback", describe(&version.revision)));
         }
         if let Some(backup) = &self.backup {
             say(format!("Replaced files were moved to {}", backup.display()));
@@ -433,12 +604,12 @@ impl Machine {
 
     fn artifacts_run(&self, wanted: &Artifacts, build: &Build) -> Result<bool, String> {
         Ok(wanted.definition().is_in_place()
-            && crate::release_artifact_service::wait_health(wanted.port, Some(build.commit), Duration::from_secs(1)).is_ok())
+            && crate::release_artifact_service::wait_health(wanted.port, build.artifacts(), Duration::from_secs(1)).is_ok())
     }
 
     fn install_artifacts(&mut self, build: &Build, relay: &Config) -> Result<(), String> {
         let wanted = self.wanted_artifacts(relay)?;
-        if self.artifacts_run(&wanted, build)? {
+        if !exists(&build.package.join(ARTIFACTD)) || self.artifacts_run(&wanted, build)? {
             return Ok(());
         }
         let earlier = services::installed_artifacts(&self.home, self.kind)?;
@@ -456,7 +627,7 @@ impl Machine {
                 Some(earlier) => earlier.definition().replace_with(&wanted.definition(), manager)?,
                 None => wanted.definition().place(manager)?,
             }
-            crate::release_artifact_service::wait_health(wanted.port, Some(build.commit), Duration::from_secs(10))
+            crate::release_artifact_service::wait_health(wanted.port, build.artifacts(), Duration::from_secs(10))
         });
         if let Err(failure) = started {
             if wanted.definition().is_in_place() {
@@ -514,7 +685,7 @@ impl Machine {
     }
 
     fn retire(&mut self, relay: &Config, job: &Job) -> Result<(), String> {
-        job.order(Order::Stop, &mut self.manager)?;
+        job.order(Order::Retire, &mut self.manager)?;
         self.keep(relay, &job.path)?;
         job.forget(&mut self.manager)
     }
@@ -540,8 +711,8 @@ impl Machine {
                 false => "no relay service is installed; nothing was changed".into(),
             });
         };
-        let running = Running::ask(&relay)?;
-        say(format!("This stops and removes the relay on port {}, the artifact service, the command and the program.", relay.port));
+        let running = ask(&relay)?;
+        say(format!("This stops and removes the relay on port {}, the artifact service, the command, the program and the version kept for a rollback.", relay.port));
         say("Running tasks finish first. Tasks, teams, token and agents are kept.");
         confirm()?;
         wait_for_work(&relay, running)?;
@@ -560,6 +731,7 @@ impl Machine {
             if ours {
                 fs::remove_file(&command).map_err(|e| format!("cannot remove {}: {e}", command.display()))?;
             }
+            KeptVersion::previous(&shared(&relay)).remove()?;
             self.put_back(&self.package(), false)?;
             relay.definition().withdraw(&mut self.manager)
         })
@@ -585,6 +757,10 @@ fn only_one(home: &Path) -> Result<FileLock, String> {
     FileLock::try_new(file).map_err(|_| "another install or uninstall of Agent Relay runs now; wait until it ends. Nothing was changed.".into())
 }
 
+fn is_same_program(one: &Path, other: &Path) -> bool {
+    fs::read(one).ok() == fs::read(other).ok()
+}
+
 fn answers(port: u16) -> bool {
     TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(1)).is_ok()
 }
@@ -608,52 +784,30 @@ fn find(search: &str, program: &str) -> Option<String> {
     })
 }
 
-fn put(path: &Path, mode: u32, write: impl FnOnce(&Path) -> io::Result<()>) -> Result<(), String> {
-    let partial = path.with_file_name(format!(".{}.partial", path.file_name().unwrap_or_default().to_string_lossy()));
-    let _ = fs::remove_file(&partial);
-    write(&partial)
-        .and_then(|()| fs::set_permissions(&partial, fs::Permissions::from_mode(mode)))
-        .and_then(|()| fs::File::open(&partial)?.sync_all())
-        .and_then(|()| fs::rename(&partial, path))
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
-}
-
-fn copy(from: &Path, to: &Path, mode: u32) -> Result<(), String> {
-    put(to, mode, |path| fs::copy(from, path).map(|_| ()))
-}
-
-fn copy_package(from: &Path, to: &Path) -> Result<(), String> {
-    let partial = to.with_extension("partial");
-    let _ = fs::remove_dir_all(&partial);
-    prepare_state(&partial)?;
-    for (name, mode) in PACKAGE_FILES {
-        copy(&from.join(name), &partial.join(name), if mode == "100755" { 0o755 } else { 0o644 })?;
+fn wait_for_answer(relay: &Config, wait: Duration) -> Result<Value, String> {
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Some(revision) = ask(relay)? {
+            return Ok(revision);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("it did not answer on port {} within {} seconds", relay.port, wait.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    package_hashes(&partial)?;
-    let _ = fs::remove_dir_all(to);
-    fs::rename(&partial, to).map_err(|e| format!("cannot write {}: {e}", to.display()))
 }
 
 fn prove(relay: &Config, build: &Build, wait: Duration) -> Result<(), String> {
-    let mut endpoint = Endpoint::of(relay)?;
-    let deadline = Instant::now() + wait;
-    loop {
-        match endpoint.send("GET", "/v1/agents", None, ANSWER_LIMIT) {
-            Ok(answer) if answer["revision"] == build.revision() => return Ok(()),
-            Ok(_) => return Err(format!("another build answers on port {}", relay.port)),
-            Err(e) if !e.transport => return Err(format!("port {} does not accept the relay's token: {}", relay.port, e.message)),
-            Err(_) if Instant::now() >= deadline => {
-                return Err(format!("it did not answer on port {} within {} seconds", relay.port, wait.as_secs()))
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(100)),
-        }
+    if wait_for_answer(relay, wait)? != build.revision {
+        return Err(format!("another build answers on port {}", relay.port));
     }
+    Ok(())
 }
 
-fn wait_for_work(relay: &Config, running: Option<Running>) -> Result<(), String> {
+fn wait_for_work(relay: &Config, running: Option<Value>) -> Result<(), String> {
     match running {
         Some(_) => wait_until_idle(relay),
-        None => update::prove_stopped(relay),
+        None => update::hold_stopped(relay).map(|_| ()),
     }
 }
 

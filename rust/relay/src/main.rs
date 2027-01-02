@@ -66,6 +66,7 @@ mod release_notices;
 mod release_package_operations;
 mod release_package_files;
 mod release_package_swap;
+mod release_previous;
 mod release_proof;
 mod release_schema;
 mod release_snapshot;
@@ -186,6 +187,11 @@ enum Command {
     #[command(about = "Install this build as your relay service, or replace the running one after your yes")]
     Install {
         #[arg(long, default_value_t = 120, help = "How long the new relay may take to answer")]
+        wait_seconds: u64,
+    },
+    #[command(about = "Go back to the version before the last install or update, after your yes; run it twice to undo it")]
+    Rollback {
+        #[arg(long, default_value_t = 120, help = "How long the earlier relay may take to answer")]
         wait_seconds: u64,
     },
     #[command(about = "Check for, approve and install releases")]
@@ -955,6 +961,10 @@ fn run_with(c: Cli) -> Result<(), String> {
         Command::Install { wait_seconds } => {
             owner()?;
             return install::install(native_wait(wait_seconds)?);
+        }
+        Command::Rollback { wait_seconds } => {
+            owner()?;
+            return install::rollback(native_wait(wait_seconds)?);
         }
         Command::Uninstall => {
             owner()?;

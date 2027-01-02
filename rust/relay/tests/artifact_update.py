@@ -61,7 +61,7 @@ class ArtifactUpdate(unittest.TestCase):
                         process.wait(timeout=5)
 
             def manager(args):
-                if 'disable' in args or args[0] == 'bootout':
+                if 'stop' in args or args[0] == 'bootout':
                     stop()
                 elif 'restart' in args or 'enable' in args or args[0] in ('kickstart', 'bootstrap'):
                     stop()
@@ -80,7 +80,7 @@ class ArtifactUpdate(unittest.TestCase):
                 fixture.install(artifacts=True)
                 fixture.wait_ready()
                 fixture.write_release()
-                native_update.NativeUpdateRegressions.approve_candidate(self, fixture, '1.2.3', schema=1)
+                native_update.NativeUpdateRegressions.approve_candidate(self, fixture, '1.2.3')
                 yield fixture, installed, old_artifact, new_artifact, starts, fail_new
             finally:
                 fixture.cleanup()

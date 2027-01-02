@@ -19,7 +19,14 @@ pub(crate) const PACKAGE_FILES: [(&str, &str); 5] = [
     ("agent-relay", "100755"), (ARTIFACTD, "100755"), ("LICENSE", "100644"), ("README.txt", "100644"),
     ("SHA256SUMS", "100644"),
 ];
-const CHECKOUT: &str = "checkout";
+pub(crate) const CHECKOUT: &str = "checkout";
+pub(crate) const PREVIOUS: &str = "previous";
+
+pub(crate) struct Target<'a> {
+    pub source: &'static str,
+    pub commit: &'a str,
+    pub data_schema: u32,
+}
 const KEYS: [&str; 12] = [
     "schema", "platform", "architecture", "priorCommit", "targetCommit",
     "priorExecutableSha256", "targetExecutableSha256", "packagePath", "service",
@@ -176,8 +183,11 @@ pub(crate) fn validate_service(s: &Value) -> Result<(), String> {
     }
     Ok(())
 }
-pub(crate) fn is_from_checkout(b: &Value) -> bool {
-    b["identity"]["source"] == CHECKOUT
+pub(crate) fn is_local(b: &Value) -> bool {
+    b["identity"]["source"] == CHECKOUT || brings_data_back(b)
+}
+pub(crate) fn brings_data_back(b: &Value) -> bool {
+    b["identity"]["source"] == PREVIOUS
 }
 fn validate_replacement(r: &Value, service: &Value) -> Result<(), String> {
     let o = r.as_object().ok_or("invalid service replacement")?;
@@ -193,7 +203,7 @@ fn validate_replacement(r: &Value, service: &Value) -> Result<(), String> {
 fn check_scheme(b: &Value, host: &Host) -> Result<(), String> {
     valid_host(host)?;
     let o = b.as_object().ok_or("binding must be an object")?;
-    let optional = ["targetArtifactdSha256", "replacement"].iter().filter(|k| o.contains_key(**k)).count();
+    let optional = ["targetArtifactdSha256", "replacement", "dataSchema"].iter().filter(|k| o.contains_key(**k)).count();
     if o.len() != KEYS.len() + optional || KEYS.iter().any(|k| !o.contains_key(*k)) {
         return Err("invalid native binding shape".into());
     }
@@ -220,11 +230,12 @@ fn check_scheme(b: &Value, host: &Host) -> Result<(), String> {
     if (host.platform == "linux") != (b["service"]["kind"] == "systemd") {
         return Err("native service kind does not match host platform".into());
     }
-    if !is_from_checkout(b) {
+    if !is_local(b) {
         validate_identity(&b["identity"])?;
         if o.contains_key("replacement") { return Err("a release never replaces a service definition".into()); }
-    } else if b["identity"] != json!({"source": CHECKOUT, "commit": b["targetCommit"]}) {
-        return Err("invalid checkout identity".into());
+        if o.contains_key("dataSchema") { return Err("a release names its data schema in its signed metadata".into()); }
+    } else if b["identity"] != json!({"source": b["identity"]["source"], "commit": b["targetCommit"]}) || b["dataSchema"].as_u64().is_none_or(|n| n == 0) {
+        return Err("invalid identity of a local build".into());
     }
     if let Some(r) = o.get("replacement") { validate_replacement(r, &b["service"])?; }
     if b["identity"]["commit"] != b["targetCommit"] {
@@ -288,10 +299,10 @@ fn finish_binding(
     }
     let (manifest, _) = crate::release_manifest::parse(manifest_raw, tag, commit)?;
     let hashes = verify_package(&manifest, host, package)?;
-    assemble(identity, hashes, None, host, revision, prior_executable, prior_sha256, package, service)
+    assemble(identity, hashes, &[], host, revision, prior_executable, prior_sha256, package, service)
 }
 fn assemble(
-    identity: &Value, hashes: BTreeMap<String, String>, replacement: Option<Value>, host: &Host,
+    identity: &Value, hashes: BTreeMap<String, String>, more: &[(&str, Value)], host: &Host,
     revision: Option<&str>, prior_executable: &Path, prior_sha256: &str, package: &Path, service: &Value,
 ) -> Result<Value, String> {
     let prior_commit = revision.filter(|s| hex(s, 40)).ok_or("prior build revision is unavailable or unverified")?;
@@ -314,19 +325,21 @@ fn assemble(
         "identityDigest": identity_digest,
     });
     if let Some(digest) = hashes.get(ARTIFACTD) { binding["targetArtifactdSha256"] = json!(digest); }
-    if let Some(replacement) = replacement { binding["replacement"] = replacement; }
+    for (key, value) in more { binding[*key] = value.clone(); }
     let digest = crate::release_consent::digest(&binding);
     binding["bindingDigest"] = json!(digest);
     check_scheme(&binding, host)?;
     Ok(binding)
 }
-pub(crate) fn bind_checkout(
-    commit: &str, replacement: Option<Value>, host: &Host, revision: &str, prior_executable: &Path,
+pub(crate) fn bind_local(
+    target: &Target, replacement: Option<Value>, host: &Host, revision: &str, prior_executable: &Path,
     package: &Path, service: &Value,
 ) -> Result<Value, String> {
     let prior_sha256 = hash(&mut open_file(prior_executable, true)?)?;
-    let identity = json!({"source": CHECKOUT, "commit": commit});
-    assemble(&identity, package_hashes(package)?, replacement, host, Some(revision), prior_executable, &prior_sha256, package, service)
+    let identity = json!({"source": target.source, "commit": target.commit});
+    let mut more = vec![("dataSchema", json!(target.data_schema))];
+    more.extend(replacement.map(|replacement| ("replacement", replacement)));
+    assemble(&identity, package_hashes(package)?, &more, host, Some(revision), prior_executable, &prior_sha256, package, service)
 }
 pub(crate) fn bind_with<F: FnMut(&str, bool) -> Result<Vec<u8>, String>>(
     tag: &str, get: F, host: &Host, revision: Option<&str>, prior_executable: &Path,
@@ -476,10 +489,10 @@ mod tests {
         let f = new_fixture();
         let mut service = f.ok()["service"].clone();
         service["digest"] = json!(format!("{:x}", Sha256::digest(b"old text")));
-        let bind = |replacement: Value| bind_checkout(TARGET, Some(replacement), &host().unwrap(), PRIOR, &f.prior, &f.package, &service);
+        let bind = |replacement: Value| bind_local(&Target { source: CHECKOUT, commit: TARGET, data_schema: 1 }, Some(replacement), &host().unwrap(), PRIOR, &f.prior, &f.package, &service);
         let replacement = json!({"label": "l", "path": "/p", "text": "new text", "priorText": "old text"});
         let binding = bind(replacement.clone()).unwrap();
-        assert!(is_from_checkout(&binding) && !is_from_checkout(&f.ok()));
+        assert!(is_local(&binding) && !is_local(&f.ok()));
         let mut other = replacement.clone();
         other["priorText"] = json!("another text");
         assert!(bind(other).is_err());

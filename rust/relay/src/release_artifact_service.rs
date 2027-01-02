@@ -1,5 +1,5 @@
 //! Inspect and restart only the installer's native artifact service.
-use crate::{service_definition::Artifacts, service_manager::Order};
+use crate::{release_identity::binding::PREVIOUS, service_definition::Artifacts, service_manager::Order};
 use serde_json::Value;
 use std::{
     io::Read,
@@ -30,7 +30,7 @@ fn health_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}/healthz")
 }
 
-fn check(url: &str, commit: Option<&str>, timeout: Duration) -> Result<(), String> {
+fn revision(url: &str, timeout: Duration) -> Result<Option<String>, String> {
     let agent = ureq::AgentBuilder::new()
         .try_proxy_from_env(false)
         .redirects(0)
@@ -55,66 +55,31 @@ fn check(url: &str, commit: Option<&str>, timeout: Duration) -> Result<(), Strin
     }
     let crate::release_manifest::Strict(value) =
         serde_json::from_slice(&raw).map_err(|_| "invalid artifact health response")?;
-    if commit.is_some_and(|c| value["revision"]["commit"].as_str() != Some(c))
-        || value["ok"] != true
-    {
-        return Err("artifact service revision or health differs".into());
+    if value["ok"] != true {
+        return Err("the artifact service is not healthy".into());
     }
-    Ok(())
+    let named = |commit: &&str| commit.len() == 40 && commit.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+    Ok(value["revision"]["commit"].as_str().filter(named).map(str::to_owned))
 }
 
 pub(crate) fn prior_revision(port: u16) -> Option<String> {
-    let agent = ureq::AgentBuilder::new()
-        .try_proxy_from_env(false)
-        .redirects(0)
-        .timeout(Duration::from_secs(1))
-        .build();
-    let response = agent.get(&health_url(port)).call().ok()?;
-    let mut raw = Vec::new();
-    response
-        .into_reader()
-        .take(8193)
-        .read_to_end(&mut raw)
-        .ok()?;
-    if raw.len() > 8192 {
-        return None;
-    }
-    let crate::release_manifest::Strict(value) = serde_json::from_slice(&raw).ok()?;
-    if value["ok"] != true {
-        return None;
-    }
-    value["revision"]["commit"]
-        .as_str()
-        .filter(|s| {
-            s.len() == 40
-                && s.bytes()
-                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-        })
-        .map(str::to_owned)
+    revision(&health_url(port), Duration::from_secs(1)).ok().flatten()
 }
 
-pub(crate) fn wait_health(port: u16, commit: Option<&str>, timeout: Duration) -> Result<(), String> {
-    if commit.is_some_and(|commit| {
-        commit.len() != 40
-            || !commit
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-    }) {
-        return Err("invalid artifact target revision".into());
-    }
+pub(crate) fn runs(commit: &str, source: Option<&str>) -> impl Fn(Option<&str>) -> bool {
+    let (commit, may_be_unnamed) = (commit.to_owned(), source == Some(PREVIOUS));
+    move |seen| seen.map_or(may_be_unnamed, |seen| seen == commit)
+}
+
+pub(crate) fn wait_health(port: u16, expected: impl Fn(Option<&str>) -> bool, timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err("artifact service did not become healthy with the target revision".into());
         }
-        if check(
-            &health_url(port),
-            commit,
-            remaining.min(Duration::from_secs(1)),
-        )
-        .is_ok()
-        {
+        let seen = revision(&health_url(port), remaining.min(Duration::from_secs(1)));
+        if seen.is_ok_and(|seen| expected(seen.as_deref())) {
             return Ok(());
         }
         std::thread::sleep(
@@ -136,7 +101,7 @@ mod tests {
 
     #[test]
     fn health_requires_success_and_the_expected_revision() {
-        fn response(body: &str, status: &str, commit: &str) -> bool {
+        fn response(body: &str, status: &str, expected: impl Fn(Option<&str>) -> bool) -> bool {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let message = format!(
@@ -149,20 +114,21 @@ mod tests {
                 let _ = stream.read(&mut request);
                 stream.write_all(message.as_bytes()).unwrap();
             });
-            let result = check(
-                &format!("http://{addr}/healthz"),
-                Some(commit),
-                Duration::from_secs(2),
-            )
-            .is_ok();
+            let seen = revision(&format!("http://{addr}/healthz"), Duration::from_secs(2));
+            let result = seen.is_ok_and(|seen| expected(seen.as_deref()));
             server.join().unwrap();
             result
         }
         let commit = "a".repeat(40);
         let good = format!(r#"{{"ok":true,"revision":{{"commit":"{commit}"}}}}"#);
-        assert!(response(&good, "200 OK", &commit));
-        assert!(!response(&good, "200 OK", &"b".repeat(40)));
-        assert!(!response(&good, "302 Found", &commit));
-        assert!(!response(r#"{"ok":true,"ok":true}"#, "200 OK", &commit));
+        let (update, rollback) = (|commit: &str| runs(commit, None), |commit: &str| runs(commit, Some(PREVIOUS)));
+        assert!(response(&good, "200 OK", update(&commit)));
+        assert!(!response(&good, "200 OK", update(&"b".repeat(40))));
+        assert!(!response(&good, "302 Found", update(&commit)));
+        assert!(!response(r#"{"ok":true,"ok":true}"#, "200 OK", rollback(&commit)));
+        let unnamed = r#"{"ok":true}"#;
+        assert!(!response(unnamed, "200 OK", update(&commit)));
+        assert!(response(unnamed, "200 OK", rollback(&commit)), "0.4.0 names no commit here");
+        assert!(!response(&good, "200 OK", rollback(&"b".repeat(40))));
     }
 }

@@ -173,7 +173,7 @@ pub(crate) fn finish(
             crate::release_artifact_service::restart(home, &installed, &service).and_then(|_| {
                 crate::release_artifact_service::wait_health(
                     port,
-                    Some(binding["targetCommit"].as_str().unwrap_or("")),
+                    crate::release_artifact_service::runs(binding["targetCommit"].as_str().unwrap_or(""), binding["identity"]["source"].as_str()),
                     Duration::from_secs(10),
                 )
             })
@@ -209,7 +209,7 @@ pub(crate) fn finish(
         })?;
         crate::release_artifact_service::wait_health(
             port,
-            record["priorRevision"].as_str(),
+            |seen| record["priorRevision"].as_str().is_none_or(|prior| seen == Some(prior)),
             Duration::from_secs(10),
         )
         .map_err(|e| format!("artifactd restored but service unhealthy: {e}; retry recovery"))?;

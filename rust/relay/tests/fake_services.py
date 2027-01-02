@@ -149,7 +149,7 @@ class Services:
                 return 5, ''
             if not ('native' in name and self.broken):
                 self.start(name)
-        elif verb in ('bootout', 'unload'):
+        elif verb in ('bootout', 'unload', 'stop'):
             self.stop(name)
         elif verb == 'enable':
             self.disabled.discard(name)
@@ -163,18 +163,14 @@ class Services:
 def in_terminal(args, env, answer='yes', during=None, timeout=90):
     master, slave = pty.openpty()
     child = subprocess.Popen([str(a) for a in args], env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
-    os.close(slave)
     shown, answered, deadline = b'', 0, time.monotonic() + timeout
     try:
         while time.monotonic() < deadline:
+            ended = child.poll() is not None
             if select.select([master], [], [], .1)[0]:
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                shown += chunk
+                shown += os.read(master, 4096)
+            elif ended:
+                break
             if answered < shown.count(b'Type yes to continue'):
                 os.write(master, answer.encode() + b'\n')
                 answered += 1
@@ -182,10 +178,11 @@ def in_terminal(args, env, answer='yes', during=None, timeout=90):
                 during(shown.decode(errors='replace'))
         else:
             raise AssertionError('no end in time: ' + shown.decode(errors='replace'))
-        status = child.wait(timeout=10)
+        status = child.returncode
     finally:
         if child.poll() is None:
             child.send_signal(signal.SIGKILL)
             child.wait(timeout=10)
+        os.close(slave)
         os.close(master)
     return subprocess.CompletedProcess(args, status, shown.decode(errors='replace').replace('\r\n', '\n'), '')

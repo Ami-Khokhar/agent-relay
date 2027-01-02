@@ -28,6 +28,7 @@ pub(crate) enum Order {
     Start,
     Stop,
     Restart,
+    Retire,
 }
 
 pub(crate) type Manager = Box<dyn FnMut(&[String]) -> Result<Option<String>, String>>;
@@ -178,8 +179,9 @@ impl Job {
         }
         let loaded = self.is_loaded(manager)?;
         match order {
-            Order::Stop if loaded => self.stop(manager),
-            Order::Stop => Ok(()),
+            Order::Stop | Order::Retire if !loaded => Ok(()),
+            Order::Retire if self.kind == SYSTEMD => tell(manager, &["--user", "disable", "--now", &self.label]),
+            Order::Stop | Order::Retire => self.stop(manager),
             Order::Restart if loaded && self.kind == SYSTEMD => tell(manager, &["--user", "restart", &self.label]),
             Order::Restart if loaded => tell(manager, &["kickstart", "-k", &self.target()]),
             Order::Start | Order::Restart => self.start(loaded, manager),
@@ -193,7 +195,7 @@ impl Job {
     }
     fn stop(&self, manager: &mut Manager) -> Result<(), String> {
         if self.kind == SYSTEMD {
-            return tell(manager, &["--user", "disable", "--now", &self.label]);
+            return tell(manager, &["--user", "stop", &self.label]);
         }
         let told = tell(manager, &["bootout", &self.target()]);
         let start = Instant::now();
@@ -245,14 +247,14 @@ impl Definition {
         self.job.order(Order::Start, manager)
     }
     pub(crate) fn withdraw(&self, manager: &mut Manager) -> Result<(), String> {
-        self.job.order(Order::Stop, manager)?;
+        self.job.order(Order::Retire, manager)?;
         remove(&self.job.path)?;
         self.job.forget(manager)
     }
     pub(crate) fn replace_with(&self, wanted: &Self, manager: &mut Manager) -> Result<(), String> {
         wanted.job.is_loaded(manager)?;
         if self.job.label != wanted.job.label {
-            self.job.order(Order::Stop, manager)?;
+            self.job.order(Order::Retire, manager)?;
             wanted.write()?;
             remove(&self.job.path)?;
         }
@@ -300,7 +302,7 @@ mod tests {
     #[test]
     fn a_service_loaded_from_another_definition_is_never_touched() {
         for kind in [LAUNCHD, SYSTEMD] {
-            for order in [Order::Start, Order::Stop, Order::Restart] {
+            for order in [Order::Start, Order::Stop, Order::Restart, Order::Retire] {
                 let (result, calls) = asked(kind, order, Some("/home/owner/relay"));
                 assert!(result.unwrap_err().contains("/home/owner/relay, not from /home/me/relay"));
                 assert_eq!(calls, Vec::<String>::new());
@@ -319,7 +321,9 @@ mod tests {
             (LAUNCHD, Order::Stop, None, vec![]),
             (SYSTEMD, Order::Restart, ours, vec!["--user restart relay"]),
             (SYSTEMD, Order::Start, None, vec!["--user daemon-reload", "--user enable relay", "--user restart relay"]),
-            (SYSTEMD, Order::Stop, ours, vec!["--user disable --now relay"]),
+            (LAUNCHD, Order::Retire, ours, vec!["bootout gui/relay"]),
+            (SYSTEMD, Order::Stop, ours, vec!["--user stop relay"]),
+            (SYSTEMD, Order::Retire, ours, vec!["--user disable --now relay"]),
             (SYSTEMD, Order::Stop, None, vec![]),
         ] {
             let (result, calls) = asked(kind, order, loaded);

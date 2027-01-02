@@ -16,9 +16,9 @@ import urllib.request
 from earlier_installers import write_native, write_native_artifacts, write_python, write_switched
 from fake_services import Services, in_terminal, starts
 from helper import BINARY, ROOT, artifactd_binary, free_port, probe_revision, steps_from_python
-from native_update import make_package, write_private
+from native_update import DATA_SCHEMA, make_package, schema_binary, write_private
 
-NEXT, OTHER = 'b' * 40, 'c' * 40
+NEXT, OTHER, RESHAPED, UNNAMED = 'b' * 40, 'c' * 40, 'd' * 40, 'z' * 40
 MAC = sys.platform == 'darwin'
 RELAY, ARTIFACTS, SWITCHED, PYTHON, PYTHON_ARTIFACTS, TIMER = (
     ('com.agent-relay.native', 'com.agent-relay.native.artifacts', 'com.agent-relay.native.switched',
@@ -76,6 +76,9 @@ class Installer(unittest.TestCase):
         (patched := cls.builds / 'patched').mkdir()
         make_package(cls.builds / 'next', with_commit(BINARY, cls.commit, NEXT, patched),
                      artifactd=with_commit(artifactd, cls.commit, NEXT, patched))
+        reshaped = schema_binary(DATA_SCHEMA + 1, patched / 'reshaped')
+        make_package(cls.builds / 'reshaped', with_commit(reshaped, cls.commit, RESHAPED, patched),
+                     artifactd=with_commit(artifactd, cls.commit, RESHAPED, patched))
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -89,6 +92,7 @@ class Installer(unittest.TestCase):
         self.package = self.home / '.local/share/agent-relay-native'
         self.command = self.home / '.local/bin/agent-relay'
         self.state = self.home / '.local/state/agent-relay-native-service'
+        self.updates = self.state / 'xdg/agent-relay/update'
         self.gate = self.root / 'gate'
         self.agent = self.home / '.local/bin/fixture-agent'
         self.agent.parent.mkdir(parents=True)
@@ -151,8 +155,24 @@ class Installer(unittest.TestCase):
         after = self.files()
         self.assertEqual({name for name in {*before, *after} if before.get(name) != after.get(name)}, set())
 
+    def start_instead_of(self, commit, program):
+        self.services.instead = lambda wanted: program if commit.encode() in Path(wanted).read_bytes() else None
+
     def start_instead_of_next(self, program):
-        self.services.instead = lambda wanted: program if NEXT.encode() in Path(wanted).read_bytes() else None
+        self.start_instead_of(NEXT, program)
+
+    def rollback(self, **terminal):
+        program = self.command if self.command.exists() else self.builds / 'this/agent-relay'
+        return in_terminal([program, 'rollback', '--wait-seconds', '10'], self.env, **terminal)
+
+    def rolled_back(self, commit, artifacts_name_it=True):
+        result = self.rollback()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.running(), commit)
+        self.assertEqual(self.request('/healthz', port=self.artifacts_port)['revision']['commit'],
+                         commit if artifacts_name_it else None)
+        self.assertEqual({path.name for path in self.updates.iterdir()} - {'transaction.lock', 'artifact-update.json'}, {'previous'})
+        return result.stdout
 
     def log_in_again(self):
         for name in list(self.services.running):
@@ -231,9 +251,8 @@ class Installer(unittest.TestCase):
         self.assertEqual(self.services.definition(RELAY).read_bytes(), definition)
         for name in ('agent-relay', 'artifactd', 'README.txt'):
             self.assertEqual((self.package / name).read_bytes(), (self.builds / 'next' / name).read_bytes())
-        update = self.state / 'xdg/agent-relay/update'
         for name in ('transaction.json', 'admission-barrier.json', 'acquisition-intent.json', 'candidate'):
-            self.assertFalse((update / name).exists(), name)
+            self.assertFalse((self.updates / name).exists(), name)
         self.submit('after')
 
     def test_a_program_that_is_not_the_new_relay_gives_way_to_the_earlier_one(self):
@@ -262,7 +281,7 @@ class Installer(unittest.TestCase):
     def test_an_update_that_was_cut_off_is_repaired_by_the_next_run(self):
         self.installed()
         earlier = self.submit('before')
-        update = self.state / 'xdg/agent-relay/update/transaction.json'
+        update = self.updates / 'transaction.json'
         for build, commit, moment in (('next', NEXT, lambda args: update.exists()), ('this', self.commit, starts)):
             with self.subTest(build=build):
                 self.services.kill_caller(signal.SIGKILL, at=moment)
@@ -308,7 +327,7 @@ class Installer(unittest.TestCase):
         self.refused(without_terminal, 'typed yes in a terminal')
         self.refused(lambda: self.install('next', answer='y'), 'not confirmed')
         for name in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID'):
-            for verb in ('install', 'uninstall'):
+            for verb in ('install', 'rollback', 'uninstall'):
                 with self.subTest(name=name, verb=verb):
                     self.refused(lambda: in_terminal([program, verb], dict(self.env, **{name: 'x'})),
                                  'available only to the relay owner')
@@ -339,7 +358,8 @@ class Installer(unittest.TestCase):
         self.register()
         self.package.parent.mkdir(parents=True)
         make_package(self.package, (self.builds / 'this/agent-relay').read_bytes(),
-                     artifactd=(self.builds / 'this/artifactd').read_bytes(), **{'install-native-service.sh': b'script\n'})
+                     artifactd=with_commit(self.builds / 'this/artifactd', self.commit, UNNAMED, self.root),
+                     **{'install-native-service.sh': b'script\n'})
         self.services.start(write_native(self.home, self.package / 'agent-relay', self.port,
                                          self.config / 'token', self.config / 'agents.json'))
         self.services.start(write_native_artifacts(self.home, self.package / 'artifactd', self.artifacts_port,
@@ -357,6 +377,8 @@ class Installer(unittest.TestCase):
         self.submit('found by its bare name')
         self.assertFalse((self.package / 'install-native-service.sh').exists())
         self.assertIn('Nothing was changed', self.install('next').stdout)
+        self.rolled_back(self.commit, artifacts_name_it=False)
+        self.rolled_back(NEXT)
 
     def test_folders_behind_a_link_are_served(self):
         folder = shutil.move(self.home / '.local', self.root / 'elsewhere')
@@ -381,6 +403,120 @@ class Installer(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn('does not run now', result.stdout)
         self.assertEqual((self.running(), self.history()), (NEXT, {earlier: 'completed'}))
+        self.rolled_back(self.commit)
+
+    def test_rollback_brings_the_version_before_back_and_a_second_one_undoes_it(self):
+        self.installed()
+        before = self.submit('before')
+        self.assertIn(f'commit {self.commit[:12]}. To go back to it, run: agent-relay rollback', self.install('next').stdout)
+        after = self.submit('after')
+        history = {before: 'completed', after: 'completed'}
+
+        shown = self.rolled_back(self.commit)
+        for text in (f'Running now: version', f'commit {NEXT[:12]} on port {self.port}', 'Goes back to: version',
+                     f'commit {self.commit[:12]}, replaced on', 'Tasks, teams, agents, token and port stay'):
+            self.assertIn(text, shown)
+        self.assertEqual(self.history(), history)
+        for name in ('agent-relay', 'artifactd', 'README.txt', 'SHA256SUMS'):
+            self.assertEqual(*(sorted((folder / name).read_bytes().splitlines())
+                               for folder in (self.package, self.builds / 'this')), name)
+
+        undo = shown.split('To go back to it, run: ')[1].splitlines()[0]
+        self.assertEqual(undo, f'{self.updates}/previous/package/agent-relay rollback')
+        history[self.submit('wait', 'running')] = 'completed'
+        result = in_terminal(undo.split(), self.env, during=lambda shown: 'Waiting for 1 running' in shown and self.gate.touch())
+        self.assertEqual(result.returncode, 0, result.stdout)
+        for text in ('Waiting for 1 running', 'To go back to it, run: agent-relay rollback\n'):
+            self.assertIn(text, result.stdout)
+        self.assertEqual((self.running(), self.history()), (NEXT, history))
+        self.rolled_back(self.commit)
+
+    def test_rollback_changes_nothing_when_no_version_is_kept_or_nobody_says_yes(self):
+        self.refused(self.rollback, 'no relay service is installed')
+        self.installed()
+        self.refused(self.rollback, 'no earlier version is kept')
+        self.assertEqual(self.install('next').returncode, 0)
+        self.refused(lambda: self.rollback(answer='no'), 'not confirmed')
+        self.assertEqual(self.running(), NEXT)
+        self.uninstall()
+        self.assertFalse((self.updates / 'previous').exists())
+        self.assertEqual(self.install().returncode, 0)
+        self.refused(self.rollback, 'no earlier version is kept')
+
+    def reshape(self):
+        self.installed()
+        before = self.submit('before')
+        result = self.install('reshaped')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn('The stored data changes its shape', result.stdout)
+        return {before: 'completed'}
+
+    def test_rollback_across_a_data_change_brings_the_data_from_before_and_says_so(self):
+        old = self.reshape()
+        new = {**old, self.submit('after'): 'completed'}
+        self.refused(lambda: self.rollback(answer='no'), 'not confirmed')
+        shown = self.rolled_back(self.commit)
+        for text in ('cannot read the data that is stored now', 'It is 0 minutes old', 'Work recorded since then is lost'):
+            self.assertIn(text, shown)
+        self.assertEqual(self.history(), old)
+        old[self.submit('with the old version')] = 'completed'
+        self.rolled_back(RESHAPED)
+        self.assertEqual(self.history(), new)
+        self.rolled_back(self.commit)
+        self.assertEqual(self.history(), old)
+
+    def test_a_rollback_that_fails_returns_to_the_version_that_ran_with_its_data(self):
+        self.reshape()
+        self.submit('after')
+        history = self.history()
+        kept = (self.updates / 'previous/version.json').read_bytes()
+        for stopped in (False, True):
+            with self.subTest(stopped=stopped):
+                if stopped:
+                    self.services.stop(RELAY)
+                self.start_instead_of(self.commit, '/usr/bin/false')
+                result = self.rollback()
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual((self.wait(self.running), self.history()), (RESHAPED, history))
+                self.assertEqual((self.updates / 'previous/version.json').read_bytes(), kept)
+                self.start_instead_of(self.commit, None)
+        self.rolled_back(self.commit)
+
+    def test_a_version_that_stopped_working_can_be_left(self):
+        old = self.reshape()
+        new = {**old, self.submit('after'): 'completed'}
+        self.services.stop(RELAY)
+        self.assertIn('does not run now', self.rolled_back(self.commit))
+        self.assertEqual(self.history(), old)
+        self.assertEqual(list((self.state / 'replaced').glob('*/*')), [])
+        self.rolled_back(RESHAPED)
+        self.assertEqual(self.history(), new)
+
+    def test_a_rollback_that_was_cut_off_is_repaired_by_the_next_run(self):
+        old = self.reshape()
+        new = {**old, self.submit('after'): 'completed'}
+        for stopped in (False, True):
+            for moment in (lambda args: 'bootstrap' in args or 'restart' in args, lambda args: 'bootout' in args or 'stop' in args):
+                with self.subTest(stopped=stopped):
+                    if stopped:
+                        self.services.stop(RELAY)
+                    self.services.kill_caller(signal.SIGKILL, at=moment)
+                    self.assertEqual(self.rollback().returncode, -signal.SIGKILL)
+                    self.log_in_again()
+                    repaired = self.rollback()
+                    self.assertEqual(repaired.returncode, 0, repaired.stdout)
+                    self.assertEqual(self.history(), {self.commit: old, RESHAPED: new}[self.running()])
+                    self.assertIn(f'commit {self.running()[:12]} on port', repaired.stdout)
+                    if self.running() != self.commit:
+                        self.rolled_back(self.commit)
+                        self.assertEqual(self.history(), old)
+                    self.rolled_back(RESHAPED)
+                    self.assertEqual(self.history(), new)
+
+    def test_an_older_build_is_not_installed_over_newer_data(self):
+        self.reshape()
+        self.refused(self.install, 'a newer version wrote the data', 'agent-relay rollback')
+        self.assertEqual(self.running(), RESHAPED)
 
     def switched(self):
         self.register()

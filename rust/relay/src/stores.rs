@@ -42,7 +42,7 @@ mod tests {
     }
 
     fn production_source() -> Vec<(String, String)> {
-        let end_of_code = regex::Regex::new(r"#\[cfg\(test\)\]\s*(#\[[^\]]*\]\s*)*mod ").unwrap();
+        let end_of_code = regex::Regex::new(r"#\[cfg\(test\)\]\s*(#\[[^\]]*\]\s*)*(pub(\(crate\))?\s+)?mod ").unwrap();
         let (mut folders, mut files) = (vec![here("src")], Vec::new());
         while let Some(folder) = folders.pop() {
             let (inside, found) = fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path()).partition::<Vec<_>, _>(|path| path.is_dir());
@@ -109,7 +109,8 @@ mod tests {
         let lines = |text: &str| text.lines().map(str::to_owned).collect::<BTreeSet<_>>();
         let (new, old) = (lines(&shape), lines(&recorded));
         let changed: Vec<_> = old.difference(&new).map(|line| format!("- {line}")).chain(new.difference(&old).map(|line| format!("+ {line}"))).collect();
-        let written = crate::testing::temp_dir().join("data_shape.txt");
+        let written = here("target/data_shape.txt");
+        fs::create_dir_all(here("target")).unwrap();
         fs::write(&written, shape).unwrap();
         panic!(
             "the stored tables changed:\n{}\nA rollback puts an older version beside them. Raise DATA_SCHEMA in release_schema.rs from {NUMBER} to {}, so that an update saves the data first. Keep the number only when the last release still works on the new tables, and say in the commit how you checked that. {INTAKE_QUEUE} stays in place at a rollback, so an older version must always be able to use it. Then run this again and copy {} to {RECORDED}.",
