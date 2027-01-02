@@ -5,7 +5,7 @@ manifest and lockfile. Run these commands from the repository root.
 
 | Package | Manifest | Entry point | Closest tests |
 |---|---|---|---|
-| `agent-relay-native` | `rust/relay/Cargo.toml` | `rust/relay/src/main.rs` builds `agent-relay`. `agent-relay serve` starts `rust/relay/src/service.rs`, and `agent-relay mcp` starts `rust/relay/src/mcp.rs`. | Unit tests in the same `rust/relay/src/` module. Integration tests are in `rust/relay/tests/`, including Python tests that start the built program. |
+| `agent-relay-native` | `rust/relay/Cargo.toml` | `rust/relay/src/main.rs` builds `agent-relay`. `agent-relay serve` starts `rust/relay/src/service.rs`, and `agent-relay mcp` starts `rust/relay/src/mcp/mod.rs`. | Unit tests in the same `rust/relay/src/` module. Integration tests are in `rust/relay/tests/`, including Python tests that start the built program. |
 | `artifactd` | `rust/Cargo.toml` | `rust/src/main.rs` builds `artifactd`, the artifact service and its CLI. | Unit tests in `rust/src/`, and integration tests in `rust/tests/cli.rs`. |
 
 To list the unit tests for one relay module, change `mcp::` to that module's name:

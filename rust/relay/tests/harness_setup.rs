@@ -1,8 +1,9 @@
 mod ending;
+mod ports;
 
 use serde_json::{json, Value};
 use std::{
-    fs, io::{Read, Write}, net::TcpListener, os::unix::fs::PermissionsExt, path::{Path, PathBuf},
+    fs, io::{Read, Write}, os::unix::fs::PermissionsExt, path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio}, sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -232,7 +233,7 @@ impl Drop for Server {
     fn drop(&mut self) { ending::end(&mut self.child, &self._root.0); }
 }
 fn start_server(root: Temp, reg: &Path) -> Server {
-    let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let port = ports::free_port();
     fs::create_dir_all(root.0.join("state")).unwrap();
     fs::create_dir_all(root.0.join("home")).unwrap();
     let log = fs::OpenOptions::new().create(true).write(true).truncate(true).open(root.0.join("server.log")).unwrap();

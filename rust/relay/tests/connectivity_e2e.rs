@@ -3,6 +3,7 @@
 //! continuations and C6 diagnostics against a single daemon, generated
 //! registry, fake harnesses, fake stdio workers and a delayed HTTP fixture.
 mod ending;
+mod ports;
 
 use serde_json::{json, Value};
 use std::{
@@ -154,7 +155,7 @@ impl Drop for Server {
     }
 }
 fn start_server(root: &Path, registry: &Path) -> Server {
-    let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let port = ports::free_port();
     fs::create_dir_all(root.join("state")).unwrap();
     let log = root.join("server.log");
     let log_file = fs::OpenOptions::new().create(true).write(true).truncate(true).open(&log).unwrap();
@@ -692,7 +693,7 @@ else:
     assert!(by_id.contains_key(&2), "MCP replies: {replies:?}");
     let tools = by_id[&2]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 61, "{names:?}");
+    assert_eq!(names.len(), 60, "{names:?}");
     assert_eq!(names.iter().filter(|n| **n == "get_relay_status").count(), 1);
     assert!(!names.contains(&"diagnose"), "{names:?}");
     let (status, _, http_status) = http_json(port, "GET", "/v1/status", Some(TOKEN), "");

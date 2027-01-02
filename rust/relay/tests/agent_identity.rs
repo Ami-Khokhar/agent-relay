@@ -1,10 +1,10 @@
 mod ending;
+mod ports;
 
 use serde_json::{json, Value};
 use std::{
     fs,
     io::{Read, Write},
-    net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -85,7 +85,7 @@ fn http_json(port: u16, method: &str, path: &str, token: Option<&str>, body: &st
 }
 
 fn start() -> Server {
-    let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let port = ports::free_port();
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().subsec_nanos();
     let dir = std::env::temp_dir().join(format!("relay-agent-identity-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
@@ -229,7 +229,9 @@ fn agent_identity_and_detail_route_match_fixtures() {
 
     let (status, _, value) = http_json(port, "GET", "/v1/agents/nope", Some(TOKEN), "");
     assert_eq!(status, 404);
-    assert_eq!(value, json!({"error":"unknown_agent"}));
+    assert_eq!(value["error"], "unknown_agent");
+    let message = value["message"].as_str().unwrap();
+    assert!(message.contains("\"nope\"") && message.contains("pi-coder"), "{message}");
 
     let (status, _, value) = http_json(port, "GET", "/v1/agents/pi-coder/extra", Some(TOKEN), "");
     assert_eq!(status, 404);

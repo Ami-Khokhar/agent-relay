@@ -30,18 +30,18 @@ pub(crate) fn folder() -> Result<PathBuf, String> {
         return Ok(named.into());
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("HOME is required")?;
-    if let Ok(kind) = crate::service_definition::host_kind() {
-        if let Some(installed) = crate::service_definition::installed_relay(&home, kind)? {
+    if let Ok(kind) = crate::install::service_definition::host_kind() {
+        if let Some(installed) = crate::install::service_definition::installed_relay(&home, kind)? {
             return Ok(installed.state);
         }
     }
-    Ok(crate::service_definition::folders_in_use(&home).0)
+    Ok(crate::install::service_definition::folders_in_use(&home).0)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::release_schema::DATA_SCHEMA as NUMBER;
+    use crate::releases::schema::DATA_SCHEMA as NUMBER;
     use rusqlite::Connection;
     use std::{
         collections::BTreeSet,
@@ -77,22 +77,22 @@ pub(crate) mod tests {
 
     fn every_table() -> Vec<String> {
         let state = crate::testing::temp_dir().join(format!("relay-shape-{}", uuid::Uuid::new_v4().simple()));
-        drop(crate::journal::Journal::open(&state).unwrap());
-        drop(crate::events::Store::open(&state).unwrap());
-        drop(crate::peers::Store::open(&state).unwrap());
-        drop(crate::peer_delivery::Store::open(&state).unwrap());
-        drop(crate::remote_tasks::Store::open(&state).unwrap());
-        drop(crate::output_store::OutputStore::open_with(&state, crate::output_store::Mode::Persistent, 1).unwrap());
-        drop(crate::intake_queue::IntakeQueue::open(&state).unwrap());
-        let teams = crate::project_participants::open_write(&state).unwrap();
-        for ddl in [crate::shared_requests::DDL, crate::team_attempt::NATIVE_OWNERS] {
+        drop(crate::tasks::journal::Journal::open(&state).unwrap());
+        drop(crate::messages::events::Store::open(&state).unwrap());
+        drop(crate::devices::peers::Store::open(&state).unwrap());
+        drop(crate::devices::delivery::Store::open(&state).unwrap());
+        drop(crate::devices::remote_tasks::Store::open(&state).unwrap());
+        drop(crate::tasks::output_store::OutputStore::open_with(&state, crate::tasks::output_store::Mode::Persistent, 1).unwrap());
+        drop(crate::tasks::intake_queue::IntakeQueue::open(&state).unwrap());
+        let teams = crate::projects::participants::open_write(&state).unwrap();
+        for ddl in [crate::devices::shared_requests::DDL, crate::teams::attempt::NATIVE_OWNERS] {
             teams.execute_batch(ddl).unwrap();
         }
-        crate::team_recovery::ensure_schema_tx(&teams).unwrap();
-        crate::team_execution::ensure_schema(&teams).unwrap();
-        crate::team_checkpoint::ensure_table(&teams).unwrap();
-        crate::team_lead_loss::ensure(&teams).unwrap();
-        crate::team_snapshot::ensure_schema(&teams).unwrap();
+        crate::teams::recovery::ensure_schema_tx(&teams).unwrap();
+        crate::teams::execution::ensure_schema(&teams).unwrap();
+        crate::teams::checkpoint::ensure_table(&teams).unwrap();
+        crate::teams::lead_loss::ensure(&teams).unwrap();
+        crate::teams::snapshot::ensure_schema(&teams).unwrap();
         drop(teams);
 
         let mut tables = Vec::new();
@@ -128,7 +128,7 @@ pub(crate) mod tests {
         fs::create_dir_all(here("target")).unwrap();
         fs::write(&written, shape).unwrap();
         panic!(
-            "the stored tables changed:\n{}\nA rollback puts an older version beside them. Raise DATA_SCHEMA in release_schema.rs from {NUMBER} to {}, so that an update saves the data first. Keep the number only when the last release still works on the new tables, and say in the commit how you checked that. {INTAKE_QUEUE} stays in place at a rollback, so an older version must always be able to use it. Then run this again and copy {} to {RECORDED}.",
+            "the stored tables changed:\n{}\nA rollback puts an older version beside them. Raise DATA_SCHEMA in releases/schema.rs from {NUMBER} to {}, so that an update saves the data first. Keep the number only when the last release still works on the new tables, and say in the commit how you checked that. {INTAKE_QUEUE} stays in place at a rollback, so an older version must always be able to use it. Then run this again and copy {} to {RECORDED}.",
             changed.join("\n"), NUMBER + 1, written.display()
         );
     }

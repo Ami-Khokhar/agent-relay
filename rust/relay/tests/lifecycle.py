@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -201,6 +202,21 @@ class BadAnswers(RelayCase):
         task = relay.run_task(agentId='chatty', input='x')
         self.assertEqual((task['status'], len(task['output']), task['outputTruncated']), ('completed', 1 << 20, True))
 
+    def test_events_that_somebody_publishes_never_block_the_end_of_a_task(self):
+        relay = self.start(python('quick', 'print("done")'))
+        publish = {'kind': 'custom.note', 'scopeKind': 'task', 'scopeId': 'x', 'payload': {}}
+        with ThreadPoolExecutor(12) as pool:
+            events = [pool.submit(relay.request, 'POST', '/v1/events', publish) for _ in range(300)]
+            tasks = [pool.submit(relay.run_task, agentId='quick', input='x') for _ in range(40)]
+            self.assertEqual({task.result(60)['status'] for task in tasks}, {'completed'})
+            self.assertLess(max(event.result(60)[0] for event in events), 300)
+
+    def test_a_worker_that_reports_much_progress_keeps_its_answer(self):
+        talk = 'import sys\nprint("x" * (2 << 20), file=sys.stderr, flush=True)\nprint("THE ANSWER")'
+        relay = self.start(python('chatty', talk))
+        task = relay.run_task(agentId='chatty', input='x')
+        self.assertEqual((task['status'], task['output'], task['outputTruncated']), ('completed', 'THE ANSWER', False))
+
     def test_an_http_worker_cannot_redirect_hang_or_flood_the_relay(self):
         stop, redirected = threading.Event(), []
         self.addCleanup(stop.set)
@@ -327,7 +343,7 @@ class Starting(RelayCase):
     def test_a_relay_that_cannot_start_says_why_in_one_line(self):
         worker = python('echo', 'print(1)')
         relay = self.start(worker)
-        cases = [([worker], {'AGENT_RELAY_PORT': relay.port}, 'in use'),
+        cases = [([worker], {'AGENT_RELAY_PORT': relay.port}, f'a relay already runs at {relay.base}'),
                  ([worker], {'AGENT_RELAY_MAX_WAIT_MS': '0'}, 'AGENT_RELAY_MAX_WAIT_MS must be a positive integer'),
                  ([worker], {'AGENT_RELAY_ADMIT_BELOW': 'hot'}, 'must be one of ok, warn or critical'),
                  ([dict(worker, timeoutMs=5000)], {'AGENT_RELAY_MAX_TIMEOUT_MS': '1000'}, 'timeoutMs exceeds'),

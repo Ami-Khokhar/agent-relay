@@ -1,4 +1,5 @@
 mod ending;
+mod ports;
 
 use serde_json::{json, Value};
 use std::{
@@ -116,7 +117,7 @@ impl Fixture {
 }
 
 fn start_server(agents: Value) -> Server {
-    let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let port = ports::free_port();
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().subsec_nanos();
     let dir = std::env::temp_dir().join(format!("relay-connectivity-limits-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
