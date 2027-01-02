@@ -226,8 +226,8 @@ pub fn auto_resume(
             {
                 record_block(state, &run, id, prior, reason)?;
             } else {
-                eprintln!(
-                    "relay: automatic resume failed run={run} assignment={id} reason={reason}"
+                log!(
+                    "automatic resume failed run={run} assignment={id} reason={reason}"
                 );
             }
         }
@@ -675,7 +675,7 @@ pub fn verify_editing_stop(state: &Path, _run: &str, _assignment: &str, prior: &
 pub fn on_attempt_settled(state: &Path, run: &str, assignment: &str, attempt: &str, status: &str, now: f64) {
     if !["failed", "cancelled", "timed_out", "submission_unknown", "interrupted"].contains(&status) { return; }
     if let Err(error) = record_offer(state, run, assignment, attempt, now) {
-        eprintln!("relay: failed to record recovery offer for team attempt {attempt}: {error}");
+        log!("failed to record recovery offer for team attempt {attempt}: {error}");
     }
 }
 /// Record (idempotently) a needs-owner offer for a prior attempt. A

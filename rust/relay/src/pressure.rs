@@ -292,7 +292,8 @@ pub fn start_guard() {
             let killed = crate::workflows::kill_all(&hold.message());
             hold.reset();
             if !killed.is_empty() {
-                eprintln!("relay: device pressure critical: stopped {} workflow run(s)", killed.len());
+                let ids: Vec<&str> = killed.iter().filter_map(Value::as_str).collect();
+                log!("device pressure critical: stopped {} workflow run(s) {ids:?}", ids.len());
             }
         }
     });

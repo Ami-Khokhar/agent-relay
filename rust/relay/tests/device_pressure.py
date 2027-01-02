@@ -122,6 +122,22 @@ class Pressure(unittest.TestCase):
         self.until(lambda: self.calls('level 0') > calm + 1)
         self.assertEqual(self.status(relay, run), 'running')
 
+    def test_the_log_says_when_and_names_what_a_pressure_stop_and_a_shutdown_ended(self):
+        relay = self.start(AGENT_RELAY_PRESSURE_INTERVAL_MS=50, AGENT_RELAY_PRESSURE_HOLD_MS='0')
+        run = self.submit(relay, 'slow')[1]
+        self.until(lambda: self.status(relay, run) == 'running')
+        self.report(level='2')
+        self.until(lambda: self.status(relay, run) == 'cancelled')
+        task = relay.submit(agentId='slow', input='x')[1]['id']
+        self.until(lambda: [found['id'] for found in relay.request('GET', '/v1/tasks?status=running')[1]['tasks']] == [task])
+        relay.stop()
+        times, messages = zip(*(line.split(' relay: ', 1) for line in relay.output().splitlines()))
+        for moment in times:
+            self.assertRegex(moment, r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$')
+        self.assertEqual(messages, (f'listening at {relay.base} (registry: {relay.config})',
+                                    f'device pressure critical: stopped 1 workflow run(s) ["{run["id"]}"]',
+                                    f'stopped by SIGTERM with 1 unfinished task(s) ["{task}"]'))
+
     def test_the_guard_can_be_turned_off(self):
         relay = self.start(AGENT_RELAY_PRESSURE_GUARD='', A2A_RELAY_PRESSURE_GUARD='0', AGENT_RELAY_PRESSURE_INTERVAL_MS=50,
                            AGENT_RELAY_PRESSURE_HOLD_MS='0')

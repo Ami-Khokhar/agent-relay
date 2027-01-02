@@ -399,7 +399,7 @@ pub fn on_task(task: &Value, delegator: &str) {
         .filter(|s| valid_id(s))
         .unwrap_or(delegator);
     let Ok(guard) = store() else {
-        eprintln!("relay: event store unavailable");
+        log!("event store unavailable");
         return;
     };
     let Some(store) = guard.as_ref() else {
@@ -407,7 +407,7 @@ pub fn on_task(task: &Value, delegator: &str) {
     };
     if status == "queued" {
         if let Err(e) = store.auto_subscribe(id, session) {
-            eprintln!("relay: auto subscribe failed: {e}");
+            log!("auto subscribe failed: {e}");
         }
     }
     if let Err(e) = store.append(
@@ -423,7 +423,7 @@ pub fn on_task(task: &Value, delegator: &str) {
         true,
         None,
     ) {
-        eprintln!("relay: failed to record task event: {e}");
+        log!("failed to record task event: {e}");
     }
 }
 

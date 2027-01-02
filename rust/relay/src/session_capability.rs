@@ -70,7 +70,7 @@ pub(crate) fn load_all(state: &Path) -> Result<BTreeMap<String, Value>, (u16, Va
         None => Ok(map),
     })
     .map_err(|e| {
-        eprintln!("relay: harness_sessions.json unusable, repair or remove it: {e}");
+        log!("harness_sessions.json unusable, repair or remove it: {e}");
         (500, json!({"error": "internal_error"}))
     })
 }

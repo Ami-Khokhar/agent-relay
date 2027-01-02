@@ -205,7 +205,7 @@ fn repository_folder(git: &Path) -> PathBuf {
 
 pub(crate) fn log_failure(task: &str, joined: &Joined) {
     if let Err(reason) = joined {
-        eprintln!("relay: task {task} starts without a project: {reason}");
+        log!("task {task} starts without a project: {reason}");
     }
 }
 

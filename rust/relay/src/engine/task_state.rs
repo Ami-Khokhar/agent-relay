@@ -75,7 +75,7 @@ impl Engine {
         let id = task.data["id"].as_str().unwrap_or_default().to_owned();
         let status = task.data["status"].as_str().unwrap_or_default();
         if !may_follow(status, next) {
-            eprintln!("relay: task {id} is {status} and cannot become {next}");
+            log!("task {id} is {status} and cannot become {next}");
             return;
         }
         task.data.set(next, details);
@@ -85,12 +85,12 @@ impl Engine {
         }
         self.record_team(&task.data);
         if self.journal.record(&task.data, &task.delegator).is_err() {
-            eprintln!("relay: failed to record task transition");
+            log!("failed to record task transition");
         }
         if terminal(&task.data) {
             task.token = None;
             if let Err(e) = self.intake.update_task_status(&id, next) {
-                eprintln!("relay: failed to record the end of task {id} in the intake queue: {e}");
+                log!("failed to record the end of task {id} in the intake queue: {e}");
             }
             revoke_consumer_references(self, &id);
             self.changed.notify_all();
@@ -120,7 +120,7 @@ impl Engine {
     }
 
     pub(super) fn refuse_stored(&self, id: &str, reason: &str) {
-        eprintln!("relay: stored task {id} refused: {reason}");
+        log!("stored task {id} refused: {reason}");
         let _waiters = self.state.lock().unwrap();
         revoke_consumer_references(self, id);
         let _ = self.intake.refuse(id, reason);
@@ -134,7 +134,7 @@ impl Engine {
     pub(super) fn cancel_stored_children(&self, parent: &mut Task) {
         for child in std::mem::take(&mut parent.stored_children) {
             if let Err(e) = self.cancel_stored(&child) {
-                eprintln!("relay: failed to cancel stored task {child} with its parent: {e}");
+                log!("failed to cancel stored task {child} with its parent: {e}");
             }
         }
     }

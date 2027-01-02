@@ -113,7 +113,7 @@ pub fn enqueue_local(event: &Value) {
             event["projectId"] = Value::Null;
         }
         if let Err(e) = store.enqueue(peer["deviceId"].as_str().unwrap_or(""), &event) {
-            eprintln!("relay: outbound enqueue failed: {e}");
+            log!("outbound enqueue failed: {e}");
         }
     }
 }
@@ -164,7 +164,7 @@ pub fn flush() {
                 }
             }
             Err(e) => {
-                eprintln!("relay: peer delivery failed: {e}");
+                log!("peer delivery failed: {e}");
                 if let Ok(guard) = store() {
                     if let Some(db) = guard.as_ref() { let _ = db.backoff(id); }
                 }

@@ -143,7 +143,7 @@ fn team_writer(state: std::path::PathBuf) -> std::sync::mpsc::Sender<TeamWrite> 
                         queue.pop_front();
                     }
                     Err(e) => {
-                        eprintln!("relay: failed to persist team attempt {attempt}; retrying: {e}");
+                        log!("failed to persist team attempt {attempt}; retrying: {e}");
                         item.retry_at = Instant::now() + item.delay;
                         item.delay = (item.delay * 2).min(Duration::from_secs(30));
                     }
@@ -1072,7 +1072,7 @@ impl Engine {
         if !matches!(self.intake.get_entry(&entry.task_id), Ok(Some(e)) if e.status == "transferred") { return Ok(false); }
         let task = Task { data: TaskData::queued(data), request, team: None, cancel: Arc::new(AtomicBool::new(false)), token: None, active: false, pid: None, http: false, team_revoked: false, delegator, policy, workspace, session_scope, stored_children: vec![] };
         if let Err(e) = self.admit(&mut s, task) {
-            eprintln!("relay: intake transfer {} not adopted, the next drain retries it: {e}", entry.task_id);
+            log!("intake transfer {} not adopted, the next drain retries it: {e}", entry.task_id);
             return Ok(false);
         }
         crate::project_folders::log_failure(&entry.task_id, &project);
@@ -1107,7 +1107,7 @@ impl Engine {
                         match self.adopt_entry(&entry) {
                             Ok(true) => { let _ = self.intake.mark_dispatched(&task_id); adopted += 1; }
                             Ok(false) => {}
-                            Err(e) => { eprintln!("relay: intake transfer {task_id} ambiguous: {e}"); let _ = self.intake.mark_ambiguous(&task_id, &e); }
+                            Err(e) => { log!("intake transfer {task_id} ambiguous: {e}"); let _ = self.intake.mark_ambiguous(&task_id, &e); }
                         }
                     }
                     _ => { let _ = self.intake.mark_ambiguous(&task_id, "transfer_without_entry"); }
@@ -1122,13 +1122,13 @@ impl Engine {
             }
             let transfer_id = uuid::Uuid::new_v4().to_string();
             if let Err(e) = self.intake.commit_transfer(&entry.task_id, &transfer_id, &crate::intake_queue::now_rfc3339(), &entry.request_json) {
-                eprintln!("relay: intake transfer commit failed for {}: {}", entry.task_id, e);
+                log!("intake transfer commit failed for {}: {}", entry.task_id, e);
                 continue;
             }
             match self.adopt_entry(&entry) {
                 Ok(true) => { let _ = self.intake.mark_dispatched(&entry.task_id); adopted += 1; }
                 Ok(false) => {}
-                Err(e) => { eprintln!("relay: intake adoption failed for {}: {}", entry.task_id, e); let _ = self.intake.mark_ambiguous(&entry.task_id, &e); }
+                Err(e) => { log!("intake adoption failed for {}: {}", entry.task_id, e); let _ = self.intake.mark_ambiguous(&entry.task_id, &e); }
             }
         }
         adopted
@@ -1178,7 +1178,7 @@ impl Engine {
         // Reclaim bytes only after orphaned task grants have been revoked.
         if output_store.is_persistent() {
             if let Err(e) = output_store.cleanup() {
-                eprintln!("relay: output retention cleanup on open failed: {e}");
+                log!("output retention cleanup on open failed: {e}");
             }
         }
         Ok(Arc::new(Self {
@@ -1254,7 +1254,7 @@ impl Engine {
                 .send(TeamWrite::Transition(Value::Object(transition)))
                 .is_err()
             {
-                eprintln!("relay: team persistence writer stopped");
+                log!("team persistence writer stopped");
             }
         }
     }
@@ -1336,7 +1336,7 @@ impl Engine {
             let cancel = task.cancel.clone();
             if let Some(session) = data["sessionId"].as_str() {
                 if crate::sessions::touch(session).is_err() {
-                    eprintln!("relay: failed to update session");
+                    log!("failed to update session");
                 }
             }
             s.active += 1;
@@ -1391,8 +1391,8 @@ impl Engine {
                                     &attempt_id,
                                     pid,
                                 ) {
-                                    eprintln!(
-                                        "relay: failed to record process evidence for team attempt {attempt_id}: {error}"
+                                    log!(
+                                        "failed to record process evidence for team attempt {attempt_id}: {error}"
                                     );
                                 }
                             },
@@ -1426,7 +1426,7 @@ impl Engine {
                                 let truncated = details["outputTruncated"] == true;
                                 match engine.output_store.publish(&id, attempt, &t.delegator, &bytes, truncated) {
                                     Ok(m) => { details["outputObjectId"] = json!(m.object_id); }
-                                    Err(e) => eprintln!("relay: failed to store output for task {id}: {e}"),
+                                    Err(e) => log!("failed to store output for task {id}: {e}"),
                                 }
                             }
                         }
@@ -1466,6 +1466,10 @@ impl Engine {
         for pid in s.tasks.values().filter_map(|t| t.pid) {
             unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
         }
+        let name = if signal == libc::SIGINT { "SIGINT" } else { "SIGTERM" };
+        let unfinished: Vec<&str> =
+            s.tasks.iter().filter(|(_, t)| !terminal(&t.data)).map(|(id, _)| id.as_str()).collect();
+        log!("stopped by {name} with {} unfinished task(s) {unfinished:?}", unfinished.len());
         unsafe {
             libc::signal(signal, libc::SIG_DFL);
             libc::raise(signal);
@@ -2407,7 +2411,7 @@ impl Engine {
                 }
                 if !stale.is_empty() {
                     if let Err(e) = self.journal.mark_stale(&stale) {
-                        eprintln!("relay: failed to mark stale outcomes: {e}");
+                        log!("failed to mark stale outcomes: {e}");
                     }
                 }
                 s.queue.retain(|queued| !wanted.contains(queued.as_str()));

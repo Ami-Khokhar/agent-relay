@@ -401,7 +401,7 @@ class RegistryParity(unittest.TestCase):
         self.assertEqual(len(documents), len(answers))
         for document, answer in zip(documents, answers):
             with self.subTest(document=str(document)[:200]):
-                self.assertIn(answer, self.refusal(document))
+                self.assertRegex(self.refusal(document), r'T\d\d:\d\d:\d\d\+00:00 relay: Configuration error: ' + re.escape(answer))
 
     def refusal(self, document):
         with self.assertRaises(RuntimeError) as refused:

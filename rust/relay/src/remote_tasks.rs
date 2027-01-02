@@ -166,7 +166,7 @@ pub fn shown_to(peer: &Value, (status, mut task): (u16, Value)) -> (u16, Value) 
 fn recorded_events(task_id: &str) -> Vec<Value> {
     let events = crate::events::store().and_then(|guard| guard.as_ref().map_or(Ok(vec![]), |s| s.for_task(task_id)));
     events.unwrap_or_else(|e| {
-        eprintln!("relay: events of task {task_id} not read: {e}");
+        log!("events of task {task_id} not read: {e}");
         vec![]
     })
 }

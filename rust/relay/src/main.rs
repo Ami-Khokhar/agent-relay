@@ -1,3 +1,5 @@
+#[macro_use]
+mod log;
 mod release_artifact_service;
 mod release_artifact_update;
 #[allow(dead_code)]
@@ -742,7 +744,11 @@ fn run_with(c: Cli) -> Result<(), String> {
         }
         Command::Serve => {
             owner()?;
-            return service::run();
+            if let Err(e) = service::run() {
+                log!("{e}");
+                std::process::exit(2)
+            }
+            return Ok(());
         }
         Command::Inbox(a) => {
             owner()?;

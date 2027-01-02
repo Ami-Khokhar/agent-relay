@@ -165,7 +165,7 @@ fn acquire_step_holds(engine: &Arc<Engine>, workflow_id: &str, step: &Value, ste
                         out.push(entry);
                     }
                 }
-                Err(e) => eprintln!("relay: dependency hold for workflow {workflow_id} step {step_id} object {object_id} failed: {e}"),
+                Err(e) => log!("dependency hold for workflow {workflow_id} step {step_id} object {object_id} failed: {e}"),
             }
         }
     }
@@ -182,7 +182,7 @@ fn reacquire_persisted_holds(engine: &Arc<Engine>, workflow_id: &str, step: &Val
     for entry in step["_outputDeps"].as_array().into_iter().flatten() {
         if let Some(object_id) = entry["objectId"].as_str() {
             if let Err(e) = engine.output_store().acquire_dependency_hold(workflow_id, step_id, object_id) {
-                eprintln!("relay: re-acquiring dependency hold for workflow {workflow_id} step {step_id} failed: {e}");
+                log!("re-acquiring dependency hold for workflow {workflow_id} step {step_id} failed: {e}");
             }
         }
     }

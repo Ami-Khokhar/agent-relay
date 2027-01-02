@@ -815,7 +815,7 @@ fn run_outcome_stream(
                 }
             }
             Err(e) => {
-                eprintln!("relay: outcome stream unavailable: {e}");
+                log!("outcome stream unavailable: {e}");
                 break;
             }
         }
@@ -884,7 +884,7 @@ fn handle_outcome_stream(
     let cancel = match prepare_stream_cancel(remote.as_ref(), config.force_cancel_missing) {
         Ok(socket) => socket,
         Err(e) => {
-            eprintln!("relay: outcome stream rejected: {e}");
+            log!("outcome stream rejected: {e}");
             respond_stream_json(
                 req,
                 503,
@@ -2146,7 +2146,7 @@ pub(crate) fn registry_path() -> Result<PathBuf, String> {
         })?;
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| {
-        eprintln!(
+        log!(
             "warning: user registry not found at {}; falling back to {}",
             user.display(),
             repo.display()
@@ -2211,7 +2211,7 @@ pub fn run() -> Result<(), String> {
             .unwrap_or(DEFAULT_BODY_READ_TIMEOUT_MS)
             .clamp(100, 60000),
     );
-    let (agents, _) = load_registry()?;
+    let (agents, registry) = load_registry().map_err(|e| format!("Configuration error: {e}"))?;
     crate::preferences::resolved(None, None, None)?;
     crate::pressure::validate_settings()?;
     crate::engine::max_wait_setting()?;
@@ -2238,7 +2238,7 @@ pub fn run() -> Result<(), String> {
     crate::session_resume::recover(&state).map_err(|e| format!("session resume ledger: {e}"))?;
     crate::team_recovery::recover(&state)?;
     if let Err(e) = crate::team_lead_loss::reconcile(&state) {
-        eprintln!("relay: lead-loss reconciliation failed: {e}");
+        log!("lead-loss reconciliation failed: {e}");
     }
     let engine = crate::engine::Engine::new(agents, journal, &state)?;
     let team_registry = engine.agents();
@@ -2258,11 +2258,11 @@ pub fn run() -> Result<(), String> {
                 signalled_engine.end_by_signal_with_workers(signal[0].into());
             }
             match reload_registry(&signalled_engine) {
-                Ok((count, registry)) => eprintln!(
+                Ok((count, registry)) => log!(
                     "Reloaded registry from {} ({count} agents)",
                     registry.display()
                 ),
-                Err(message) => eprintln!("Configuration error: {message}"),
+                Err(message) => log!("Configuration error: {message}"),
             }
         }
     });
@@ -2295,10 +2295,10 @@ pub fn run() -> Result<(), String> {
         if crate::update_gate::Gate::refusal(&guard).is_none() {
             if let Err(e) = crate::team_recovery::auto_resume(&engine, &team_state, &team_registry)
             {
-                eprintln!("relay: automatic team recovery failed: {e}");
+                log!("automatic team recovery failed: {e}");
             }
             if let Err(e) = crate::team_lead_loss::reconcile(team_state.as_path()) {
-                eprintln!("relay: lead-loss reconciliation after recovery failed: {e}");
+                log!("lead-loss reconciliation after recovery failed: {e}");
             }
             drop(guard);
             let drain_engine = engine.clone();
@@ -2310,6 +2310,7 @@ pub fn run() -> Result<(), String> {
     let stream_cfg = stream_config();
     crate::team_wake::reconcile(engine.clone(), team_state.clone());
     crate::pressure::start_guard();
+    log!("listening at http://{} (registry: {})", server.server_addr(), registry.display());
     let mut workers = Vec::new();
     // One dispatcher thread owns recv() and classification, so a blocking
     // request can never occupy an ordinary worker: ordinary requests go
