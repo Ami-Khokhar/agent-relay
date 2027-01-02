@@ -62,10 +62,10 @@ expires).
 
 ## Coverage record
 
-Last confirmed at commit `a4522fb4` (2027-01-02).
+Last confirmed at commit `09c3a55d` (2027-01-02).
 
 ```sh
-git diff a4522fb4 -- rust/src/store.rs rust/relay/src/{artifact_delivery,delivery,team_messages}.rs
+git diff 09c3a55d -- rust/src/store.rs rust/relay/src/{artifact_delivery,delivery,team_messages}.rs
 ```
 
 Covered functions:
